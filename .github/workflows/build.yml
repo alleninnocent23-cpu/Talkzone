@@ -69,6 +69,29 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Configure Android 8+ compatibility
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          import re
+
+          path = Path("android/variables.gradle")
+          if not path.is_file():
+              raise SystemExit(f"Expected generated Gradle settings at {path}")
+
+          source = path.read_text(encoding="utf-8")
+          updated, count = re.subn(
+              r"(?m)^(\s*minSdkVersion\s*=\s*)\d+",
+              r"\g<1>26",
+              source,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected one minSdkVersion setting in {path}, found {count}")
+
+          path.write_text(updated, encoding="utf-8")
+          print("Pinned minSdkVersion to 26 (Android 8.0). ABI splits remain disabled; building one APK.")
+          PYEOF
+
       - name: Generate TalkZone app launcher & notification icons
         run: |
           LOGO="public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg"
@@ -251,7 +274,7 @@ jobs:
           print(f"Configured {path} for IndexedDB, autoplay video backgrounds, and dark system bars.")
           PYEOF
 
-      - name: Build Android debug APK
+      - name: Build universal Android 8+ debug APK
         working-directory: android
         run: |
           chmod +x gradlew
