@@ -205,6 +205,7 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import glob, os
+          import re
 
           candidates = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
           if not candidates:
@@ -215,17 +216,17 @@ jobs:
           with open(path, "r", encoding="utf-8") as f:
               src = f.read()
 
-          if "setMediaPlaybackRequiresUserGesture" in src:
-              print("MainActivity.java already configured.")
-              raise SystemExit(0)
+          package_match = re.search(r"^package\s+[^;]+;", src, re.MULTILINE)
+          package_line = package_match.group(0) if package_match else "package com.talkzone.app;"
+          src = package_line + """
 
-          imports = """import android.graphics.Color;
+          import android.graphics.Color;
           import android.os.Bundle;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          """
+          import com.getcapacitor.BridgeActivity;
 
-          override_block = """
+          public class MainActivity extends BridgeActivity {
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -242,20 +243,8 @@ jobs:
                       settings.setMediaPlaybackRequiresUserGesture(false);
                   }
               }
+          }
           """
-
-          if "import android.os.Bundle;" not in src:
-              src = src.replace("import com.getcapacitor.BridgeActivity;", imports + "import com.getcapacitor.BridgeActivity;")
-
-          if "public class MainActivity extends BridgeActivity {}" in src:
-              src = src.replace(
-                  "public class MainActivity extends BridgeActivity {}",
-                  "public class MainActivity extends BridgeActivity {\n" + override_block + "\n}",
-              )
-          else:
-              idx = src.rfind("}")
-              if idx != -1:
-                  src = src[:idx] + override_block + "\n}\n"
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(src)
