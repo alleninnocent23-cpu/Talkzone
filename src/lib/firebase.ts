@@ -1,21 +1,44 @@
+import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  PhoneAuthProvider,
+  signInWithCredential,
   RecaptchaVerifier,
   signInWithPhoneNumber,
   signInWithPopup,
   signOut,
-  type ConfirmationResult,
+  type UserCredential,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { resolveApiUrl } from './endpoints';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(app);
+export const auth = Capacitor.isNativePlatform()
+  ? initializeAuth(app, { persistence: indexedDBLocalPersistence })
+  : getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 
-export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
+export async function signInWithGoogle(): Promise<UserCredential> {
+  if (!Capacitor.isNativePlatform()) {
+    return signInWithPopup(auth, googleAuthProvider);
+  }
+
+  const result = await FirebaseAuthentication.signInWithGoogle({
+    skipNativeAuth: true,
+  });
+  const idToken = result.credential?.idToken;
+  if (!idToken) {
+    throw new Error('Google sign-in did not return an ID token.');
+  }
+
+  return signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+}
+
 export const logOut = () => signOut(auth);
 
 export function createPhoneRecaptcha(containerId: string): RecaptchaVerifier {
@@ -24,14 +47,81 @@ export function createPhoneRecaptcha(containerId: string): RecaptchaVerifier {
   });
 }
 
-export async function sendPhoneOtp(
-  phoneNumber: string,
-  verifier: RecaptchaVerifier
-): Promise<ConfirmationResult> {
-  return signInWithPhoneNumber(auth, phoneNumber, verifier);
+export interface ConfirmationResult {
+  confirm(verificationCode: string): Promise<UserCredential>;
 }
 
-export type { ConfirmationResult, RecaptchaVerifier };
+export async function sendPhoneOtp(
+  phoneNumber: string,
+  verifier?: RecaptchaVerifier
+): Promise<ConfirmationResult> {
+  if (!Capacitor.isNativePlatform()) {
+    if (!verifier) {
+      throw new Error('A reCAPTCHA verifier is required for web phone sign-in.');
+    }
+    return signInWithPhoneNumber(auth, phoneNumber, verifier);
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout>;
+    const listeners: PluginListenerHandle[] = [];
+
+    const finish = async (callback: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      await Promise.all(listeners.map((listener) => listener.remove()));
+      callback();
+    };
+
+    const fail = (error: Error) => {
+      void finish(() => reject(error)).catch(reject);
+    };
+
+    const start = async () => {
+      listeners.push(
+        await FirebaseAuthentication.addListener('phoneCodeSent', ({ verificationId }) => {
+          void finish(() =>
+            resolve({
+              confirm: (verificationCode) => {
+                const credential = PhoneAuthProvider.credential(
+                  verificationId,
+                  verificationCode
+                );
+                return signInWithCredential(auth, credential);
+              },
+            })
+          ).catch(reject);
+        })
+      );
+      listeners.push(
+        await FirebaseAuthentication.addListener(
+          'phoneVerificationFailed',
+          ({ code, message }) => {
+            fail(new Error(code ? `${code}: ${message}` : message));
+          }
+        )
+      );
+
+      timeout = setTimeout(() => {
+        fail(new Error('Phone verification timed out. Please try again.'));
+      }, 120_000);
+
+      await FirebaseAuthentication.signInWithPhoneNumber({
+        phoneNumber,
+        skipNativeAuth: true,
+        timeout: 0,
+      });
+    };
+
+    void start().catch((error: unknown) => {
+      fail(error instanceof Error ? error : new Error(String(error)));
+    });
+  });
+}
+
+export type { RecaptchaVerifier };
 
 export async function getIdToken(): Promise<string | null> {
   await auth.authStateReady();

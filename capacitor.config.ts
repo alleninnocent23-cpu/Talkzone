@@ -1,4 +1,5 @@
 import type { CapacitorConfig } from '@capacitor/cli';
+import '@capacitor-firebase/authentication';
 
 const config: CapacitorConfig = {
   appId: 'com.talkzone.app',
@@ -10,6 +11,11 @@ const config: CapacitorConfig = {
   android: {
     allowMixedContent: false,
     backgroundColor: '#0c0d0c',
+  },
+  plugins: {
+    FirebaseAuthentication: {
+      providers: ['google.com', 'phone'],
+    },
   },
 };
 

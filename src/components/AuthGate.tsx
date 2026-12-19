@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { TALKZONE_LOGO_URL } from '../data';
 import {
   ArrowLeft,
@@ -61,10 +62,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
 
     setBusy(true);
     try {
-      if (!recaptchaRef.current) {
+      if (!Capacitor.isNativePlatform() && !recaptchaRef.current) {
         recaptchaRef.current = createPhoneRecaptcha('tz-recaptcha-container');
       }
-      const confirmation = await sendPhoneOtp(cleaned, recaptchaRef.current);
+      const confirmation = await sendPhoneOtp(cleaned, recaptchaRef.current ?? undefined);
       confirmationRef.current = confirmation;
       setOtpInput('');
       setMode('otp');
