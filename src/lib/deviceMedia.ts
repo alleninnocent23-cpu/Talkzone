@@ -1,0 +1,176 @@
+// Real device-local media storage backed by browser/phone IndexedDB.
+// Images and videos shared in chats are saved directly on each user's device,
+// never stored as blobs in PostgreSQL.
+
+const DB_NAME = 'talkzone_device_media_v1';
+const DB_VERSION = 1;
+const STORE_NAME = 'media';
+
+export interface StoredDeviceMedia {
+  mediaId: string;
+  blob: Blob;
+  mime: string;
+  fileName: string;
+  size: number;
+  savedAt: number;
+}
+
+const objectUrlCache = new Map<string, string>();
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'mediaId' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('Could not open device storage'));
+  });
+  return dbPromise;
+}
+
+export function isLocalMediaRef(url?: string | null): boolean {
+  return Boolean(url && url.startsWith('local:'));
+}
+
+export function extractLocalMediaId(url: string): string {
+  return url.slice('local:'.length).trim();
+}
+
+export function createLocalMediaId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) {
+    throw new Error('Invalid media data');
+  }
+  const mime = match[1];
+  const binary = atob(match[2]);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+export async function saveDeviceMedia(
+  mediaId: string,
+  blob: Blob,
+  mime: string,
+  fileName: string
+): Promise<StoredDeviceMedia> {
+  const record: StoredDeviceMedia = {
+    mediaId,
+    blob,
+    mime: mime || blob.type || 'application/octet-stream',
+    fileName: fileName || 'talkzone-media',
+    size: blob.size,
+    savedAt: Date.now(),
+  };
+
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to save media on device'));
+  });
+
+  // Prime object URL cache
+  if (objectUrlCache.has(mediaId)) {
+    URL.revokeObjectURL(objectUrlCache.get(mediaId)!);
+  }
+  objectUrlCache.set(mediaId, URL.createObjectURL(blob));
+  return record;
+}
+
+export async function getDeviceMedia(mediaId: string): Promise<StoredDeviceMedia | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<StoredDeviceMedia | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(mediaId);
+      req.onsuccess = () => resolve((req.result as StoredDeviceMedia | undefined) || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function getDeviceMediaUrl(mediaId: string): Promise<string | null> {
+  const cached = objectUrlCache.get(mediaId);
+  if (cached) return cached;
+  const record = await getDeviceMedia(mediaId);
+  if (!record) return null;
+  const url = URL.createObjectURL(record.blob);
+  objectUrlCache.set(mediaId, url);
+  return url;
+}
+
+export async function downloadDeviceMedia(
+  mediaId: string,
+  fallbackName = 'talkzone-media'
+): Promise<boolean> {
+  const record = await getDeviceMedia(mediaId);
+  if (!record) return false;
+  const url = URL.createObjectURL(record.blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = record.fileName || fallbackName;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return true;
+}
+
+export async function getDeviceStorageUsage(): Promise<{
+  count: number;
+  totalBytes: number;
+}> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as StoredDeviceMedia[]) || [];
+        const totalBytes = items.reduce((sum, item) => sum + (item.size || 0), 0);
+        resolve({ count: items.length, totalBytes });
+      };
+      req.onerror = () => resolve({ count: 0, totalBytes: 0 });
+    });
+  } catch {
+    return { count: 0, totalBytes: 0 };
+  }
+}
+
+export async function clearDeviceMedia(): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    objectUrlCache.forEach((url) => URL.revokeObjectURL(url));
+    objectUrlCache.clear();
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}

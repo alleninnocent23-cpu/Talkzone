@@ -1,0 +1,73 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  --color-tz-bg: #0c0d0c;
+  --color-tz-surface: #181918;
+  --color-tz-surface-hover: #212221;
+  --color-tz-pill: #252625;
+  --color-tz-green: #22c55e;
+  --color-tz-green-bright: #25d366;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #050505;
+    color: #f4f5f4;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior: none;
+  }
+
+  [data-theme="light"] {
+    filter: invert(0.94) hue-rotate(180deg);
+  }
+
+  [data-theme="light"] img,
+  [data-theme="light"] video {
+    filter: invert(1) hue-rotate(180deg);
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes tz-typing-bounce {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  30% {
+    transform: translateY(-5px);
+    opacity: 1;
+  }
+}
+
+.tz-typing-dot {
+  animation: tz-typing-bounce 1.25s infinite ease-in-out;
+}
+
+.tz-typing-dot-2 {
+  animation-delay: 0.16s;
+}
+
+.tz-typing-dot-3 {
+  animation-delay: 0.32s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

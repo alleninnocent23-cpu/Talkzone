@@ -1,0 +1,279 @@
+import React, { useState } from 'react';
+import type { ConversationSummary } from '../types';
+import {
+  Archive,
+  BellOff,
+  MessageSquare,
+  MoreHorizontal,
+  Pin,
+  Star,
+  Trash2,
+  Users,
+  Megaphone,
+} from 'lucide-react';
+import { Avatar } from './Avatar';
+
+interface ChatListProps {
+  conversations: ConversationSummary[];
+  onlineUserIds?: Set<number>;
+  statusUserIds?: Set<number>;
+  onSelect: (conv: ConversationSummary) => void;
+  onAvatarClick?: (conv: ConversationSummary) => void;
+  onAction: (
+    conv: ConversationSummary,
+    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'delete'
+  ) => void;
+  emptyTitle?: string;
+  emptyHint?: string;
+}
+
+const formatTime = (iso: string) => {
+  const d = new Date(iso);
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const diffDays = Math.floor((now.setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 86400000);
+  if (diffDays <= 0) {
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  if (diffDays === 1) return 'Yesterday';
+  if (diffDays < 7) return d.toLocaleDateString([], { weekday: 'short' });
+  if (d.getFullYear() !== currentYear) {
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+};
+
+export const ChatList: React.FC<ChatListProps> = ({
+  conversations,
+  onlineUserIds,
+  statusUserIds,
+  onSelect,
+  onAvatarClick,
+  onAction,
+  emptyTitle = 'No chats yet',
+  emptyHint = 'Tap + above to find someone on TalkZone or start a group.',
+}) => {
+  const [menuId, setMenuId] = useState<number | null>(null);
+
+  if (conversations.length === 0) {
+    return (
+      <div className="mx-3 mt-1 mb-28 rounded-[28px] bg-[#181918]/92 border border-white/[0.06] backdrop-blur-xl flex flex-col items-center justify-center py-14 px-6 text-center">
+        <div className="w-12 h-12 rounded-full bg-white/[0.06] flex items-center justify-center text-zinc-400 mb-3">
+          <MessageSquare className="w-5 h-5" />
+        </div>
+        <p className="text-[14.5px] font-medium text-zinc-200">{emptyTitle}</p>
+        <p className="text-[12.5px] text-zinc-500 mt-1 max-w-[240px]">{emptyHint}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-3 mt-1 mb-28 rounded-[28px] bg-[#181918]/95 border border-white/[0.06] overflow-visible shadow-[0_12px_40px_rgba(0,0,0,0.45)]">
+      {conversations.map((conv, idx) => {
+        const preview = conv.lastMessage
+          ? conv.lastMessage.isDeletedEveryone
+            ? 'This message was deleted'
+            : conv.lastMessage.type === 'image'
+            ? 'Photo'
+            : conv.lastMessage.type === 'video'
+            ? 'Video'
+            : conv.lastMessage.type === 'audio'
+            ? 'Voice note'
+            : conv.lastMessage.type === 'file'
+            ? 'Document'
+            : conv.lastMessage.type === 'location'
+            ? 'Location'
+            : conv.lastMessage.type === 'poll'
+            ? `Poll: ${conv.lastMessage.body}`
+            : conv.lastMessage.body
+          : conv.description || 'No messages yet';
+
+        const timeStr = conv.lastMessage
+          ? formatTime(conv.lastMessage.createdAt)
+          : formatTime(conv.updatedAt);
+
+        const isPeerOnline = Boolean(
+          conv.otherUser &&
+            (onlineUserIds?.has(conv.otherUser.id) || conv.otherUser.isOnline)
+        );
+
+        const hasStatus = Boolean(conv.otherUser && statusUserIds?.has(conv.otherUser.id));
+
+        return (
+          <div
+            key={conv.id}
+            className={`relative group flex items-center gap-3.5 px-4 py-3.5 hover:bg-white/[0.045] active:bg-white/[0.07] transition-colors ${
+              idx !== conversations.length - 1 ? 'border-b border-white/[0.045]' : ''
+            } ${idx === 0 ? 'rounded-t-[28px]' : ''} ${
+              idx === conversations.length - 1 ? 'rounded-b-[28px]' : ''
+            }`}
+          >
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => onSelect(conv)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelect(conv);
+                }
+              }}
+              className="flex items-center gap-3.5 flex-1 min-w-0 cursor-pointer focus-visible:outline-none"
+            >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onAvatarClick) onAvatarClick(conv);
+                  else onSelect(conv);
+                }}
+                aria-label={`Preview ${conv.name}`}
+                className={`shrink-0 rounded-full transition-transform active:scale-95 ${
+                  hasStatus ? 'p-[2px] border-2 border-[#25d366]' : ''
+                }`}
+              >
+                <Avatar
+                  src={conv.avatarUrl || undefined}
+                  name={conv.name}
+                  size="md"
+                  isOnline={isPeerOnline}
+                />
+              </button>
+
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2 mb-0.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {conv.type === 'group' && (
+                      <Users className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                    )}
+                    {conv.type === 'channel' && (
+                      <Megaphone className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+                    )}
+                    <h3 className="text-[15px] font-semibold text-[#f4f5f4] truncate tracking-[-0.01em]">
+                      {conv.name}
+                    </h3>
+                  </div>
+                  <span
+                    className={`text-[12px] whitespace-nowrap shrink-0 tabular-nums ${
+                      conv.unreadCount > 0 ? 'text-[#25d366] font-semibold' : 'text-[#848784]'
+                    }`}
+                  >
+                    {timeStr}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <p
+                    className={`text-[13.5px] truncate leading-snug ${
+                      conv.unreadCount > 0 ? 'text-zinc-200 font-medium' : 'text-[#8e908e]'
+                    }`}
+                  >
+                    {preview}
+                  </p>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {conv.isPinned && <Pin className="w-3.5 h-3.5 text-zinc-400" />}
+                    {conv.isMuted && <BellOff className="w-3.5 h-3.5 text-zinc-500" />}
+                    {conv.isFavorite && (
+                      <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+                    )}
+                    {conv.unreadCount > 0 && (
+                      <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-[#22c55e] text-[#08120a] font-bold text-[12px] tabular-nums flex items-center justify-center">
+                        {conv.unreadCount}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                aria-label={`Options for ${conv.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMenuId((curr) => (curr === conv.id ? null : conv.id));
+                }}
+                className="w-8 h-8 rounded-full flex items-center justify-center text-zinc-500 hover:text-white hover:bg-white/[0.08] opacity-60 group-hover:opacity-100 transition"
+              >
+                <MoreHorizontal className="w-4 h-4" />
+              </button>
+
+              {menuId === conv.id && (
+                <div className="absolute right-0 top-9 z-40 w-44 rounded-2xl bg-[#1f201f] border border-white/[0.1] shadow-2xl py-1 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAction(conv, 'pin');
+                      setMenuId(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                  >
+                    <Pin className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>{conv.isPinned ? 'Unpin' : 'Pin chat'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAction(conv, 'favorite');
+                      setMenuId(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                  >
+                    <Star className="w-3.5 h-3.5 text-amber-400" />
+                    <span>{conv.isFavorite ? 'Unfavorite' : 'Favorite'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAction(conv, 'mute');
+                      setMenuId(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                  >
+                    <BellOff className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>{conv.isMuted ? 'Unmute' : 'Mute'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAction(conv, 'archive');
+                      setMenuId(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                  >
+                    <Archive className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>{conv.isArchived ? 'Unarchive' : 'Archive'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAction(conv, 'unread');
+                      setMenuId(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>Mark unread</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onAction(conv, 'delete');
+                      setMenuId(null);
+                    }}
+                    className="w-full px-3.5 py-2 text-[12.5px] text-rose-400 hover:bg-rose-500/10 flex items-center gap-2.5 text-left"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete chat</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};

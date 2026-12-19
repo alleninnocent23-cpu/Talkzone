@@ -1,0 +1,330 @@
+name: Build TalkZone Android APK
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Backend API server URL (leave empty to use default TalkZone server)'
+        required: false
+        type: string
+
+concurrency:
+  group: talkzone-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build TalkZone APK & Web Bundle
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Type-check frontend and backend
+        run: npm run lint
+
+      - name: Build TalkZone web bundle with all features
+        env:
+          VITE_API_BASE_URL: ${{ inputs.server_url || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
+        run: |
+          npm run build
+          test -f dist/index.html
+          test -f dist/manifest.json
+          echo "Built dist/ bundle targeting $VITE_API_BASE_URL"
+
+      - name: Prepare & sync Capacitor Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Generate TalkZone app launcher & notification icons
+        run: |
+          LOGO="public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg"
+          if [ -f "$LOGO" ]; then
+            python3 - <<'PYEOF'
+          import os, sys
+          try:
+              from PIL import Image, ImageDraw
+          except ImportError:
+              import subprocess
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "Pillow"])
+              from PIL import Image, ImageDraw
+
+          src = Image.open("public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg").convert("RGBA")
+          res_root = "android/app/src/main/res"
+
+          def crop_square(img):
+              w, h = img.size
+              side = min(w, h)
+              left = (w - side) // 2
+              top = (h - side) // 2
+              return img.crop((left, top, left + side, top + side))
+
+          sq = crop_square(src)
+
+          densities = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+
+          for folder, size in densities.items():
+              out_dir = os.path.join(res_root, folder)
+              os.makedirs(out_dir, exist_ok=True)
+              icon = sq.resize((size, size), Image.Resampling.LANCZOS)
+              icon.save(os.path.join(out_dir, "ic_launcher.png"))
+              icon.save(os.path.join(out_dir, "ic_launcher_foreground.png"))
+
+              # Circular launcher icon
+              mask = Image.new("L", (size, size), 0)
+              draw = ImageDraw.Draw(mask)
+              draw.ellipse((0, 0, size - 1, size - 1), fill=255)
+              round_icon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              round_icon.paste(icon, (0, 0), mask)
+              round_icon.save(os.path.join(out_dir, "ic_launcher_round.png"))
+
+          # Status-bar notification icon (drawable)
+          notif_dir = os.path.join(res_root, "drawable")
+          os.makedirs(notif_dir, exist_ok=True)
+          notif = sq.resize((96, 96), Image.Resampling.LANCZOS).convert("L")
+          notif_rgba = Image.new("RGBA", (96, 96), (255, 255, 255, 0))
+          mask_n = Image.new("L", (96, 96), 0)
+          ImageDraw.Draw(mask_n).ellipse((6, 6, 90, 90), fill=255)
+          notif_alpha = notif.point(lambda p: 255 if p > 80 else 0)
+          combined = Image.new("L", (96, 96), 0)
+          combined.paste(notif_alpha, (0, 0), mask_n)
+          notif_rgba.putalpha(combined)
+          notif_rgba.save(os.path.join(notif_dir, "ic_stat_talkzone.png"))
+          print("Generated TalkZone launcher and notification icons.")
+          PYEOF
+          else
+            echo "Logo file not found at $LOGO — keeping default Android icons."
+          fi
+
+      - name: Configure AndroidManifest permissions & hardware acceleration
+        run: |
+          python3 - <<'PYEOF'
+          import os, xml.etree.ElementTree as ET
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          ANDROID = "{http://schemas.android.com/apk/res/android}"
+
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+
+          permissions = [
+              ("android.permission.INTERNET", {}),
+              ("android.permission.ACCESS_NETWORK_STATE", {}),
+              ("android.permission.ACCESS_WIFI_STATE", {}),
+              ("android.permission.CAMERA", {}),
+              ("android.permission.RECORD_AUDIO", {}),
+              ("android.permission.MODIFY_AUDIO_SETTINGS", {}),
+              ("android.permission.BLUETOOTH", {f"{ANDROID}maxSdkVersion": "30"}),
+              ("android.permission.BLUETOOTH_CONNECT", {}),
+              ("android.permission.READ_MEDIA_IMAGES", {}),
+              ("android.permission.READ_MEDIA_VIDEO", {}),
+              ("android.permission.READ_MEDIA_AUDIO", {}),
+              ("android.permission.READ_EXTERNAL_STORAGE", {f"{ANDROID}maxSdkVersion": "32"}),
+              ("android.permission.ACCESS_FINE_LOCATION", {}),
+              ("android.permission.ACCESS_COARSE_LOCATION", {}),
+              ("android.permission.POST_NOTIFICATIONS", {}),
+              ("android.permission.VIBRATE", {}),
+              ("android.permission.WAKE_LOCK", {}),
+          ]
+
+          existing = {
+              el.attrib.get(f"{ANDROID}name")
+              for el in root.findall("uses-permission")
+          }
+
+          for name, extra in permissions:
+              if name not in existing:
+                  attrs = {f"{ANDROID}name": name, **extra}
+                  ET.SubElement(root, "uses-permission", attrs)
+
+          app = root.find("application")
+          if app is not None:
+              # Smooth video backgrounds, video avatars, video statuses & blur-fade headers
+              app.set(f"{ANDROID}hardwareAccelerated", "true")
+              app.set(f"{ANDROID}requestLegacyExternalStorage", "true")
+
+              # Default notification icon if generated
+              if os.path.exists("android/app/src/main/res/drawable/ic_stat_talkzone.png"):
+                  meta_name = "com.google.firebase.messaging.default_notification_icon"
+                  found = any(
+                      m.attrib.get(f"{ANDROID}name") == meta_name
+                      for m in app.findall("meta-data")
+                  )
+                  if not found:
+                      ET.SubElement(app, "meta-data", {
+                          f"{ANDROID}name": meta_name,
+                          f"{ANDROID}resource": "@drawable/ic_stat_talkzone",
+                      })
+
+              # Keep floating transparent composer bar positioned cleanly above keyboard
+              for act in app.findall("activity"):
+                  if act.attrib.get(f"{ANDROID}name", "").endswith("MainActivity"):
+                      act.set(f"{ANDROID}windowSoftInputMode", "adjustResize")
+                      act.set(f"{ANDROID}hardwareAccelerated", "true")
+
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+          print("Updated AndroidManifest.xml with full TalkZone permissions & flags.")
+          PYEOF
+
+      - name: Configure Android WebView for local storage, media & autoplay
+        run: |
+          python3 - <<'PYEOF'
+          import glob, os
+
+          candidates = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
+          if not candidates:
+              print("MainActivity.java not found — skipping WebView tuning.")
+              raise SystemExit(0)
+
+          path = candidates[0]
+          with open(path, "r", encoding="utf-8") as f:
+              src = f.read()
+
+          if "setMediaPlaybackRequiresUserGesture" in src:
+              print("MainActivity.java already configured.")
+              raise SystemExit(0)
+
+          imports = """import android.graphics.Color;
+          import android.os.Bundle;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          """
+
+          override_block = """
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().setStatusBarColor(Color.parseColor("#0c0d0c"));
+                  getWindow().setNavigationBarColor(Color.parseColor("#0c0d0c"));
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      WebView webView = getBridge().getWebView();
+                      webView.setBackgroundColor(Color.parseColor("#0c0d0c"));
+                      WebSettings settings = webView.getSettings();
+                      settings.setDomStorageEnabled(true);
+                      settings.setDatabaseEnabled(true);
+                      settings.setAllowFileAccess(true);
+                      settings.setAllowContentAccess(true);
+                      settings.setMediaPlaybackRequiresUserGesture(false);
+                  }
+              }
+          """
+
+          if "import android.os.Bundle;" not in src:
+              src = src.replace("import com.getcapacitor.BridgeActivity;", imports + "import com.getcapacitor.BridgeActivity;")
+
+          if "public class MainActivity extends BridgeActivity {}" in src:
+              src = src.replace(
+                  "public class MainActivity extends BridgeActivity {}",
+                  "public class MainActivity extends BridgeActivity {\n" + override_block + "\n}",
+              )
+          else:
+              idx = src.rfind("}")
+              if idx != -1:
+                  src = src[:idx] + override_block + "\n}\n"
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(src)
+          print(f"Configured {path} for IndexedDB, autoplay video backgrounds, and dark system bars.")
+          PYEOF
+
+      - name: Build Android debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Build signed release APK (when keystore secrets are configured)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: android
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "No Android keystore secrets configured — skipping signed release APK."
+            exit 0
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
+          ./gradlew assembleRelease --no-daemon \
+            -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          rm -f app/release.keystore
+
+      - name: Verify APK output & write build summary
+        run: |
+          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$DEBUG_APK"
+          SIZE=$(du -h "$DEBUG_APK" | cut -f1)
+          {
+            echo "## TalkZone Android APK Build Ready"
+            echo ""
+            echo "- **Debug APK**: \`app-debug.apk\` ($SIZE)"
+            echo "- **Artifact**: Download \`TalkZone-APK\` below to install on Android"
+            echo "- **Included Features**:"
+            echo "  - Real-time chats, groups, communities, channels & live typing bubbles"
+            echo "  - Voice & video calling (email & phone accounts supported)"
+            echo "  - Full transparent blur-fade headers & collapsible portrait header"
+            echo "  - Profile preview popup on avatar tap & Profile Settings on own portrait tap"
+            echo "  - Multi-slide photo, video & text statuses with duration progress lines, hold-to-pause & transparent captions"
+            echo "  - Device-local IndexedDB storage for photos, videos, custom chat/UI video backgrounds & sound stickers"
+            echo "  - Custom sticker creator with sections, audio mute/unmute & chat bubble gestures (tap menu, long-press emoji, swipe reply)"
+            echo "  - Add contacts with Invite flow, chat date dividers, started-date badges & Load earlier messages pagination"
+            echo "  - Interactive Maya Lin demo chat, Firebase auth, and TalkZone launcher/notification icons"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload TalkZone Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TalkZone-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Upload Signed Release APK (if built)
+        if: hashFiles('android/app/build/outputs/apk/release/app-release.apk') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: TalkZone-APK-Release
+          path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+
+      - name: Upload Web Build
+        uses: actions/upload-artifact@v4
+        with:
+          name: talkzone-dist
+          path: dist/
+          retention-days: 14

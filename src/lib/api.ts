@@ -1,0 +1,471 @@
+import { authFetch } from './firebase';
+import type {
+  CallLogEntry,
+  ChatMessage,
+  ConversationMemberInfo,
+  ConversationSummary,
+  DbUser,
+  PublicUser,
+  SessionEntry,
+  StatusItem,
+} from '../types';
+
+async function jsonOrThrow<T>(res: Response): Promise<T> {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  async getMe(): Promise<DbUser> {
+    const res = await authFetch('/api/me');
+    const data = await jsonOrThrow<{ user: DbUser }>(res);
+    return data.user;
+  },
+  async updateMe(patch: Partial<DbUser>): Promise<DbUser> {
+    const res = await authFetch('/api/me', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    const data = await jsonOrThrow<{ user: DbUser }>(res);
+    return data.user;
+  },
+  async setPin(pin: string | null): Promise<{ hasAppLock: boolean }> {
+    const res = await authFetch('/api/me/pin', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+    return jsonOrThrow(res);
+  },
+  async verifyPin(pin: string): Promise<boolean> {
+    const res = await authFetch('/api/me/pin/verify', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+    const data = await jsonOrThrow<{ valid: boolean }>(res);
+    return data.valid;
+  },
+  async deleteAccount(): Promise<void> {
+    const res = await authFetch('/api/me', { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async getSessions(): Promise<SessionEntry[]> {
+    const res = await authFetch('/api/me/sessions');
+    const data = await jsonOrThrow<{ sessions: SessionEntry[] }>(res);
+    return data.sessions;
+  },
+  async removeSession(id: number): Promise<void> {
+    const res = await authFetch(`/api/me/sessions/${id}`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async searchUsers(q: string): Promise<PublicUser[]> {
+    const res = await authFetch(`/api/users/search?q=${encodeURIComponent(q)}`);
+    const data = await jsonOrThrow<{ users: PublicUser[] }>(res);
+    return data.users;
+  },
+  async getBlocks(): Promise<PublicUser[]> {
+    const res = await authFetch('/api/blocks');
+    const data = await jsonOrThrow<{ blocked: PublicUser[] }>(res);
+    return data.blocked;
+  },
+  async blockUser(userId: number): Promise<void> {
+    const res = await authFetch(`/api/users/${userId}/block`, { method: 'POST' });
+    await jsonOrThrow(res);
+  },
+  async unblockUser(userId: number): Promise<void> {
+    const res = await authFetch(`/api/users/${userId}/block`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async report(payload: {
+    targetUserId?: number | null;
+    conversationId?: number | null;
+    reason: string;
+  }): Promise<void> {
+    const res = await authFetch('/api/reports', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    await jsonOrThrow(res);
+  },
+  async uploadDataUrl(
+    dataUrl: string,
+    fileName?: string
+  ): Promise<{ url: string; mime: string; fileName: string; size: number }> {
+    const res = await authFetch('/api/upload', {
+      method: 'POST',
+      body: JSON.stringify({ dataUrl, fileName }),
+    });
+    return jsonOrThrow(res);
+  },
+  async uploadRelayMedia(payload: {
+    mediaId: string;
+    conversationId: number;
+    dataUrl: string;
+    fileName?: string;
+  }): Promise<{ mediaUrl: string; mime: string; fileName: string; size: number }> {
+    const res = await authFetch('/api/media/relay', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return jsonOrThrow(res);
+  },
+  async fetchRelayMedia(
+    mediaId: string
+  ): Promise<{ blob: Blob; mime: string; fileName: string }> {
+    const res = await authFetch(`/api/media/relay/${encodeURIComponent(mediaId)}`);
+    if (!res.ok) {
+      throw new Error('Media no longer cached on relay');
+    }
+    const blob = await res.blob();
+    const mime = res.headers.get('Content-Type') || blob.type || 'application/octet-stream';
+    const rawName = res.headers.get('X-File-Name');
+    const fileName = rawName ? decodeURIComponent(rawName) : 'talkzone-media';
+    return { blob, mime, fileName };
+  },
+  async ackRelayMedia(mediaId: string): Promise<void> {
+    await authFetch(`/api/media/relay/${encodeURIComponent(mediaId)}/ack`, {
+      method: 'POST',
+    });
+  },
+  async getConversations(): Promise<ConversationSummary[]> {
+    const res = await authFetch('/api/conversations');
+    const data = await jsonOrThrow<{ conversations: ConversationSummary[] }>(res);
+    return data.conversations;
+  },
+  async startDirectChat(userId: number): Promise<ConversationSummary> {
+    const res = await authFetch('/api/conversations/direct', {
+      method: 'POST',
+      body: JSON.stringify({ userId }),
+    });
+    const data = await jsonOrThrow<{ conversation: ConversationSummary }>(res);
+    return data.conversation;
+  },
+  async createGroup(payload: {
+    type: 'group' | 'channel' | 'community';
+    name: string;
+    description?: string;
+    avatarUrl?: string | null;
+    memberIds?: number[];
+    requireApproval?: boolean;
+    announcementOnly?: boolean;
+    communityId?: number | null;
+  }): Promise<ConversationSummary> {
+    const res = await authFetch('/api/conversations/group', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await jsonOrThrow<{ conversation: ConversationSummary }>(res);
+    return data.conversation;
+  },
+  async getConversationInfo(id: number): Promise<{
+    conversation: Record<string, unknown>;
+    members: ConversationMemberInfo[];
+  }> {
+    const res = await authFetch(`/api/conversations/${id}`);
+    return jsonOrThrow(res);
+  },
+  async updateConversation(id: number, patch: Record<string, unknown>): Promise<void> {
+    const res = await authFetch(`/api/conversations/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    await jsonOrThrow(res);
+  },
+  async updateChatSettings(
+    id: number,
+    patch: {
+      isPinned?: boolean;
+      isArchived?: boolean;
+      isMuted?: boolean;
+      isFavorite?: boolean;
+      folder?: string | null;
+      markUnread?: boolean;
+      clearHistory?: boolean;
+    }
+  ): Promise<void> {
+    const res = await authFetch(`/api/conversations/${id}/settings`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    });
+    await jsonOrThrow(res);
+  },
+  async addMember(convId: number, userId: number): Promise<void> {
+    const res = await authFetch(`/api/conversations/${convId}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ userId }),
+    });
+    await jsonOrThrow(res);
+  },
+  async updateMember(
+    convId: number,
+    userId: number,
+    patch: { role?: 'admin' | 'member'; status?: 'active' }
+  ): Promise<void> {
+    const res = await authFetch(`/api/conversations/${convId}/members/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    await jsonOrThrow(res);
+  },
+  async removeMember(convId: number, userId: number): Promise<void> {
+    const res = await authFetch(`/api/conversations/${convId}/members/${userId}`, {
+      method: 'DELETE',
+    });
+    await jsonOrThrow(res);
+  },
+  async deleteConversation(convId: number): Promise<void> {
+    const res = await authFetch(`/api/conversations/${convId}`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async joinByInvite(code: string): Promise<{ status: string; conversationId: number; name: string }> {
+    const res = await authFetch(`/api/conversations/join/${encodeURIComponent(code)}`, {
+      method: 'POST',
+    });
+    return jsonOrThrow(res);
+  },
+  async discoverChannels(): Promise<
+    Array<{
+      id: number;
+      name: string;
+      description: string | null;
+      avatarUrl: string | null;
+      inviteCode: string | null;
+      followerCount: number;
+      isFollowing: boolean;
+    }>
+  > {
+    const res = await authFetch('/api/channels/discover');
+    const data = await jsonOrThrow<{
+      channels: Array<{
+        id: number;
+        name: string;
+        description: string | null;
+        avatarUrl: string | null;
+        inviteCode: string | null;
+        followerCount: number;
+        isFollowing: boolean;
+      }>;
+    }>(res);
+    return data.channels;
+  },
+  async followChannel(id: number): Promise<void> {
+    const res = await authFetch(`/api/channels/${id}/follow`, { method: 'POST' });
+    await jsonOrThrow(res);
+  },
+  async unfollowChannel(id: number): Promise<void> {
+    const res = await authFetch(`/api/channels/${id}/follow`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async getMessages(convId: number, opts?: { search?: string; beforeId?: number }): Promise<ChatMessage[]> {
+    const params = new URLSearchParams();
+    params.set('limit', '80');
+    if (opts?.search) params.set('search', opts.search);
+    if (opts?.beforeId) params.set('beforeId', String(opts.beforeId));
+    const res = await authFetch(`/api/conversations/${convId}/messages?${params.toString()}`);
+    const data = await jsonOrThrow<{ messages: ChatMessage[] }>(res);
+    return data.messages;
+  },
+  async sendMessage(
+    convId: number,
+    payload: {
+      clientMsgId?: string;
+      type?: string;
+      body: string;
+      mediaUrl?: string | null;
+      mediaName?: string | null;
+      mediaMime?: string | null;
+      replyToId?: number | null;
+      forwardedFromId?: number | null;
+      metadata?: Record<string, unknown> | null;
+    }
+  ): Promise<ChatMessage> {
+    const res = await authFetch(`/api/conversations/${convId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await jsonOrThrow<{ message: ChatMessage }>(res);
+    return data.message;
+  },
+  async markRead(convId: number): Promise<void> {
+    const res = await authFetch(`/api/conversations/${convId}/read`, { method: 'POST' });
+    await jsonOrThrow(res);
+  },
+  async editMessage(id: number, body: string): Promise<void> {
+    const res = await authFetch(`/api/messages/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ body }),
+    });
+    await jsonOrThrow(res);
+  },
+  async deleteMessage(id: number, scope: 'me' | 'everyone'): Promise<void> {
+    const res = await authFetch(`/api/messages/${id}?scope=${scope}`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async reactMessage(id: number, emoji: string): Promise<void> {
+    const res = await authFetch(`/api/messages/${id}/react`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji }),
+    });
+    await jsonOrThrow(res);
+  },
+  async starMessage(id: number): Promise<{ isStarred: boolean }> {
+    const res = await authFetch(`/api/messages/${id}/star`, { method: 'POST' });
+    return jsonOrThrow(res);
+  },
+  async pinMessage(id: number): Promise<{ isPinned: boolean }> {
+    const res = await authFetch(`/api/messages/${id}/pin`, { method: 'POST' });
+    return jsonOrThrow(res);
+  },
+  async votePoll(id: number, optionId: string): Promise<void> {
+    const res = await authFetch(`/api/messages/${id}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ optionId }),
+    });
+    await jsonOrThrow(res);
+  },
+  async exportChat(convId: number): Promise<Blob> {
+    const res = await authFetch(`/api/conversations/${convId}/export`);
+    if (!res.ok) throw new Error('Export failed');
+    return res.blob();
+  },
+  async globalSearch(q: string): Promise<{
+    messages: Array<{ id: number; conversationId: number; body: string; senderName: string; createdAt: string }>;
+    users: PublicUser[];
+  }> {
+    const res = await authFetch(`/api/search?q=${encodeURIComponent(q)}`);
+    return jsonOrThrow(res);
+  },
+  async getStatuses(): Promise<StatusItem[]> {
+    const res = await authFetch('/api/statuses');
+    const data = await jsonOrThrow<{ statuses: StatusItem[] }>(res);
+    return data.statuses;
+  },
+  async postStatus(payload: {
+    type: 'text' | 'image' | 'video';
+    content: string;
+    mediaUrl?: string | null;
+    backgroundColor?: string;
+    caption?: string | null;
+  }): Promise<void> {
+    const res = await authFetch('/api/statuses', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    await jsonOrThrow(res);
+  },
+  async deleteStatus(id: number): Promise<void> {
+    const res = await authFetch(`/api/statuses/${id}`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async viewStatus(id: number, reaction?: string | null): Promise<void> {
+    const res = await authFetch(`/api/statuses/${id}/view`, {
+      method: 'POST',
+      body: JSON.stringify({ reaction: reaction ?? null }),
+    });
+    await jsonOrThrow(res);
+  },
+  async getCalls(): Promise<CallLogEntry[]> {
+    const res = await authFetch('/api/calls');
+    const data = await jsonOrThrow<{ calls: CallLogEntry[] }>(res);
+    return data.calls;
+  },
+  async createCallLog(payload: {
+    conversationId?: number | null;
+    calleeId?: number | null;
+    isVideo: boolean;
+    status: string;
+  }): Promise<{ call: { id: number } }> {
+    const res = await authFetch('/api/calls', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return jsonOrThrow(res);
+  },
+  async updateCallLog(id: number, patch: { status?: string; durationSeconds?: number }): Promise<void> {
+    const res = await authFetch(`/api/calls/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    await jsonOrThrow(res);
+  },
+  async askAI(
+    prompt: string,
+    history: Array<{ role: 'user' | 'assistant'; text: string }>
+  ): Promise<string> {
+    const res = await authFetch('/api/ai/assistant', {
+      method: 'POST',
+      body: JSON.stringify({ prompt, history }),
+    });
+    const data = await jsonOrThrow<{ reply: string }>(res);
+    return data.reply;
+  },
+  async translateText(text: string, targetLanguage: string): Promise<string> {
+    const res = await authFetch('/api/ai/translate', {
+      method: 'POST',
+      body: JSON.stringify({ text, targetLanguage }),
+    });
+    const data = await jsonOrThrow<{ translation: string }>(res);
+    return data.translation;
+  },
+};
+
+// Client-side image compression before upload (low data usage)
+export function compressImageFile(file: File, maxDim = 1280, quality = 0.82): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => resolve(String(reader.result));
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const w = Math.round(img.width * scale);
+        const h = Math.round(img.height * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsDataURL(file);
+  });
+}
+
+// Notification chime via Web Audio API
+export const playNotificationSound = () => {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(659.25, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(987.77, ctx.currentTime + 0.14);
+    gain.gain.setValueAtTime(0.11, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.34);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.35);
+  } catch {
+    // Blocked before user gesture
+  }
+};
