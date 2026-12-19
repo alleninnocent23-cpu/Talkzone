@@ -12,7 +12,11 @@
     "lint": "tsc --noEmit",
     "android:sync": "npm run build && npx cap sync android"
   },
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "dependencies": {
+    "@capacitor-firebase/authentication": "^9.0.0",
     "@capacitor/android": "^9.2.0",
     "@capacitor/cli": "^9.2.0",
     "@capacitor/core": "^9.2.0",
@@ -40,7 +44,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

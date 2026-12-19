@@ -25,10 +25,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Set up Java 21 (Temurin)
         uses: actions/setup-java@v4
@@ -36,11 +36,19 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Set up Python 3 for icon generation
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Set up Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
       - name: Install dependencies
         run: npm install
+
+      - name: Install Pillow for icon generation
+        run: python -m pip install --upgrade pip Pillow
 
       - name: Type-check frontend and backend
         run: npm run lint
@@ -61,18 +69,114 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Configure native Firebase Authentication
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          variables_path = Path("android/variables.gradle")
+          variables = variables_path.read_text(encoding="utf-8")
+          if "rgcfaIncludeGoogle" not in variables:
+              variables = variables.replace(
+                  "ext {",
+                  "ext {\n    rgcfaIncludeGoogle = true",
+                  1,
+              )
+          else:
+              variables, count = re.subn(
+                  r"(?m)^\s*rgcfaIncludeGoogle\s*=.*$",
+                  "    rgcfaIncludeGoogle = true",
+                  variables,
+              )
+              if count != 1:
+                  raise SystemExit("Could not enable native Google Sign-In in variables.gradle")
+          variables_path.write_text(variables, encoding="utf-8")
+
+          raw_config = os.environ.get("ANDROID_GOOGLE_SERVICES_JSON", "")
+          if not raw_config:
+              raise SystemExit(
+                  "Set the ANDROID_GOOGLE_SERVICES_JSON Actions secret to build the "
+                  "native-auth APK."
+              )
+
+          required_secrets = (
+              "ANDROID_KEYSTORE_B64",
+              "ANDROID_KEYSTORE_PASSWORD",
+              "ANDROID_KEY_ALIAS",
+              "ANDROID_KEY_PASSWORD",
+          )
+          missing_secrets = [
+              name for name in required_secrets if not os.environ.get(name)
+          ]
+          if missing_secrets:
+              raise SystemExit(
+                  "Set the Android signing Actions secrets before building native auth: "
+                  + ", ".join(missing_secrets)
+              )
+
+          config = json.loads(raw_config)
+          project_id = config.get("project_info", {}).get("project_id")
+          expected_project_id = json.loads(
+              Path("firebase-applet-config.json").read_text(encoding="utf-8")
+          ).get("projectId")
+          if project_id != expected_project_id:
+              raise SystemExit("google-services.json belongs to a different Firebase project")
+
+          package_name = "com.talkzone.app"
+          clients = config.get("client", [])
+          if not any(
+              client.get("client_info", {})
+              .get("android_client_info", {})
+              .get("package_name") == package_name
+              for client in clients
+          ):
+              raise SystemExit(
+                  f"google-services.json has no Android app registered as {package_name}"
+              )
+
+          Path("android/app/google-services.json").write_text(raw_config, encoding="utf-8")
+          print("Configured native Firebase Authentication for Android.")
+          PYEOF
+
+      - name: Configure Android 8+ compatibility
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          import re
+
+          path = Path("android/variables.gradle")
+          if not path.is_file():
+              raise SystemExit(f"Expected generated Gradle settings at {path}")
+
+          source = path.read_text(encoding="utf-8")
+          updated, count = re.subn(
+              r"(?m)^(\s*minSdkVersion\s*=\s*)\d+",
+              r"\g<1>26",
+              source,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected one minSdkVersion setting in {path}, found {count}")
+
+          path.write_text(updated, encoding="utf-8")
+          print("Pinned minSdkVersion to 26 (Android 8.0). ABI splits remain disabled; building one APK.")
+          PYEOF
+
       - name: Generate TalkZone app launcher & notification icons
         run: |
           LOGO="public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg"
           if [ -f "$LOGO" ]; then
             python3 - <<'PYEOF'
-          import os, sys
-          try:
-              from PIL import Image, ImageDraw
-          except ImportError:
-              import subprocess
-              subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "Pillow"])
-              from PIL import Image, ImageDraw
+          import os
+          from PIL import Image, ImageDraw
 
           src = Image.open("public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg").convert("RGBA")
           res_root = "android/app/src/main/res"
@@ -202,6 +306,7 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import glob, os
+          import re
 
           candidates = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
           if not candidates:
@@ -212,17 +317,17 @@ jobs:
           with open(path, "r", encoding="utf-8") as f:
               src = f.read()
 
-          if "setMediaPlaybackRequiresUserGesture" in src:
-              print("MainActivity.java already configured.")
-              raise SystemExit(0)
+          package_match = re.search(r"^package\s+[^;]+;", src, re.MULTILINE)
+          package_line = package_match.group(0) if package_match else "package com.talkzone.app;"
+          src = package_line + """
 
-          imports = """import android.graphics.Color;
+          import android.graphics.Color;
           import android.os.Bundle;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
-          """
+          import com.getcapacitor.BridgeActivity;
 
-          override_block = """
+          public class MainActivity extends BridgeActivity {
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
@@ -239,31 +344,34 @@ jobs:
                       settings.setMediaPlaybackRequiresUserGesture(false);
                   }
               }
+          }
           """
-
-          if "import android.os.Bundle;" not in src:
-              src = src.replace("import com.getcapacitor.BridgeActivity;", imports + "import com.getcapacitor.BridgeActivity;")
-
-          if "public class MainActivity extends BridgeActivity {}" in src:
-              src = src.replace(
-                  "public class MainActivity extends BridgeActivity {}",
-                  "public class MainActivity extends BridgeActivity {\n" + override_block + "\n}",
-              )
-          else:
-              idx = src.rfind("}")
-              if idx != -1:
-                  src = src[:idx] + override_block + "\n}\n"
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(src)
           print(f"Configured {path} for IndexedDB, autoplay video backgrounds, and dark system bars.")
           PYEOF
 
-      - name: Build Android debug APK
+      - name: Build universal Android 8+ debug APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
+            ./gradlew assembleDebug --no-daemon \
+              -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+            rm -f app/release.keystore
+          else
+            ./gradlew assembleDebug --no-daemon
+          fi
 
       - name: Build signed release APK (when keystore secrets are configured)
         env:
@@ -295,6 +403,7 @@ jobs:
             echo ""
             echo "- **Debug APK**: \`app-debug.apk\` ($SIZE)"
             echo "- **Artifact**: Download \`TalkZone-APK\` below to install on Android"
+            echo "- **Native Firebase Auth**: Android Firebase configuration included"
             echo "- **Included Features**:"
             echo "  - Real-time chats, groups, communities, channels & live typing bubbles"
             echo "  - Voice & video calling (email & phone accounts supported)"
