@@ -12,6 +12,9 @@
     "lint": "tsc --noEmit",
     "android:sync": "npm run build && npx cap sync android"
   },
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "dependencies": {
     "@capacitor/android": "^9.2.0",
     "@capacitor/cli": "^9.2.0",
