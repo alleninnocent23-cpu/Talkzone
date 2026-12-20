@@ -1,16 +1,91 @@
 import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { TALKZONE_LOGO_URL } from '../data';
 
 const ANDROID_CHANNEL_ID = 'chathub_messages';
+const CHAT_ACTION_TYPE_ID = 'chathub_chat_reply';
+const BADGE_LOGO_URL = '/assets/chathub-notif-badge.png';
+const NOTIF_STACK_KEY = 'chathub_notif_stack_v1';
+
 let channelReady = false;
-let nextNotifId = Math.floor(Date.now() % 1_000_000);
+let actionTypesReady = false;
+
+interface StackedConversationNotif {
+  baseTitle: string;
+  items: string[];
+  totalCount: number;
+  updatedAt: number;
+}
+
+type NotifStackMap = Record<string, StackedConversationNotif>;
 
 function isNative(): boolean {
   try {
     return Capacitor.isNativePlatform();
   } catch {
     return false;
+  }
+}
+
+function getConvNotificationId(conversationId?: number, tag?: string): number {
+  if (conversationId && Number.isInteger(conversationId) && conversationId > 0) {
+    return 100_000 + (Math.abs(conversationId) % 900_000);
+  }
+  const source = tag || 'chathub-alert';
+  let hash = 0;
+  for (let i = 0; i < source.length; i++) {
+    hash = ((hash << 5) - hash + source.charCodeAt(i)) | 0;
+  }
+  return 1_000_000 + (Math.abs(hash) % 900_000);
+}
+
+function loadStackMap(): NotifStackMap {
+  try {
+    const raw = localStorage.getItem(NOTIF_STACK_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as NotifStackMap) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveStackMap(map: NotifStackMap): void {
+  try {
+    localStorage.setItem(NOTIF_STACK_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function pushStackEntry(
+  conversationId: number,
+  baseTitle: string,
+  line: string
+): StackedConversationNotif {
+  const map = loadStackMap();
+  const key = String(conversationId);
+  const existing = map[key];
+  const prevItems = Array.isArray(existing?.items) ? existing.items : [];
+  const prevCount = Number(existing?.totalCount) || 0;
+  const nextEntry: StackedConversationNotif = {
+    baseTitle: existing?.baseTitle || baseTitle,
+    items: [...prevItems, line].filter(Boolean).slice(-6),
+    totalCount: prevCount + 1,
+    updatedAt: Date.now(),
+  };
+  map[key] = nextEntry;
+  saveStackMap(map);
+  return nextEntry;
+}
+
+function clearStackEntry(conversationId: number): void {
+  const map = loadStackMap();
+  const key = String(conversationId);
+  if (key in map) {
+    delete map[key];
+    saveStackMap(map);
   }
 }
 
@@ -46,6 +121,33 @@ export async function initOutsideNotifications(): Promise<boolean> {
           lights: true,
           lightColor: '#25d366',
         }).catch(() => {});
+      }
+      if (!actionTypesReady) {
+        actionTypesReady = true;
+        await LocalNotifications.registerActionTypes({
+          types: [
+            {
+              id: CHAT_ACTION_TYPE_ID,
+              actions: [
+                {
+                  id: 'reply',
+                  title: 'Reply',
+                  foreground: false,
+                  input: true,
+                  inputButtonTitle: 'Send',
+                  inputPlaceholder: 'Type a reply...',
+                },
+                {
+                  id: 'mark_read',
+                  title: 'Mark read',
+                  foreground: false,
+                },
+              ],
+            },
+          ],
+        }).catch(() => {
+          actionTypesReady = false;
+        });
       }
       return true;
     } catch {
@@ -139,29 +241,93 @@ export async function unregisterBackgroundPush(
   }
 }
 
+export async function clearConversationNotification(conversationId: number): Promise<void> {
+  if (!Number.isInteger(conversationId) || conversationId <= 0) return;
+  clearStackEntry(conversationId);
+
+  if (isNative()) {
+    const notifId = getConvNotificationId(conversationId);
+    await LocalNotifications.removeDeliveredNotificationsById({ ids: [notifId] }).catch(() => {});
+    await LocalNotifications.cancel({ notifications: [{ id: notifId }] }).catch(() => {});
+    return;
+  }
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration('/');
+      if (reg && typeof reg.getNotifications === 'function') {
+        const list = await reg.getNotifications({ tag: `chathub-conv-${conversationId}` });
+        for (const n of list) {
+          n.close();
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function minimizeAppIfNative(): Promise<void> {
+  if (!isNative()) return;
+  try {
+    await CapApp.minimizeApp();
+  } catch {
+    // ignore
+  }
+}
+
 export async function sendOutsideNotification(opts: {
   title: string;
   body: string;
   conversationId?: number;
+  senderName?: string;
+  conversationName?: string;
+  isGroup?: boolean;
+  tag?: string;
 }): Promise<boolean> {
   const title = opts.title || 'ChatHub';
   const body = opts.body || '';
+  const convId =
+    opts.conversationId && Number.isInteger(opts.conversationId) && opts.conversationId > 0
+      ? opts.conversationId
+      : undefined;
+  const tag = opts.tag || (convId ? `chathub-conv-${convId}` : 'chathub-alert');
+
+  const line =
+    convId && opts.isGroup && opts.senderName
+      ? `${opts.senderName}: ${body}`
+      : body;
+  const baseTitle = opts.conversationName || title;
+  const stack = convId ? pushStackEntry(convId, baseTitle, line) : null;
 
   if (isNative()) {
     try {
       const allowed = await initOutsideNotifications();
       if (!allowed) return false;
-      nextNotifId = (nextNotifId % 2_000_000_000) + 1;
+
+      const notifId = getConvNotificationId(convId, tag);
+      const isMulti = Boolean(stack && stack.totalCount > 1);
+      const displayTitle =
+        isMulti && stack ? `${stack.baseTitle} (${stack.totalCount} messages)` : title;
+      const inboxLines = stack ? stack.items.slice(-5) : undefined;
+
       await LocalNotifications.schedule({
         notifications: [
           {
-            id: nextNotifId,
-            title,
-            body,
+            id: notifId,
+            title: displayTitle,
+            body: line,
+            largeBody: inboxLines && inboxLines.length > 1 ? inboxLines.join('\n') : undefined,
+            inboxList: isMulti ? inboxLines : undefined,
+            summaryText: isMulti && stack ? `${stack.totalCount} new messages` : undefined,
+            badge: stack?.totalCount,
             channelId: ANDROID_CHANNEL_ID,
             smallIcon: 'ic_stat_chathub',
+            largeIcon: 'ic_notif_large',
             iconColor: '#25d366',
-            extra: opts.conversationId ? { conversationId: opts.conversationId } : undefined,
+            autoCancel: true,
+            actionTypeId: convId ? CHAT_ACTION_TYPE_ID : undefined,
+            extra: convId ? { conversationId: convId, title: baseTitle } : undefined,
           },
         ],
       });
@@ -182,20 +348,112 @@ export async function sendOutsideNotification(opts: {
         (await navigator.serviceWorker.getRegistration()) ||
         (await navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => undefined));
       if (reg && typeof reg.showNotification === 'function') {
-        await reg.showNotification(title, {
-          body,
+        let count = stack?.totalCount || 1;
+        let lines = stack?.items || [line];
+        let resolvedBaseTitle = stack?.baseTitle || baseTitle;
+        let replyToken: string | null = null;
+
+        try {
+          const existing = await reg.getNotifications({ tag });
+          const prev = existing[existing.length - 1];
+          const prevData = (prev?.data || {}) as {
+            lines?: unknown;
+            count?: unknown;
+            baseTitle?: unknown;
+            replyToken?: unknown;
+          };
+          if (typeof prevData.replyToken === 'string') {
+            replyToken = prevData.replyToken;
+          }
+          if (convId && prev) {
+            const prevLines = Array.isArray(prevData.lines)
+              ? (prevData.lines.filter((x): x is string => typeof x === 'string'))
+              : prev.body
+                ? [prev.body]
+                : [];
+            const prevCount = Number(prevData.count) || prevLines.length || 0;
+            if (prevCount >= count) {
+              count = prevCount + 1;
+              lines = [...prevLines, line].filter(Boolean).slice(-6);
+            }
+            if (typeof prevData.baseTitle === 'string' && prevData.baseTitle) {
+              resolvedBaseTitle = prevData.baseTitle;
+            }
+          }
+        } catch {
+          // ignore getNotifications fallback
+        }
+
+        const displayTitle =
+          convId && count > 1 ? `${resolvedBaseTitle} (${count} messages)` : title;
+        const displayBody =
+          convId && count > 1
+            ? count > 5
+              ? `${lines.slice(-4).join('\n')}\n+${count - 4} earlier messages`
+              : lines.join('\n')
+            : line;
+
+        const swOptions: NotificationOptions & {
+          renotify?: boolean;
+          actions?: Array<{
+            action: string;
+            title: string;
+            type?: string;
+            placeholder?: string;
+          }>;
+        } = {
+          body: displayBody,
           icon: TALKZONE_LOGO_URL,
-          badge: TALKZONE_LOGO_URL,
-          tag: opts.conversationId ? `chathub-conv-${opts.conversationId}` : 'chathub-alert',
-          data: opts.conversationId ? { conversationId: opts.conversationId } : undefined,
-        });
+          badge: BADGE_LOGO_URL,
+          tag,
+          renotify: true,
+          data: {
+            conversationId: convId ?? null,
+            replyToken,
+            lines,
+            count,
+            baseTitle: resolvedBaseTitle,
+          },
+          actions: convId
+            ? [
+                {
+                  action: 'reply',
+                  type: 'text',
+                  title: 'Reply',
+                  placeholder: 'Type a reply...',
+                },
+                {
+                  action: 'mark-read',
+                  title: 'Mark read',
+                },
+              ]
+            : undefined,
+        };
+
+        try {
+          await reg.showNotification(displayTitle, swOptions);
+        } catch {
+          delete swOptions.actions;
+          await reg.showNotification(displayTitle, swOptions);
+        }
         return true;
       }
     }
-    new Notification(title, {
-      body,
+
+    const fallbackTitle =
+      convId && stack && stack.totalCount > 1
+        ? `${stack.baseTitle} (${stack.totalCount} messages)`
+        : title;
+    const fallbackBody =
+      convId && stack && stack.totalCount > 1
+        ? stack.items.slice(-5).join('\n')
+        : line;
+
+    new Notification(fallbackTitle, {
+      body: fallbackBody,
       icon: TALKZONE_LOGO_URL,
-      tag: opts.conversationId ? `chathub-conv-${opts.conversationId}` : 'chathub-alert',
+      badge: BADGE_LOGO_URL,
+      tag,
     });
     return true;
   } catch {
@@ -203,19 +461,47 @@ export async function sendOutsideNotification(opts: {
   }
 }
 
-export function listenNotificationTaps(
-  onOpenConversation: (conversationId: number) => void
+export interface NotificationActionHandlers {
+  onOpenConversation: (conversationId: number) => void;
+  onQuickReply?: (
+    conversationId: number,
+    text: string,
+    meta?: { fromNative?: boolean }
+  ) => void;
+  onQuickReplySent?: (conversationId: number, text: string) => void;
+  onMarkRead?: (conversationId: number, meta?: { fromNative?: boolean }) => void;
+}
+
+export function listenNotificationActions(
+  handlers: NotificationActionHandlers
 ): () => void {
   const cleanups: Array<() => void> = [];
 
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     const onSwMessage = (ev: MessageEvent) => {
-      const data = ev.data as { type?: string; conversationId?: unknown } | undefined;
-      if (data?.type === 'chathub:openChat') {
-        const convId = Number(data.conversationId);
-        if (Number.isInteger(convId) && convId > 0) {
-          onOpenConversation(convId);
+      const data = ev.data as
+        | { type?: string; conversationId?: unknown; text?: unknown }
+        | undefined;
+      if (!data?.type) return;
+      const convId = Number(data.conversationId);
+      if (!Number.isInteger(convId) || convId <= 0) return;
+
+      if (data.type === 'chathub:openChat') {
+        clearStackEntry(convId);
+        handlers.onOpenConversation(convId);
+      } else if (data.type === 'chathub:quickReply') {
+        const text = typeof data.text === 'string' ? data.text.trim() : '';
+        clearStackEntry(convId);
+        if (text) {
+          handlers.onQuickReply?.(convId, text, { fromNative: false });
         }
+      } else if (data.type === 'chathub:quickReplySent') {
+        const text = typeof data.text === 'string' ? data.text.trim() : '';
+        clearStackEntry(convId);
+        handlers.onQuickReplySent?.(convId, text);
+      } else if (data.type === 'chathub:markRead') {
+        clearStackEntry(convId);
+        handlers.onMarkRead?.(convId, { fromNative: false });
       }
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
@@ -225,13 +511,60 @@ export function listenNotificationTaps(
   if (isNative()) {
     let removed = false;
     let handle: { remove: () => Promise<void> } | null = null;
+    let stateHandle: { remove: () => Promise<void> } | null = null;
+    let lastBackgroundAt = 0;
+    let lastWakeAt = 0;
+
+    CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (!isActive) {
+        lastBackgroundAt = Date.now();
+      } else if (lastBackgroundAt > 0) {
+        lastWakeAt = Date.now();
+      }
+    })
+      .then((h) => {
+        if (removed) {
+          h.remove().catch(() => {});
+        } else {
+          stateHandle = h;
+        }
+      })
+      .catch(() => {});
 
     LocalNotifications.addListener('localNotificationActionPerformed', (action) => {
       const extra = action.notification?.extra as { conversationId?: unknown } | undefined;
       const convId = Number(extra?.conversationId);
-      if (Number.isInteger(convId) && convId !== 0) {
-        onOpenConversation(convId);
+      if (!Number.isInteger(convId) || convId <= 0) return;
+
+      const wokeForAction = lastWakeAt > 0 && Date.now() - lastWakeAt < 2500;
+
+      if (action.actionId === 'reply') {
+        const text = (action.inputValue || '').trim();
+        void clearConversationNotification(convId);
+        if (text) {
+          handlers.onQuickReply?.(convId, text, { fromNative: true });
+        }
+        if (wokeForAction) {
+          setTimeout(() => {
+            void minimizeAppIfNative();
+          }, 150);
+        }
+        return;
       }
+
+      if (action.actionId === 'mark_read') {
+        void clearConversationNotification(convId);
+        handlers.onMarkRead?.(convId, { fromNative: true });
+        if (wokeForAction) {
+          setTimeout(() => {
+            void minimizeAppIfNative();
+          }, 150);
+        }
+        return;
+      }
+
+      void clearConversationNotification(convId);
+      handlers.onOpenConversation(convId);
     })
       .then((h) => {
         if (removed) {
@@ -245,10 +578,17 @@ export function listenNotificationTaps(
     cleanups.push(() => {
       removed = true;
       handle?.remove().catch(() => {});
+      stateHandle?.remove().catch(() => {});
     });
   }
 
   return () => {
     for (const fn of cleanups) fn();
   };
+}
+
+export function listenNotificationTaps(
+  onOpenConversation: (conversationId: number) => void
+): () => void {
+  return listenNotificationActions({ onOpenConversation });
 }

@@ -6,10 +6,17 @@ interface MediaViewerProps {
   url: string;
   mime?: string | null;
   name?: string | null;
+  viewOnce?: boolean;
   onClose: () => void;
 }
 
-export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClose }) => {
+export const MediaViewer: React.FC<MediaViewerProps> = ({
+  url,
+  mime,
+  name,
+  viewOnce = false,
+  onClose,
+}) => {
   const { url: resolvedUrl, isVideo: resolvedVideo } = useResolvedMedia(url);
   const isVideo = Boolean(mime?.startsWith('video/') || resolvedVideo);
 
@@ -22,21 +29,33 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
         className="w-full flex items-center justify-between"
         onClick={(e) => e.stopPropagation()}
       >
-        <p className="text-[13px] text-zinc-200 truncate max-w-[70%]">{name || 'Media'}</p>
+        <div className="flex items-center gap-2 min-w-0 max-w-[70%]">
+          {viewOnce && (
+            <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#25d366]/20 border border-[#25d366]/45 text-[#25d366] text-[11px] font-semibold">
+              <span className="w-4 h-4 rounded-full border border-[#25d366] flex items-center justify-center text-[10px]">
+                1
+              </span>
+              View once
+            </span>
+          )}
+          <p className="text-[13px] text-zinc-200 truncate">{viewOnce ? 'Private media' : name || 'Media'}</p>
+        </div>
         <div className="flex items-center gap-2">
-          <a
-            href={resolvedUrl}
-            download={name || 'chathub-media'}
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-90 text-white flex items-center justify-center transition-all"
-            aria-label="Download media"
-          >
-            <Download className="w-4 h-4" />
-          </a>
+          {!viewOnce && (
+            <a
+              href={resolvedUrl}
+              download={name || 'chathub-media'}
+              className="w-10 h-10 rounded-full liquid-glass-btn text-white flex items-center justify-center"
+              aria-label="Download media"
+            >
+              <Download className="w-4 h-4" />
+            </a>
+          )}
           <button
             type="button"
             onClick={onClose}
             aria-label="Close viewer"
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-90 text-white flex items-center justify-center transition-all"
+            className="w-10 h-10 rounded-full liquid-glass-btn text-white flex items-center justify-center"
           >
             <X className="w-5 h-5" />
           </button>
@@ -44,14 +63,16 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
       </div>
 
       <div
-        className="anim-modal-pop flex-1 flex items-center justify-center w-full max-w-3xl"
+        className="anim-modal-pop flex-1 flex items-center justify-center w-full max-w-3xl select-none"
         onClick={(e) => e.stopPropagation()}
+        onContextMenu={viewOnce ? (e) => e.preventDefault() : undefined}
       >
         {isVideo ? (
           <video
             key={resolvedUrl}
             src={resolvedUrl}
             controls
+            controlsList={viewOnce ? 'nodownload' : undefined}
             autoPlay
             playsInline
             className="max-h-[82vh] max-w-full rounded-2xl"
@@ -61,12 +82,19 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
             src={resolvedUrl}
             alt={name || 'Shared media'}
             referrerPolicy="no-referrer"
+            draggable={!viewOnce}
             className="max-h-[82vh] max-w-full rounded-2xl object-contain"
           />
         )}
       </div>
 
-      <div className="h-4" />
+      <div className="h-4 flex items-center justify-center">
+        {viewOnce && (
+          <p className="text-[11.5px] text-zinc-400">
+            This media will disappear after you close it.
+          </p>
+        )}
+      </div>
     </div>
   );
 };

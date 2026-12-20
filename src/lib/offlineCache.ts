@@ -30,11 +30,25 @@ const MSGS_PREFIX = 'chathub_msgs_v1:';
 const PENDING_CLEARS_KEY = 'chathub_pending_clears_v1';
 const MAX_CACHED_MESSAGES_PER_CHAT = 250;
 
+export function filterActiveStatuses(list?: StatusItem[]): StatusItem[] {
+  if (!Array.isArray(list)) return [];
+  const now = Date.now();
+  return list.filter((s) => {
+    if (!s?.expiresAt) return true;
+    const exp = new Date(s.expiresAt).getTime();
+    return Number.isNaN(exp) ? true : exp > now;
+  });
+}
+
 export function loadOfflineSnapshot(uid: string): OfflineSnapshot | null {
   try {
     const raw = localStorage.getItem(`${SNAPSHOT_PREFIX}${uid}`);
     if (!raw) return null;
-    return JSON.parse(raw) as OfflineSnapshot;
+    const snap = JSON.parse(raw) as OfflineSnapshot;
+    if (snap && Array.isArray(snap.statuses)) {
+      snap.statuses = filterActiveStatuses(snap.statuses);
+    }
+    return snap;
   } catch {
     return null;
   }
@@ -43,7 +57,12 @@ export function loadOfflineSnapshot(uid: string): OfflineSnapshot | null {
 export async function loadOfflineSnapshotAsync(uid: string): Promise<OfflineSnapshot | null> {
   if (!uid) return null;
   const kv = await getUserKv<OfflineSnapshot>(`${SNAPSHOT_PREFIX}${uid}`);
-  if (kv) return kv;
+  if (kv) {
+    if (Array.isArray(kv.statuses)) {
+      kv.statuses = filterActiveStatuses(kv.statuses);
+    }
+    return kv;
+  }
   return loadOfflineSnapshot(uid);
 }
 
@@ -53,6 +72,9 @@ export function saveOfflineSnapshot(uid: string, patch: OfflineSnapshot): void {
   const next: OfflineSnapshot = {
     ...prev,
     ...patch,
+    ...(patch.statuses !== undefined
+      ? { statuses: filterActiveStatuses(patch.statuses) }
+      : {}),
     updatedAt: Date.now(),
   };
   try {

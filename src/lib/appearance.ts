@@ -151,3 +151,205 @@ export function frameStyle(frame?: AvatarFrame | null): React.CSSProperties {
     transformOrigin: `${frame.posX}% ${frame.posY}%`,
   };
 }
+
+// ---------- Personalization: colors & glass/blur style ----------
+
+export type GlassMode = 'liquid' | 'normal';
+
+export interface PersonalizationConfig {
+  accentColor: string;
+  bubbleColor: string;
+  glassMode: GlassMode;
+}
+
+export const DEFAULT_PERSONALIZATION: PersonalizationConfig = {
+  accentColor: '#25d366',
+  bubbleColor: '#1c3d29',
+  glassMode: 'liquid',
+};
+
+export const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
+  { label: 'Emerald', color: '#25d366' },
+  { label: 'Ocean', color: '#38bdf8' },
+  { label: 'Indigo', color: '#818cf8' },
+  { label: 'Violet', color: '#c084fc' },
+  { label: 'Rose', color: '#fb7185' },
+  { label: 'Amber', color: '#f59e0b' },
+  { label: 'Teal', color: '#2dd4bf' },
+  { label: 'Coral', color: '#fb923c' },
+];
+
+export const BUBBLE_PRESETS: Array<{ label: string; color: string }> = [
+  { label: 'Forest', color: '#1c3d29' },
+  { label: 'Deep Sea', color: '#123447' },
+  { label: 'Slate', color: '#253042' },
+  { label: 'Plum', color: '#351f42' },
+  { label: 'Wine', color: '#421e2b' },
+  { label: 'Espresso', color: '#3b2b1e' },
+];
+
+const PERSONALIZATION_KEY = 'tz_personalization_v1';
+
+function normalizeHex(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const [, r, g, b] = trimmed;
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return fallback;
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = normalizeHex(hex, '#25d366').slice(1);
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function shiftRgb(rgb: [number, number, number], target: number, amount: number): [number, number, number] {
+  return [
+    Math.round(rgb[0] + (target - rgb[0]) * amount),
+    Math.round(rgb[1] + (target - rgb[1]) * amount),
+    Math.round(rgb[2] + (target - rgb[2]) * amount),
+  ];
+}
+
+function getReadableInk(rgb: [number, number, number]): string {
+  const luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
+  return luminance > 0.56 ? '#09120b' : '#ffffff';
+}
+
+export function loadPersonalization(): PersonalizationConfig {
+  try {
+    const raw = localStorage.getItem(PERSONALIZATION_KEY);
+    if (!raw) return DEFAULT_PERSONALIZATION;
+    const parsed = JSON.parse(raw) as Partial<PersonalizationConfig>;
+    return {
+      accentColor: normalizeHex(parsed.accentColor, DEFAULT_PERSONALIZATION.accentColor),
+      bubbleColor: normalizeHex(parsed.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor),
+      glassMode: parsed.glassMode === 'normal' ? 'normal' : 'liquid',
+    };
+  } catch {
+    return DEFAULT_PERSONALIZATION;
+  }
+}
+
+export function savePersonalization(config: PersonalizationConfig) {
+  const safe: PersonalizationConfig = {
+    accentColor: normalizeHex(config.accentColor, DEFAULT_PERSONALIZATION.accentColor),
+    bubbleColor: normalizeHex(config.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor),
+    glassMode: config.glassMode === 'normal' ? 'normal' : 'liquid',
+  };
+  try {
+    localStorage.setItem(PERSONALIZATION_KEY, JSON.stringify(safe));
+  } catch {
+    // ignore storage errors
+  }
+  applyPersonalization(safe);
+  emitAppearanceChange();
+}
+
+export function applyPersonalization(config: PersonalizationConfig, extraEl?: HTMLElement | null) {
+  if (typeof document === 'undefined') return;
+  const accent = normalizeHex(config.accentColor, DEFAULT_PERSONALIZATION.accentColor);
+  const bubble = normalizeHex(config.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor);
+  const glassMode: GlassMode = config.glassMode === 'normal' ? 'normal' : 'liquid';
+
+  const rgb = hexToRgb(accent);
+  const lightRgb = shiftRgb(rgb, 255, 0.42);
+  const darkRgb = shiftRgb(rgb, 0, 0.28);
+  const ink = getReadableInk(rgb);
+  const isCustomAccent = accent !== DEFAULT_PERSONALIZATION.accentColor;
+  const isCustomBubble = bubble !== DEFAULT_PERSONALIZATION.bubbleColor;
+
+  const targets: HTMLElement[] = [document.documentElement];
+  if (extraEl && extraEl !== document.documentElement) targets.push(extraEl);
+
+  for (const el of targets) {
+    el.setAttribute('data-glass', glassMode);
+    if (isCustomAccent) {
+      el.setAttribute('data-custom-accent', '1');
+    } else {
+      el.removeAttribute('data-custom-accent');
+    }
+    if (isCustomBubble) {
+      el.setAttribute('data-custom-bubble', '1');
+    } else {
+      el.removeAttribute('data-custom-bubble');
+    }
+
+    el.style.setProperty('--tz-accent', accent);
+    el.style.setProperty('--tz-accent-rgb', `${rgb[0]}, ${rgb[1]}, ${rgb[2]}`);
+    el.style.setProperty('--tz-accent-light-rgb', `${lightRgb[0]}, ${lightRgb[1]}, ${lightRgb[2]}`);
+    el.style.setProperty('--tz-accent-dark-rgb', `${darkRgb[0]}, ${darkRgb[1]}, ${darkRgb[2]}`);
+    el.style.setProperty('--tz-accent-ink', ink);
+    el.style.setProperty('--tz-bubble-out', bubble);
+  }
+}
+
+// ---------- Per-chat theme overrides (accent + outgoing bubble color) ----------
+
+export interface ChatThemeOverride {
+  accentColor?: string;
+  bubbleColor?: string;
+}
+
+export function loadChatTheme(conversationId: number): ChatThemeOverride | null {
+  try {
+    const raw = localStorage.getItem(`tz_chat_theme_v1_${conversationId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ChatThemeOverride;
+    const accentColor = parsed.accentColor
+      ? normalizeHex(parsed.accentColor, DEFAULT_PERSONALIZATION.accentColor)
+      : undefined;
+    const bubbleColor = parsed.bubbleColor
+      ? normalizeHex(parsed.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor)
+      : undefined;
+    if (!accentColor && !bubbleColor) return null;
+    return { accentColor, bubbleColor };
+  } catch {
+    return null;
+  }
+}
+
+export function saveChatTheme(
+  conversationId: number,
+  theme: ChatThemeOverride | null
+): void {
+  try {
+    if (!theme || (!theme.accentColor && !theme.bubbleColor)) {
+      localStorage.removeItem(`tz_chat_theme_v1_${conversationId}`);
+    } else {
+      localStorage.setItem(`tz_chat_theme_v1_${conversationId}`, JSON.stringify(theme));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  emitAppearanceChange();
+}
+
+export function getChatThemeStyle(theme: ChatThemeOverride | null): React.CSSProperties {
+  if (!theme) return {};
+  const vars: Record<string, string> = {};
+  if (theme.accentColor) {
+    const accent = normalizeHex(theme.accentColor, DEFAULT_PERSONALIZATION.accentColor);
+    const rgb = hexToRgb(accent);
+    const lightRgb = shiftRgb(rgb, 255, 0.42);
+    const darkRgb = shiftRgb(rgb, 0, 0.28);
+    vars['--tz-accent'] = accent;
+    vars['--tz-accent-rgb'] = `${rgb[0]}, ${rgb[1]}, ${rgb[2]}`;
+    vars['--tz-accent-light-rgb'] = `${lightRgb[0]}, ${lightRgb[1]}, ${lightRgb[2]}`;
+    vars['--tz-accent-dark-rgb'] = `${darkRgb[0]}, ${darkRgb[1]}, ${darkRgb[2]}`;
+    vars['--tz-accent-ink'] = getReadableInk(rgb);
+  }
+  if (theme.bubbleColor) {
+    vars['--tz-bubble-out'] = normalizeHex(theme.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor);
+  }
+  return vars as React.CSSProperties;
+}
+
+

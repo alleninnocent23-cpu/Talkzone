@@ -216,18 +216,10 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
     >
       {/* Fast transparent fade backdrop on swipe-up */}
       <div
-        className="pointer-events-none absolute top-0 left-0 right-0 transition-opacity duration-100 ease-out"
+        className="pointer-events-none absolute top-0 left-0 right-0 liquid-glass-scrim transition-opacity duration-100 ease-out"
         style={{
           height: '96px',
           opacity: barBackdropOpacity,
-          background:
-            'linear-gradient(180deg, rgba(12,13,12,0.52) 0%, rgba(12,13,12,0.24) 52%, rgba(12,13,12,0) 100%)',
-          backdropFilter: 'blur(10px)',
-          WebkitBackdropFilter: 'blur(10px)',
-          maskImage:
-            'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.45) 55%, rgba(0,0,0,0) 100%)',
-          WebkitMaskImage:
-            'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.45) 55%, rgba(0,0,0,0) 100%)',
         }}
       />
 
@@ -325,20 +317,13 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             type="button"
             onClick={() => setMenuOpen((prev) => !prev)}
             aria-label="More options"
-            className="w-10 h-10 rounded-full flex items-center justify-center transition-all duration-150 active:scale-90 backdrop-blur-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
-            style={{
-              backgroundColor:
-                p < 0.5
-                  ? `rgba(255, 255, 255, ${0.28 - p * 0.18})`
-                  : 'rgba(255, 255, 255, 0.12)',
-              border: '1px solid rgba(255,255,255,0.16)',
-            }}
+            className="w-10 h-10 rounded-full liquid-glass-btn flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
           >
             <MoreHorizontal className="w-5 h-5 text-white" />
           </button>
 
           {menuOpen && (
-            <div className="anim-pop-in origin-top-left absolute left-0 top-12 w-60 rounded-2xl bg-[#191a19]/96 border border-white/[0.1] shadow-2xl backdrop-blur-2xl overflow-hidden py-1.5 z-50">
+            <div className="anim-pop-in origin-top-left absolute left-0 top-12 w-60 rounded-2xl liquid-glass-menu overflow-hidden py-1.5 z-50">
               <div className="flex items-center gap-2.5 px-3.5 py-2.5 border-b border-white/[0.06]">
                 <img
                   src={TALKZONE_LOGO_URL}
@@ -417,14 +402,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             type="button"
             onClick={onOpenCamera}
             aria-label="Open camera"
-            className="w-10 h-10 rounded-full flex items-center justify-center transition-all duration-150 active:scale-90 backdrop-blur-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
-            style={{
-              backgroundColor:
-                p < 0.5
-                  ? `rgba(255, 255, 255, ${0.28 - p * 0.18})`
-                  : 'rgba(255, 255, 255, 0.12)',
-              border: '1px solid rgba(255,255,255,0.16)',
-            }}
+            className="w-10 h-10 rounded-full liquid-glass-btn flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
           >
             <Camera className="w-[18px] h-[18px] text-white" />
           </button>
@@ -433,7 +411,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             type="button"
             onClick={onNewChat}
             aria-label="New chat"
-            className="w-10 h-10 rounded-full bg-white hover:bg-zinc-100 active:scale-90 text-[#0e0f0e] flex items-center justify-center shadow-[0_6px_20px_rgba(0,0,0,0.3)] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
+            className="w-10 h-10 rounded-full liquid-glass-active text-[#0e0f0e] flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
           >
             <Plus className="w-5 h-5 stroke-[2.2]" />
           </button>

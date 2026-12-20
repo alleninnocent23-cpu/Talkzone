@@ -87,7 +87,7 @@ const RemoteStreamView: React.FC<{
         </div>
       )}
       {!isVideo && peer.stream && <audio ref={audioRef} autoPlay playsInline className="hidden" />}
-      <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[11px] text-white">
+      <div className="liquid-glass-subtle absolute bottom-2 left-2 right-2 flex items-center justify-between px-2.5 py-1 rounded-full text-[11px] text-white">
         <span className="truncate">{peer.name}</span>
       </div>
     </div>
@@ -469,7 +469,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   if (minimized) {
     return (
-      <div className="fixed bottom-24 right-4 z-[90] w-44 rounded-2xl bg-[#181918]/95 border border-white/15 shadow-2xl p-3 flex items-center justify-between gap-2 backdrop-blur-2xl">
+      <div className="liquid-glass-menu fixed bottom-24 right-4 z-[90] w-44 rounded-2xl p-3 flex items-center justify-between gap-2">
         <div className="min-w-0">
           <p className="text-[12.5px] font-semibold text-white truncate">{call.peerName}</p>
           <p className="text-[11px] text-[#25d366] tabular-nums">
@@ -480,7 +480,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           type="button"
           onClick={() => setMinimized(false)}
           aria-label="Expand call"
-          className="w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center"
+          className="w-8 h-8 rounded-full liquid-glass-btn text-white flex items-center justify-center"
         >
           <Maximize2 className="w-4 h-4" />
         </button>
@@ -505,11 +505,11 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           type="button"
           onClick={() => setMinimized(true)}
           aria-label="Minimize call"
-          className="w-10 h-10 rounded-full bg-white/12 backdrop-blur-xl flex items-center justify-center"
+          className="w-10 h-10 rounded-full liquid-glass-btn flex items-center justify-center"
         >
           <Minimize2 className="w-4 h-4" />
         </button>
-        <span className="text-[12px] text-zinc-300 font-medium flex items-center gap-1.5">
+        <span className="liquid-glass-subtle px-3.5 py-1.5 rounded-full text-[12px] text-zinc-100 font-medium flex items-center gap-1.5">
           {call.isGroup && <Users className="w-3.5 h-3.5 text-[#25d366]" />}
           {call.isGroup
             ? call.isVideo
@@ -572,70 +572,72 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         />
       )}
 
-      <div className="relative z-10 flex items-center justify-center gap-4 pb-6">
-        {call.direction === 'incoming' && status === 'ringing' ? (
-          <>
-            <button
-              type="button"
-              onClick={handleReject}
-              aria-label="Decline call"
-              className="w-16 h-16 rounded-full bg-rose-500 hover:bg-rose-600 flex items-center justify-center shadow-xl"
-            >
-              <PhoneOff className="w-6 h-6" />
-            </button>
-            <button
-              type="button"
-              onClick={handleAccept}
-              aria-label="Accept call"
-              className="w-16 h-16 rounded-full bg-[#22c55e] hover:bg-[#1fb355] text-[#09120b] flex items-center justify-center shadow-xl"
-            >
-              <Phone className="w-6 h-6" />
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={toggleMute}
-              aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-              className={`w-13 h-13 rounded-full flex items-center justify-center backdrop-blur-xl ${
-                muted ? 'bg-white text-black' : 'bg-white/15 text-white'
-              }`}
-            >
-              {muted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
-            </button>
-            {call.isVideo && (
-              <>
-                <button
-                  type="button"
-                  onClick={toggleCam}
-                  aria-label={camOff ? 'Turn camera on' : 'Turn camera off'}
-                  className={`w-13 h-13 rounded-full flex items-center justify-center backdrop-blur-xl ${
-                    camOff ? 'bg-white text-black' : 'bg-white/15 text-white'
-                  }`}
-                >
-                  {camOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={switchCamera}
-                  aria-label="Switch camera"
-                  className="w-13 h-13 rounded-full bg-white/15 text-white flex items-center justify-center backdrop-blur-xl"
-                >
-                  <RefreshCw className="w-5 h-5" />
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={handleHangup}
-              aria-label="End call"
-              className="w-14 h-14 rounded-full bg-rose-500 hover:bg-rose-600 flex items-center justify-center shadow-xl"
-            >
-              <PhoneOff className="w-6 h-6" />
-            </button>
-          </>
-        )}
+      <div className="relative z-10 flex items-center justify-center pb-5">
+        <div className="liquid-glass-dock rounded-full p-2.5 flex items-center justify-center gap-3">
+          {call.direction === 'incoming' && status === 'ringing' ? (
+            <>
+              <button
+                type="button"
+                onClick={handleReject}
+                aria-label="Decline call"
+                className="w-15 h-15 rounded-full liquid-glass-danger flex items-center justify-center active:scale-95 transition-transform"
+              >
+                <PhoneOff className="w-6 h-6" />
+              </button>
+              <button
+                type="button"
+                onClick={handleAccept}
+                aria-label="Accept call"
+                className="w-15 h-15 rounded-full liquid-glass-green text-[#07130a] flex items-center justify-center"
+              >
+                <Phone className="w-6 h-6" />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={toggleMute}
+                aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+                className={`w-13 h-13 rounded-full flex items-center justify-center ${
+                  muted ? 'liquid-glass-active text-black' : 'liquid-glass-btn text-white'
+                }`}
+              >
+                {muted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+              </button>
+              {call.isVideo && (
+                <>
+                  <button
+                    type="button"
+                    onClick={toggleCam}
+                    aria-label={camOff ? 'Turn camera on' : 'Turn camera off'}
+                    className={`w-13 h-13 rounded-full flex items-center justify-center ${
+                      camOff ? 'liquid-glass-active text-black' : 'liquid-glass-btn text-white'
+                    }`}
+                  >
+                    {camOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={switchCamera}
+                    aria-label="Switch camera"
+                    className="w-13 h-13 rounded-full liquid-glass-btn text-white flex items-center justify-center"
+                  >
+                    <RefreshCw className="w-5 h-5" />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={handleHangup}
+                aria-label="End call"
+                className="w-14 h-14 rounded-full liquid-glass-danger flex items-center justify-center active:scale-95 transition-transform"
+              >
+                <PhoneOff className="w-6 h-6" />
+              </button>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

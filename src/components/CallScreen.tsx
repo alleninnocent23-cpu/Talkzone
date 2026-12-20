@@ -33,7 +33,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           type="button"
           onClick={onStartNewCall}
           aria-label="New call"
-          className="w-10 h-10 rounded-full bg-white hover:bg-zinc-100 active:scale-90 text-[#0d0e0d] flex items-center justify-center shadow-lg transition-all"
+          className="w-10 h-10 rounded-full liquid-glass-active text-[#0d0e0d] flex items-center justify-center"
         >
           <Plus className="w-5 h-5 stroke-[2.2]" />
         </button>

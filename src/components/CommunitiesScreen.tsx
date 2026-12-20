@@ -101,7 +101,7 @@ export const CommunitiesScreen: React.FC<CommunitiesScreenProps> = ({
             setParentCommunityId(null);
             setError(null);
           }}
-          className="h-9 px-3.5 rounded-full bg-white text-[#0e0f0e] font-semibold text-[12.5px] flex items-center gap-1.5 shadow-lg hover:bg-zinc-100 transition-colors"
+          className="h-9 px-3.5 rounded-full liquid-glass-active text-[#0e0f0e] font-semibold text-[12.5px] flex items-center gap-1.5"
         >
           <Plus className="w-4 h-4 stroke-[2.4]" />
           Community
@@ -294,7 +294,7 @@ export const CommunitiesScreen: React.FC<CommunitiesScreenProps> = ({
               <button
                 type="button"
                 onClick={() => setCreatingType(null)}
-                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center hover:bg-white/[0.14]"
+                className="w-8 h-8 rounded-full liquid-glass-btn flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>

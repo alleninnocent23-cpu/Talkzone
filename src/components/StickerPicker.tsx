@@ -153,7 +153,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
   return (
     <div
       data-chat-popup="true"
-      className="mx-3 mb-2 rounded-3xl bg-[#161716]/95 backdrop-blur-2xl border border-white/[0.12] p-3 shadow-2xl space-y-2.5"
+      className="liquid-glass-menu mx-3 mb-2 rounded-3xl p-3 space-y-2.5"
     >
       {/* Header row with sections + create '+' button */}
       <div className="flex items-center gap-1.5">
@@ -163,10 +163,10 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
               key={sec}
               type="button"
               onClick={() => setActiveSection(sec)}
-              className={`h-7 px-3 rounded-full text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`h-7 px-3 rounded-full text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeSection === sec
-                  ? 'bg-[#25d366] text-[#08120a] font-semibold'
-                  : 'bg-white/[0.07] text-zinc-300 hover:bg-white/[0.12]'
+                  ? 'liquid-glass-green text-[#07130a] font-semibold'
+                  : 'liquid-glass-subtle text-zinc-200 hover:brightness-110'
               }`}
             >
               {sec}
@@ -179,7 +179,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
           onClick={() => onOpenCreator(sections)}
           aria-label="Create sticker"
           title="Create sticker"
-          className="w-7 h-7 rounded-full bg-[#25d366] hover:bg-[#1fb355] text-[#08120a] flex items-center justify-center shrink-0"
+          className="w-7 h-7 rounded-full liquid-glass-green text-[#07130a] flex items-center justify-center shrink-0"
         >
           <Plus className="w-4 h-4 stroke-[2.5]" />
         </button>
@@ -188,7 +188,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Close stickers"
-          className="w-7 h-7 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-zinc-300 flex items-center justify-center shrink-0"
+          className="w-7 h-7 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center shrink-0"
         >
           <X className="w-3.5 h-3.5" />
         </button>

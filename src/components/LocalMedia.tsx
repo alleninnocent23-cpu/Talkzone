@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Download, HardDrive, Loader2 } from 'lucide-react';
+import { Download, HardDrive, Loader2, Play } from 'lucide-react';
 import { api } from '../lib/api';
 import { resolveMediaUrl } from '../lib/endpoints';
 import {
@@ -16,6 +16,7 @@ interface LocalMediaProps {
   fileName?: string | null;
   mime?: string | null;
   onOpenViewer?: (resolvedUrl: string, type: 'image' | 'video', fileName?: string) => void;
+  onTapMenu?: () => void;
 }
 
 export const LocalMedia: React.FC<LocalMediaProps> = ({
@@ -24,6 +25,7 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
   fileName,
   mime,
   onOpenViewer,
+  onTapMenu,
 }) => {
   const localRef = isLocalMediaRef(mediaUrl);
   const mediaId = localRef ? extractLocalMediaId(mediaUrl) : '';
@@ -108,23 +110,50 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
   if (mediaType === 'video') {
     return (
       <div className="relative mb-1 rounded-xl overflow-hidden">
-        <video
-          src={resolvedUrl}
-          controls
-          playsInline
-          className="max-h-60 w-full rounded-xl bg-black"
-        />
+        <div className="relative rounded-xl overflow-hidden bg-black">
+          <video
+            src={resolvedUrl}
+            playsInline
+            preload="metadata"
+            controls={!onTapMenu}
+            className="max-h-60 w-full rounded-xl bg-black block"
+          />
+          {onTapMenu && (
+            <>
+              <div
+                data-tap-menu="true"
+                className="absolute inset-0 bg-black/20 cursor-pointer"
+                aria-label="Open message options"
+              />
+              <button
+                type="button"
+                aria-label="Play video full screen"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenViewer?.(resolvedUrl, 'video', fileName || undefined);
+                }}
+                className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-12 h-12 rounded-full bg-black/65 border border-white/25 backdrop-blur-md text-white flex items-center justify-center shadow-lg hover:bg-black/80 active:scale-95 transition-all"
+              >
+                <Play className="w-5 h-5 fill-white ml-0.5" />
+              </button>
+            </>
+          )}
+        </div>
         <div className="mt-1 flex items-center justify-between gap-2 text-[11px]">
           <button
             type="button"
-            onClick={() => onOpenViewer?.(resolvedUrl, 'video', fileName || undefined)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenViewer?.(resolvedUrl, 'video', fileName || undefined);
+            }}
             className="text-[#25d366] hover:underline"
           >
-            Open full screen
+            Play full screen
           </button>
           <button
             type="button"
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation();
               if (localRef) {
                 downloadDeviceMedia(mediaId, fileName || 'chathub-video.mp4');
               } else {

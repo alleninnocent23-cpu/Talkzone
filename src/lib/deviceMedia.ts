@@ -14,6 +14,7 @@ export interface StoredDeviceMedia {
   fileName: string;
   size: number;
   savedAt: number;
+  expiresAt?: number;
 }
 
 const objectUrlCache = new Map<string, string>();
@@ -142,7 +143,8 @@ export async function saveDeviceMedia(
   mediaId: string,
   blob: Blob,
   mime: string,
-  fileName: string
+  fileName: string,
+  opts?: { expiresAt?: number }
 ): Promise<StoredDeviceMedia> {
   const normalizedMime = mime || blob.type || 'application/octet-stream';
   // Materialize File/content-URI Blobs into an in-memory Blob so Android WebView
@@ -162,6 +164,7 @@ export async function saveDeviceMedia(
     fileName: fileName || 'chathub-media',
     size: stableBlob.size,
     savedAt: Date.now(),
+    ...(opts?.expiresAt ? { expiresAt: opts.expiresAt } : {}),
   };
 
   const db = await openDb();
@@ -307,9 +310,12 @@ export function formatBytes(bytes: number): string {
 
 const LOCAL_ALIAS_KEY = 'chathub_local_media_aliases_v1';
 
+const STATUS_MEDIA_TTL_MS = 24 * 60 * 60 * 1000;
+
 interface LocalAliasEntry {
   mediaId: string;
   isVideo: boolean;
+  expiresAt?: number;
 }
 
 function readAliasMap(): Record<string, LocalAliasEntry> {
@@ -321,27 +327,121 @@ function readAliasMap(): Record<string, LocalAliasEntry> {
   }
 }
 
-export function registerRemoteLocalMediaAlias(
-  remoteUrl: string,
-  mediaId: string,
-  isVideo: boolean
-): void {
-  if (!remoteUrl || !mediaId) return;
+function writeAliasMap(map: Record<string, LocalAliasEntry>): void {
   try {
-    const map = readAliasMap();
-    const keys = Object.keys(map);
-    if (keys.length > 40) {
-      delete map[keys[0]];
-    }
-    map[remoteUrl] = { mediaId, isVideo };
     localStorage.setItem(LOCAL_ALIAS_KEY, JSON.stringify(map));
   } catch {
     // ignore storage limits
   }
 }
 
+export function registerRemoteLocalMediaAlias(
+  remoteUrl: string,
+  mediaId: string,
+  isVideo: boolean,
+  expiresAt?: number
+): void {
+  if (!remoteUrl || !mediaId) return;
+  const map = readAliasMap();
+  const keys = Object.keys(map);
+  if (keys.length > 60) {
+    delete map[keys[0]];
+  }
+  map[remoteUrl] = {
+    mediaId,
+    isVideo,
+    ...(expiresAt ? { expiresAt } : {}),
+  };
+  writeAliasMap(map);
+}
+
 export function getRemoteLocalMediaAlias(remoteUrl?: string | null): LocalAliasEntry | null {
   if (!remoteUrl) return null;
   const map = readAliasMap();
-  return map[remoteUrl] || null;
+  const entry = map[remoteUrl];
+  if (!entry) return null;
+  if (entry.expiresAt && entry.expiresAt <= Date.now()) {
+    delete map[remoteUrl];
+    writeAliasMap(map);
+    return null;
+  }
+  return entry;
+}
+
+export function removeRemoteLocalMediaAlias(remoteUrl?: string | null): string | null {
+  if (!remoteUrl) return null;
+  const map = readAliasMap();
+  const entry = map[remoteUrl];
+  if (!entry) return null;
+  delete map[remoteUrl];
+  writeAliasMap(map);
+  return entry.mediaId || null;
+}
+
+export async function cleanupLocalStatusMedia(mediaUrls: Array<string | null | undefined>): Promise<void> {
+  const mediaIdsToDelete = new Set<string>();
+  for (const raw of mediaUrls) {
+    if (!raw) continue;
+    if (isLocalMediaRef(raw)) {
+      const id = extractLocalMediaId(raw);
+      if (id) mediaIdsToDelete.add(id);
+    } else {
+      const aliasedId = removeRemoteLocalMediaAlias(raw);
+      if (aliasedId) mediaIdsToDelete.add(aliasedId);
+    }
+  }
+  for (const id of mediaIdsToDelete) {
+    await deleteDeviceMedia(id);
+  }
+}
+
+export async function pruneExpiredDeviceMedia(): Promise<number> {
+  const now = Date.now();
+  let removed = 0;
+
+  // 1. Prune expired remote->local aliases (and queue their local blobs for deletion)
+  const extraIds = new Set<string>();
+  const map = readAliasMap();
+  let aliasChanged = false;
+  for (const [remoteUrl, entry] of Object.entries(map)) {
+    if (entry?.expiresAt && entry.expiresAt <= now) {
+      if (entry.mediaId) extraIds.add(entry.mediaId);
+      delete map[remoteUrl];
+      aliasChanged = true;
+    }
+  }
+  if (aliasChanged) {
+    writeAliasMap(map);
+  }
+
+  // 2. Scan IndexedDB and remove any expired media (explicit expiresAt or sts-* older than 24h)
+  try {
+    const db = await openDb();
+    const records = await new Promise<StoredDeviceMedia[]>((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => resolve((req.result as StoredDeviceMedia[]) || []);
+      req.onerror = () => resolve([]);
+    });
+
+    for (const rec of records) {
+      const isExplicitlyExpired = Boolean(rec.expiresAt && rec.expiresAt <= now);
+      const isLegacyExpiredStatus =
+        rec.mediaId.startsWith('sts-') &&
+        typeof rec.savedAt === 'number' &&
+        now - rec.savedAt >= STATUS_MEDIA_TTL_MS;
+      if (isExplicitlyExpired || isLegacyExpiredStatus || extraIds.has(rec.mediaId)) {
+        extraIds.add(rec.mediaId);
+      }
+    }
+
+    for (const id of extraIds) {
+      await deleteDeviceMedia(id);
+      removed += 1;
+    }
+  } catch {
+    // ignore IndexedDB errors
+  }
+
+  return removed;
 }

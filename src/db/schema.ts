@@ -286,3 +286,25 @@ export const appConfig = pgTable('app_config', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const scheduledMessages = pgTable(
+  'scheduled_messages',
+  {
+    id: serial('id').primaryKey(),
+    conversationId: integer('conversation_id')
+      .references(() => conversations.id, { onDelete: 'cascade' })
+      .notNull(),
+    senderId: integer('sender_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    type: text('type').notNull().default('text'),
+    body: text('body').notNull().default(''),
+    metadata: jsonb('metadata').$type<Record<string, unknown> | null>(),
+    sendAt: timestamp('send_at').notNull(),
+    status: text('status').notNull().default('pending'), // pending | sent | cancelled | failed
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('scheduled_msgs_due_idx').on(table.status, table.sendAt),
+    index('scheduled_msgs_conv_idx').on(table.conversationId, table.senderId),
+  ]
+);

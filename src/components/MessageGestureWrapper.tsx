@@ -52,7 +52,8 @@ export const MessageGestureWrapper: React.FC<MessageGestureWrapperProps> = ({
     const target = e.target as HTMLElement | null;
     if (target?.closest('[data-chat-popup="true"]')) return;
 
-    const isInteractive = Boolean(target?.closest('button, a, audio, input, select, textarea'));
+    const hitControl = Boolean(target?.closest('button, a, audio, input, select, textarea'));
+    const isInteractive = hitControl;
     ignoreInteractiveRef.current = isInteractive;
     suppressAtDownRef.current = suppressTap;
     longPressFiredRef.current = false;
@@ -147,7 +148,9 @@ export const MessageGestureWrapper: React.FC<MessageGestureWrapperProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={finishGesture}
       onPointerCancel={cancelGesture}
-      onPointerLeave={cancelGesture}
+      onPointerLeave={(e) => {
+        if (e.pointerType === 'mouse') cancelGesture();
+      }}
       onContextMenu={(e) => {
         const target = e.target as HTMLElement | null;
         if (target?.closest('[data-chat-popup="true"]')) return;
@@ -176,6 +179,7 @@ export const MessageGestureWrapper: React.FC<MessageGestureWrapperProps> = ({
       )}
 
       <div
+        data-message-bubble="true"
         className={`relative flex flex-col ${mine ? 'items-end' : 'items-start'} max-w-[84%] will-change-transform`}
         style={{
           transform: offsetX !== 0 ? `translate3d(${offsetX}px, 0, 0)` : undefined,

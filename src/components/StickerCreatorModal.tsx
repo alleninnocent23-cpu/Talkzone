@@ -262,7 +262,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center text-zinc-300"
+            className="w-8 h-8 rounded-full liquid-glass-btn flex items-center justify-center text-zinc-200"
           >
             <X className="w-4 h-4" />
           </button>
@@ -273,8 +273,8 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
           <button
             type="button"
             onClick={() => setMode('media')}
-            className={`flex-1 h-9 rounded-full text-[12.5px] font-medium transition-colors ${
-              mode === 'media' ? 'bg-white text-[#0e0f0e] font-semibold' : 'bg-[#232423] text-zinc-300'
+            className={`flex-1 h-9 rounded-full text-[12.5px] font-medium transition-all ${
+              mode === 'media' ? 'liquid-glass-active text-[#0e0f0e] font-semibold' : 'liquid-glass-subtle text-zinc-200'
             }`}
           >
             Photo / Video / GIF
@@ -282,8 +282,8 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
           <button
             type="button"
             onClick={() => setMode('badge')}
-            className={`flex-1 h-9 rounded-full text-[12.5px] font-medium transition-colors ${
-              mode === 'badge' ? 'bg-white text-[#0e0f0e] font-semibold' : 'bg-[#232423] text-zinc-300'
+            className={`flex-1 h-9 rounded-full text-[12.5px] font-medium transition-all ${
+              mode === 'badge' ? 'liquid-glass-active text-[#0e0f0e] font-semibold' : 'liquid-glass-subtle text-zinc-200'
             }`}
           >
             Emoji / Text
@@ -344,7 +344,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
                   if (!nextMuted) testSound();
                 }}
                 aria-label={previewMuted ? 'Unmute sticker preview' : 'Mute sticker preview'}
-                className="absolute bottom-2 right-2 w-7 h-7 rounded-full bg-black/35 backdrop-blur-md border border-white/25 flex items-center justify-center text-white"
+                className="liquid-glass-btn absolute bottom-2 right-2 w-7 h-7 rounded-full flex items-center justify-center text-white"
               >
                 {previewMuted ? (
                   <VolumeX className="w-3.5 h-3.5" />
@@ -376,7 +376,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
             <button
               type="button"
               onClick={() => mediaInputRef.current?.click()}
-              className="w-full h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] text-white font-medium flex items-center justify-center gap-1.5"
+              className="liquid-glass-btn w-full h-9 rounded-full text-[12.5px] text-white font-medium flex items-center justify-center gap-1.5"
             >
               <ImageIcon className="w-3.5 h-3.5 text-[#25d366]" />
               {mediaFile ? `Change (${mediaFile.name})` : 'Choose photo, GIF, or video'}

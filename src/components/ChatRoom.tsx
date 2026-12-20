@@ -11,6 +11,7 @@ import {
   Edit3,
   Eraser,
   ExternalLink,
+  EyeOff,
   FileText,
   Folder,
   Forward,
@@ -23,11 +24,15 @@ import {
   MapPin,
   Mic,
   MoreVertical,
+  Palette,
   Paperclip,
   Phone,
   Pin,
+  Play,
   Plus,
+  QrCode,
   Reply,
+  RotateCcw,
   Search,
   Send,
   ShieldAlert,
@@ -71,16 +76,39 @@ import {
   saveDeviceMedia,
 } from '../lib/deviceMedia';
 import {
+  ACCENT_PRESETS,
+  BUBBLE_PRESETS,
+  getChatThemeStyle,
   loadChatBackground,
+  loadChatTheme,
   saveChatBackground,
+  saveChatTheme,
+  type ChatThemeOverride,
   type CustomBackgroundConfig,
 } from '../lib/appearance';
+import { clearDraft, loadDraft, saveDraft } from '../lib/drafts';
 import { stickerHasSound, type StickerItem } from '../lib/stickers';
-import { playChatSound } from '../lib/chatSounds';
+import {
+  NOTIFICATION_TONES,
+  loadChatNotificationTone,
+  playChatSound,
+  playNotificationTone,
+  saveChatNotificationTone,
+  type NotificationToneId,
+} from '../lib/chatSounds';
 import { Avatar } from './Avatar';
 import { LocalMedia } from './LocalMedia';
 import { BackgroundLayer } from './BackgroundLayer';
 import { FadeHeaderScrim } from './FadeHeader';
+import {
+  LinkPreviewCard,
+  LinkText,
+  LinkActionModal,
+  InAppLinkViewerModal,
+  extractFirstUrl,
+  type LinkPreviewData,
+} from './LinkPreviewCard';
+import { QrInviteModal } from './QrInviteModal';
 import { StickerPicker } from './StickerPicker';
 import { StickerCreatorModal } from './StickerCreatorModal';
 import { StickerMessage } from './StickerMessage';
@@ -255,7 +283,12 @@ interface ChatRoomProps {
   onStartCall: (peerUserId: number, peerName: string, peerAvatar: string | null, isVideo: boolean) => void;
   onStartGroupCall?: (conv: ConversationSummary, isVideo: boolean) => void;
   onCreateFolder?: (name: string) => void;
-  onOpenMedia: (url: string, type: 'image' | 'video', caption?: string) => void;
+  onOpenMedia: (
+    url: string,
+    type: 'image' | 'video',
+    caption?: string,
+    opts?: { viewOnce?: boolean }
+  ) => void;
   onEnqueueOffline: (item: OfflineQueuedMessage) => void;
   onNotify: (msg: string) => void;
   onClearChat?: () => Promise<void> | void;
@@ -329,6 +362,29 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [showPollForm, setShowPollForm] = useState(false);
   const [pollQuestion, setPollQuestion] = useState('');
   const [pollOptions, setPollOptions] = useState(['', '']);
+  const [viewOnceMode, setViewOnceMode] = useState(false);
+  const [scheduledMsgs, setScheduledMsgs] = useState<
+    Array<{ id: number; body: string; sendAt: string }>
+  >([]);
+  const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [scheduleInput, setScheduleInput] = useState('');
+  const [scheduleBusy, setScheduleBusy] = useState(false);
+  const [showScheduledList, setShowScheduledList] = useState(false);
+  const [showGroupQr, setShowGroupQr] = useState(false);
+  const [activeLink, setActiveLink] = useState<{
+    url: string;
+    preview?: LinkPreviewData | null;
+  } | null>(null);
+  const [inAppLink, setInAppLink] = useState<{
+    url: string;
+    preview?: LinkPreviewData | null;
+  } | null>(null);
+  const [chatTheme, setChatTheme] = useState<ChatThemeOverride | null>(() =>
+    loadChatTheme(conversation.id)
+  );
+  const [chatTone, setChatTone] = useState<NotificationToneId | null>(() =>
+    loadChatNotificationTone(conversation.id)
+  );
   const [translations, setTranslations] = useState<Record<number, string>>({});
   const [translatingId, setTranslatingId] = useState<number | null>(null);
   const [recording, setRecording] = useState(false);
@@ -559,14 +615,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     [messages]
   );
 
-  const draftKey = `tz_draft_${conversation.id}`;
-
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(draftKey);
-      if (saved) setText(saved);
-    } catch {
-      // ignore storage errors
+    setChatTheme(loadChatTheme(conversation.id));
+    setChatTone(loadChatNotificationTone(conversation.id));
+    const saved = loadDraft(conversation.id);
+    setText(saved);
+    if (navigator.onLine) {
+      api
+        .getScheduledMessages(conversation.id)
+        .then((rows) => setScheduledMsgs(rows.map((r) => ({ id: r.id, body: r.body, sendAt: r.sendAt }))))
+        .catch(() => setScheduledMsgs([]));
+    } else {
+      setScheduledMsgs([]);
     }
     return () => {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
@@ -589,16 +649,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         pendingVoiceUrlRef.current = null;
       }
     };
-  }, [draftKey]);
+  }, [conversation.id]);
 
   useEffect(() => {
-    try {
-      if (text) localStorage.setItem(draftKey, text);
-      else localStorage.removeItem(draftKey);
-    } catch {
-      // ignore
-    }
-  }, [text, draftKey]);
+    saveDraft(conversation.id, text);
+  }, [text, conversation.id]);
 
   const chatStartedIso = conversation.createdAt || messages[0]?.createdAt || conversation.updatedAt;
 
@@ -978,7 +1033,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       // Save directly to sender's phone (IndexedDB) — never stored permanently on server
       await saveDeviceMedia(mediaId, blob, blob.type || 'image/jpeg', file.name);
       const localRef = `local:${mediaId}`;
-      const meta = { localMedia: true, mediaId, size: blob.size };
+      const meta: Record<string, unknown> = {
+        localMedia: true,
+        mediaId,
+        size: blob.size,
+        ...(viewOnceMode ? { viewOnce: true, viewedBy: [], opened: false } : {}),
+      };
 
       if (!navigator.onLine) {
         onMessagesChange((prev) => [
@@ -1037,8 +1097,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         mediaUrl: relayed.mediaUrl,
         mediaName: relayed.fileName,
         mediaMime: relayed.mime,
-        metadata: { localMedia: true, mediaId, size: relayed.size },
+        metadata: meta,
       });
+      if (viewOnceMode) setViewOnceMode(false);
       playChatSound('send');
       onMessagesChange((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
     } catch (err) {
@@ -1076,7 +1137,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       // Store directly on user's device (IndexedDB) — never stored permanently on server
       const stored = await saveDeviceMedia(mediaId, file, fallbackMime, file.name);
       const localRef = `local:${mediaId}`;
-      const meta = { localMedia: true, mediaId, size: stored.size };
+      const meta: Record<string, unknown> = {
+        localMedia: true,
+        mediaId,
+        size: stored.size,
+        ...(isVid && viewOnceMode ? { viewOnce: true, viewedBy: [], opened: false } : {}),
+      };
 
       if (!navigator.onLine) {
         onMessagesChange((prev) => [
@@ -1136,8 +1202,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         mediaUrl: relayed.mediaUrl,
         mediaName: relayed.fileName,
         mediaMime: relayed.mime,
-        metadata: { localMedia: true, mediaId, size: relayed.size },
+        metadata: meta,
       });
+      if (isVid && viewOnceMode) setViewOnceMode(false);
       playChatSound('send');
       onMessagesChange((prev) =>
         prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
@@ -1809,8 +1876,82 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         })}`
       : 'Offline';
 
+  const scopedThemeStyle = getChatThemeStyle(chatTheme);
+
+  const openViewOnceMedia = async (msg: ChatMessage) => {
+    if (!msg.mediaUrl) return;
+    const isVid = msg.type === 'video';
+    onOpenMedia(msg.mediaUrl, isVid ? 'video' : 'image', 'View once', { viewOnce: true });
+    if (msg.senderId !== me.id) {
+      try {
+        const res = await api.markViewOnceOpened(msg.id);
+        onMessagesChange((prev) =>
+          prev.map((m) =>
+            m.id === msg.id
+              ? {
+                  ...m,
+                  metadata: res.metadata,
+                  mediaUrl: res.opened ? null : m.mediaUrl,
+                }
+              : m
+          )
+        );
+      } catch {
+        // ignore network hiccup
+      }
+    }
+  };
+
+  const openSchedulePicker = () => {
+    setShowAttach(false);
+    const defaultDate = new Date(Date.now() + 60 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const localStr = `${defaultDate.getFullYear()}-${pad(defaultDate.getMonth() + 1)}-${pad(
+      defaultDate.getDate()
+    )}T${pad(defaultDate.getHours())}:${pad(defaultDate.getMinutes())}`;
+    setScheduleInput(localStr);
+    setShowScheduleModal(true);
+  };
+
+  const handleConfirmSchedule = async (sendDate: Date) => {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      onNotify('Type a message first to schedule it');
+      return;
+    }
+    if (sendDate.getTime() < Date.now() + 20_000) {
+      onNotify('Pick a time at least 1 minute in the future');
+      return;
+    }
+    setScheduleBusy(true);
+    try {
+      const created = await api.scheduleMessage(conversation.id, {
+        body: trimmed,
+        sendAt: sendDate.toISOString(),
+      });
+      setScheduledMsgs((prev) =>
+        [...prev, { id: created.id, body: created.body, sendAt: created.sendAt }].sort(
+          (a, b) => new Date(a.sendAt).getTime() - new Date(b.sendAt).getTime()
+        )
+      );
+      setBodyText('');
+      clearDraft(conversation.id);
+      setShowScheduleModal(false);
+      onNotify(`Scheduled for ${sendDate.toLocaleString()}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not schedule message');
+    } finally {
+      setScheduleBusy(false);
+    }
+  };
+
   return (
-    <div className={`anim-screen-enter flex flex-col h-full ${wpClass} text-white relative overflow-hidden`}>
+    <div
+      style={scopedThemeStyle}
+      data-custom-accent={chatTheme?.accentColor ? '1' : undefined}
+      data-custom-bubble={chatTheme?.bubbleColor ? '1' : undefined}
+      className={`anim-screen-enter flex flex-col h-full ${wpClass} text-white relative overflow-hidden`}
+    >
       <BackgroundLayer config={customBg} />
       {/* Floating transparent fade header (no solid background or hard border) */}
       <FadeHeaderScrim height={92} className="z-20" />
@@ -1819,7 +1960,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           type="button"
           onClick={onBack}
           aria-label="Back to chats"
-          className="w-9 h-9 rounded-full bg-white/[0.12] hover:bg-white/[0.2] active:scale-90 border border-white/[0.12] backdrop-blur-xl flex items-center justify-center transition-all shrink-0"
+          className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center shrink-0"
         >
           <ArrowLeft className="w-5 h-5" />
         </button>
@@ -1922,19 +2063,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       </header>
 
-      {/* Floating search & pinned banners right beneath transparent header */}
-      {(showSearch || pinnedMessage) && (
+      {/* Floating search, pinned & scheduled banners right beneath transparent header */}
+      {(showSearch || pinnedMessage || scheduledMsgs.length > 0) && (
         <div className="absolute top-[60px] left-0 right-0 z-20 px-3 space-y-1.5 pointer-events-auto">
           {showSearch && (
-            <div className="flex items-center gap-2 px-3 py-2 rounded-2xl bg-[#151615]/82 border border-white/[0.1] backdrop-blur-xl">
-              <Search className="w-4 h-4 text-zinc-400 shrink-0" />
+            <div className="liquid-glass flex items-center gap-2 px-3 py-2 rounded-2xl">
+              <Search className="w-4 h-4 text-zinc-300 shrink-0" />
               <input
                 type="text"
                 autoFocus
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Search in conversation…"
-                className="flex-1 bg-transparent text-[13.5px] text-white placeholder:text-zinc-500 focus:outline-none"
+                className="flex-1 bg-transparent text-[13.5px] text-white placeholder:text-zinc-300/75 focus:outline-none"
               />
               <button
                 type="button"
@@ -1942,7 +2083,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setSearchTerm('');
                   setShowSearch(false);
                 }}
-                className="text-zinc-400 hover:text-white"
+                className="text-zinc-300 hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1950,19 +2091,33 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           )}
 
           {pinnedMessage && (
-            <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-[#151715]/80 border border-white/[0.1] backdrop-blur-xl text-[12px]">
+            <div className="liquid-glass-subtle flex items-center gap-2.5 px-3.5 py-2 rounded-2xl text-[12px]">
               <Pin className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
-              <span className="flex-1 truncate text-zinc-200">
+              <span className="flex-1 truncate text-zinc-100">
                 {getDisplayBody(pinnedMessage) || 'Pinned media'}
               </span>
               <button
                 type="button"
                 onClick={() => handlePin(pinnedMessage)}
-                className="text-zinc-400 hover:text-white"
+                className="text-zinc-300 hover:text-white"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
+          )}
+
+          {scheduledMsgs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowScheduledList(true)}
+              className="w-full liquid-glass-subtle flex items-center gap-2 px-3.5 py-1.5 rounded-2xl text-[11.5px] text-zinc-100 hover:bg-white/[0.08]"
+            >
+              <Clock className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+              <span className="flex-1 text-left truncate">
+                {scheduledMsgs.length} scheduled message{scheduledMsgs.length === 1 ? '' : 's'}
+              </span>
+              <span className="text-[#25d366] font-medium">View</span>
+            </button>
           )}
         </div>
       )}
@@ -1977,7 +2132,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             ? 'pt-[112px]'
             : 'pt-[68px]'
         } pb-24 space-y-2.5 no-scrollbar`}
-        onClick={() => {
+        onClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('[data-chat-popup="true"], [data-message-bubble="true"]')) return;
           setActiveMsgMenu(null);
           setActiveEmojiMsg(null);
           setShowAttach(false);
@@ -2012,7 +2169,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   triggerLoadOlder();
                 }}
                 disabled={loadingOlder}
-                className="px-3.5 py-1.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] backdrop-blur-xl text-[11.5px] font-medium text-zinc-200 flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                className="liquid-glass-btn px-3.5 py-1.5 rounded-full text-[11.5px] font-medium text-zinc-100 flex items-center gap-1.5 disabled:opacity-60"
               >
                 {loadingOlder ? (
                   <>
@@ -2025,7 +2182,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </button>
             ) : (
               chatStartedIso && (
-                <span className="px-3 py-1 rounded-full bg-black/35 border border-white/[0.08] backdrop-blur-md text-[10.5px] text-zinc-300">
+                <span className="liquid-glass-subtle px-3 py-1 rounded-full text-[10.5px] text-zinc-200">
                   Started {formatStartedDate(chatStartedIso)}
                 </span>
               )
@@ -2044,13 +2201,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <React.Fragment key={msg.id}>
                 {showDateDivider && dateLabel && (
                   <div className="flex justify-center my-2">
-                    <span className="px-3 py-1 rounded-full bg-black/45 border border-white/[0.08] backdrop-blur-md text-[10.5px] font-medium text-zinc-300 shadow-sm">
+                    <span className="liquid-glass-subtle px-3 py-1 rounded-full text-[10.5px] font-medium text-zinc-200">
                       {dateLabel}
                     </span>
                   </div>
                 )}
                 <div className="flex justify-center my-1.5">
-                  <span className="px-3 py-1 rounded-full bg-white/[0.06] text-[11px] text-zinc-300">
+                  <span className="liquid-glass-subtle px-3 py-1 rounded-full text-[11px] text-zinc-200">
                     {msg.body}
                   </span>
                 </div>
@@ -2080,14 +2237,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             <React.Fragment key={msg.id}>
               {showDateDivider && dateLabel && (
                 <div className="flex justify-center my-2">
-                  <span className="px-3 py-1 rounded-full bg-black/45 border border-white/[0.08] backdrop-blur-md text-[10.5px] font-medium text-zinc-300 shadow-sm">
+                  <span className="liquid-glass-subtle px-3 py-1 rounded-full text-[10.5px] font-medium text-zinc-200">
                     {dateLabel}
                   </span>
                 </div>
               )}
               <div
                 className={`flex flex-col ${mine ? 'items-end' : 'items-start'} relative ${
-                  activeEmojiMsg === msg.id || activeMsgMenu === msg.id ? 'z-40' : ''
+                  activeEmojiMsg === msg.id || activeMsgMenu === msg.id ? 'z-[60]' : ''
                 }`}
               >
               <MessageGestureWrapper
@@ -2127,7 +2284,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   <div
                     data-chat-popup="true"
                     onClick={(e) => e.stopPropagation()}
-                    className={`anim-pop-in absolute z-50 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#1b1c1b]/95 border border-white/[0.16] backdrop-blur-2xl shadow-2xl ${
+                    className={`anim-pop-in liquid-glass-menu absolute z-50 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full ${
                       idx === 0 ? 'top-full mt-2 origin-top' : 'bottom-full mb-2 origin-bottom'
                     } ${mine ? 'right-0' : 'left-0'}`}
                   >
@@ -2189,6 +2346,49 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       mediaUrl={msg.mediaUrl}
                       metadata={(msg.metadata || {}) as Record<string, unknown>}
                     />
+                  ) : (msg.type === 'image' || msg.type === 'video') && Boolean(msg.metadata?.['viewOnce']) ? (
+                    (() => {
+                      const viewedBy = Array.isArray(msg.metadata?.['viewedBy'])
+                        ? (msg.metadata!['viewedBy'] as unknown[]).map(Number)
+                        : [];
+                      const isOpened =
+                        Boolean(msg.metadata?.['opened']) ||
+                        !msg.mediaUrl ||
+                        (!mine && viewedBy.includes(me.id));
+                      return isOpened ? (
+                        <div className="flex items-center gap-2 py-0.5 pr-1 text-zinc-400">
+                          <span className="w-5 h-5 rounded-full border border-dashed border-zinc-500 flex items-center justify-center">
+                            <EyeOff className="w-3 h-3" />
+                          </span>
+                          <span className="text-[13px] italic">Opened</span>
+                        </div>
+                      ) : mine ? (
+                        <div className="flex items-center gap-2 py-0.5 pr-1 text-zinc-200">
+                          <span className="w-5 h-5 rounded-full border border-[#25d366] text-[#25d366] text-[10px] font-bold flex items-center justify-center">
+                            1
+                          </span>
+                          <span className="text-[13px]">
+                            {msg.type === 'video' ? 'Video (view once)' : 'Photo (view once)'}
+                          </span>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openViewOnceMedia(msg);
+                          }}
+                          className="flex items-center gap-2 py-0.5 pr-2 text-white hover:opacity-90"
+                        >
+                          <span className="w-6 h-6 rounded-full bg-[#25d366]/20 border border-[#25d366] text-[#25d366] text-[11px] font-bold flex items-center justify-center">
+                            1
+                          </span>
+                          <span className="text-[13.5px] font-medium">
+                            {msg.type === 'video' ? 'Tap to view video' : 'Tap to view photo'}
+                          </span>
+                        </button>
+                      );
+                    })()
                   ) : msg.type === 'image' && msg.mediaUrl ? (
                     <LocalMedia
                       mediaUrl={msg.mediaUrl}
@@ -2204,6 +2404,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       fileName={msg.mediaName || msg.body}
                       mime={msg.mediaMime}
                       onOpenViewer={onOpenMedia}
+                      onTapMenu={() => {
+                        setActiveEmojiMsg(null);
+                        setActiveMsgMenu((cur) => {
+                          const next = cur === msg.id ? null : msg.id;
+                          if (next !== null) playChatSound('menuOpen');
+                          return next;
+                        });
+                      }}
                     />
                   ) : msg.type === 'audio' && msg.mediaUrl ? (
                     (() => {
@@ -2281,9 +2489,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <p className="text-[14px] leading-snug whitespace-pre-wrap break-words">
-                      {getDisplayBody(msg)}
-                    </p>
+                    <>
+                      <LinkText
+                        text={getDisplayBody(msg)}
+                        onOpenLink={(url) => setActiveLink({ url })}
+                      />
+                      {(() => {
+                        const firstUrl = extractFirstUrl(getDisplayBody(msg));
+                        return firstUrl ? (
+                          <LinkPreviewCard
+                            url={firstUrl}
+                            onOpenLink={(url, preview) => setActiveLink({ url, preview })}
+                          />
+                        ) : null;
+                      })()}
+                    </>
                   )}
 
                   {translations[msg.id] && (
@@ -2369,39 +2589,47 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   </div>
                 )}
 
-                {/* Mini menu popover (opened by tapping anywhere on message) */}
+                {/* Floating overlay popup menu (positioned over texts without shifting layout) */}
                 {activeMsgMenu === msg.id && (
                   <div
                     data-chat-popup="true"
                     onClick={(e) => e.stopPropagation()}
-                    className={`anim-pop-in mt-1 z-50 w-52 rounded-2xl bg-[#191a19]/98 border border-white/[0.1] shadow-2xl overflow-hidden py-1 ${
-                      mine ? 'self-end origin-top-right' : 'self-start origin-top-left'
-                    }`}
+                    className={`anim-pop-in liquid-glass-menu absolute z-50 w-56 rounded-2xl overflow-hidden py-1 shadow-[0_16px_42px_rgba(0,0,0,0.72)] border border-white/[0.14] ${
+                      idx >= displayedMessages.length - 3 && displayedMessages.length > 2
+                        ? 'bottom-full mb-2'
+                        : 'top-full mt-2'
+                    } ${mine ? 'right-0 origin-top-right' : 'left-0 origin-top-left'}`}
                   >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReplyTo(msg);
-                        setActiveMsgMenu(null);
-                      }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2 text-[12.5px] hover:bg-white/[0.06]"
-                    >
-                      <Reply className="w-3.5 h-3.5 text-zinc-400" /> Reply
-                    </button>
-                    {conversations.length > 0 && (
+                    {/* Top row: Reply + Forward to side by side */}
+                    <div className="grid grid-cols-2 gap-1 px-1.5 py-1.5 border-b border-white/[0.08]">
                       <button
                         type="button"
                         onClick={() => {
-                          setForwardingMsg(msg);
-                          setForwardSelectedIds([]);
-                          setForwardSearch('');
+                          setReplyTo(msg);
                           setActiveMsgMenu(null);
                         }}
-                        className="w-full flex items-center gap-2.5 px-3 py-2 text-[12.5px] hover:bg-white/[0.06]"
+                        className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-[12px] font-semibold text-white transition-colors"
                       >
-                        <Forward className="w-3.5 h-3.5 text-[#25d366]" /> Forward
+                        <Reply className="w-3.5 h-3.5 text-zinc-200 shrink-0" />
+                        <span className="truncate">Reply</span>
                       </button>
-                    )}
+                      {conversations.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForwardingMsg(msg);
+                            setForwardSelectedIds([]);
+                            setForwardSearch('');
+                            setActiveMsgMenu(null);
+                          }}
+                          className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-xl bg-[#25d366]/15 hover:bg-[#25d366]/25 text-[12px] font-semibold text-[#6ef7a2] transition-colors"
+                        >
+                          <Forward className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">Forward to</span>
+                        </button>
+                      )}
+                    </div>
+
                     {msg.type === 'text' && !isSticker && (
                       <>
                         <button
@@ -2503,17 +2731,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
       {/* Floating transparent bottom composer region matching the header fade */}
       <div
-        className="pointer-events-none absolute bottom-0 left-0 right-0 z-20 pt-8 pb-2.5 px-3"
-        style={{
-          background:
-            'linear-gradient(0deg, rgba(12,13,12,0.58) 0%, rgba(12,13,12,0.22) 55%, rgba(12,13,12,0) 100%)',
-          backdropFilter: 'blur(8px)',
-          WebkitBackdropFilter: 'blur(8px)',
-          maskImage:
-            'linear-gradient(0deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.8) 58%, rgba(0,0,0,0) 100%)',
-          WebkitMaskImage:
-            'linear-gradient(0deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.8) 58%, rgba(0,0,0,0) 100%)',
-        }}
+        className="pointer-events-none liquid-glass-scrim-bottom absolute bottom-0 left-0 right-0 z-20 pt-8 pb-2.5 px-3"
       >
         <div className="h-14" />
       </div>
@@ -2521,8 +2739,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       <div className="pointer-events-auto absolute bottom-0 left-0 right-0 z-30">
         {/* Reply / Edit indicator */}
         {(replyTo || editingMsg) && (
-          <div className="anim-sheet-up mx-3 mb-1.5 flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-[#181a18]/85 border border-white/[0.1] backdrop-blur-2xl text-[12px]">
-            <div className="min-w-0">
+          <div className="anim-sheet-up liquid-glass mx-3 mb-1.5 flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl text-[12px]">
+            <div className="min-w-0 flex-1">
               <span className="font-semibold text-[#25d366]">
                 {editingMsg ? 'Editing message' : `Replying to ${replyTo?.senderName}`}
               </span>
@@ -2534,17 +2752,35 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   : ''}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setReplyTo(null);
-                setEditingMsg(null);
-                if (editingMsg) setText('');
-              }}
-              className="text-zinc-400 hover:text-white active:scale-90 transition-all"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!editingMsg && replyTo && conversations.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setForwardingMsg(replyTo);
+                    setForwardSelectedIds([]);
+                    setForwardSearch('');
+                    setReplyTo(null);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#25d366]/18 border border-[#25d366]/35 text-[#6ef7a2] text-[11px] font-semibold hover:bg-[#25d366]/28 transition-colors"
+                >
+                  <Forward className="w-3 h-3" />
+                  Forward to
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setReplyTo(null);
+                  setEditingMsg(null);
+                  if (editingMsg) setText('');
+                }}
+                aria-label="Cancel"
+                className="text-zinc-400 hover:text-white active:scale-90 transition-all"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -2567,7 +2803,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         {/* Attach popup */}
         {showAttach && (
           <div data-chat-popup="true" className="anim-sheet-up px-3 pb-2">
-            <div className="rounded-2xl bg-[#181918]/92 backdrop-blur-2xl border border-white/[0.12] p-2.5 grid grid-cols-3 gap-1.5 shadow-xl">
+            <div className="liquid-glass-menu rounded-2xl p-2.5 grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 onClick={() => imgRef.current?.click()}
@@ -2624,6 +2860,40 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 <BarChart3 className="w-5 h-5 text-violet-400" />
                 Poll
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !viewOnceMode;
+                  setViewOnceMode(next);
+                  onNotify(
+                    next
+                      ? 'View-once ON — next photo or video disappears after opening'
+                      : 'View-once turned off'
+                  );
+                }}
+                className={`col-span-2 flex items-center justify-center gap-2 py-2 rounded-xl text-[12px] font-medium transition-colors ${
+                  viewOnceMode
+                    ? 'bg-[#25d366]/20 border border-[#25d366]/50 text-[#25d366]'
+                    : 'bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200'
+                }`}
+              >
+                <span
+                  className={`w-5 h-5 rounded-full border text-[10.5px] font-bold flex items-center justify-center ${
+                    viewOnceMode ? 'border-[#25d366] text-[#25d366]' : 'border-zinc-400 text-zinc-300'
+                  }`}
+                >
+                  1
+                </span>
+                {viewOnceMode ? 'View-once: ON' : 'View-once media'}
+              </button>
+              <button
+                type="button"
+                onClick={openSchedulePicker}
+                className="flex flex-col items-center gap-1 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] text-[11.5px] text-zinc-200"
+              >
+                <Clock className="w-4.5 h-4.5 text-[#25d366]" />
+                Schedule
+              </button>
             </div>
           </div>
         )}
@@ -2632,7 +2902,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         {showEmoji && (
           <div
             data-chat-popup="true"
-            className="anim-sheet-up mx-3 mb-1.5 rounded-2xl flex items-center justify-around bg-[#181918]/85 backdrop-blur-2xl border border-white/[0.1] py-2"
+            className="anim-sheet-up liquid-glass mx-3 mb-1.5 rounded-2xl flex items-center justify-around py-2"
           >
             {QUICK_EMOJIS.map((em) => (
               <button
@@ -2678,11 +2948,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           />
 
           {cannotPost ? (
-            <p className="flex-1 text-center text-[12.5px] text-zinc-300 py-2.5 rounded-full bg-white/[0.08] border border-white/[0.12] backdrop-blur-2xl">
+            <p className="liquid-glass flex-1 text-center text-[12.5px] text-zinc-200 py-2.5 rounded-full">
               Only admins can post announcements here.
             </p>
           ) : pendingVoice ? (
-            <div className="anim-sheet-up flex-1 flex flex-col gap-2 rounded-3xl bg-[#111914]/90 border border-[#25d366]/35 backdrop-blur-2xl p-3 shadow-[0_10px_30px_rgba(0,0,0,0.42)]">
+            <div className="anim-sheet-up liquid-glass flex-1 flex flex-col gap-2 rounded-3xl border-[#25d366]/40 p-3">
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
@@ -2708,7 +2978,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   onClick={() => void sendPendingVoiceNote()}
                   disabled={sending}
                   aria-label="Send voice note"
-                  className="w-10 h-10 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] flex items-center justify-center shrink-0 shadow-[0_6px_20px_rgba(37,211,102,0.35)] transition-colors disabled:opacity-60"
+                  className="w-10 h-10 rounded-full liquid-glass-green text-[#07130a] flex items-center justify-center shrink-0 disabled:opacity-60"
                 >
                   {sending ? (
                     <Loader2 className="w-4.5 h-4.5 animate-spin" />
@@ -2739,7 +3009,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           ) : (
             <>
               {recording ? (
-                <div className="flex-1 flex flex-col gap-1 rounded-3xl bg-[#191214]/90 border border-red-500/35 backdrop-blur-2xl px-3.5 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.4)] min-w-0">
+                <div className="liquid-glass flex-1 flex flex-col gap-1 rounded-3xl border-red-500/40 px-3.5 py-2 min-w-0">
                   <div className="flex items-center gap-2.5">
                     <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping shrink-0" />
                     <span className="text-[13px] font-semibold text-white tabular-nums shrink-0">
@@ -2782,12 +3052,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       setShowStickers(false);
                     }}
                     aria-label="Attach"
-                    className="w-10 h-10 rounded-full bg-white/[0.14] hover:bg-white/[0.22] border border-white/[0.18] backdrop-blur-2xl flex items-center justify-center text-white shrink-0 transition-colors mb-0.5"
+                    className="w-10 h-10 rounded-full liquid-glass-btn flex items-center justify-center text-white shrink-0 mb-0.5"
                   >
                     <Paperclip className="w-4.5 h-4.5" />
                   </button>
 
-                  <div className="flex-1 flex items-end bg-white/[0.12] border border-white/[0.18] backdrop-blur-2xl rounded-3xl px-3.5 py-2.5 shadow-[0_6px_24px_rgba(0,0,0,0.28)] min-h-[44px]">
+                  <div className="liquid-glass flex-1 flex items-end rounded-3xl px-3.5 py-2.5 min-h-[44px]">
                     <button
                       type="button"
                       data-chat-popup="true"
@@ -2838,7 +3108,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   type="submit"
                   disabled={sending}
                   aria-label="Send message"
-                  className="w-11 h-11 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] flex items-center justify-center shrink-0 shadow-[0_6px_20px_rgba(37,211,102,0.3)] transition-colors disabled:opacity-60"
+                  className="w-11 h-11 rounded-full liquid-glass-green text-[#07130a] flex items-center justify-center shrink-0 disabled:opacity-60"
                 >
                   {sending ? (
                     <Loader2 className="w-4.5 h-4.5 animate-spin" />
@@ -2864,8 +3134,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   aria-label={recording ? 'Release to preview voice note' : 'Hold to record voice note'}
                   className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 select-none transition-all ${
                     recording
-                      ? 'bg-red-500 text-white shadow-[0_0_24px_rgba(239,68,68,0.65)] ring-4 ring-red-500/30'
-                      : 'bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] shadow-[0_6px_20px_rgba(37,211,102,0.3)]'
+                      ? 'liquid-glass-danger text-white ring-4 ring-red-500/30'
+                      : 'liquid-glass-green text-[#07130a]'
                   }`}
                 >
                   <Mic className={`w-5 h-5 ${recording ? 'animate-pulse' : ''}`} />
@@ -2898,7 +3168,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               <button
                 type="button"
                 onClick={() => setShowPollForm(false)}
-                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+                className="w-8 h-8 rounded-full liquid-glass-btn flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2958,7 +3228,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setForwardingMsg(null);
                   setForwardSelectedIds([]);
                 }}
-                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+                className="w-8 h-8 rounded-full liquid-glass-btn flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -3024,7 +3294,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             <button
               type="button"
               onClick={() => setShowInfo(false)}
-              className="w-9 h-9 rounded-full bg-white/[0.14] hover:bg-white/[0.22] border border-white/[0.12] backdrop-blur-xl flex items-center justify-center"
+              className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center"
             >
               <ArrowLeft className="w-4.5 h-4.5" />
             </button>
@@ -3492,29 +3762,145 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               )}
             </div>
 
-            {/* Invite code */}
-            {conversation.inviteCode && (
-              <div className="rounded-2xl bg-[#181918] border border-white/[0.06] p-3.5 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-[11.5px] text-zinc-400">Invite code</p>
-                  <p className="text-[14px] font-mono text-[#25d366] truncate">
-                    {conversation.inviteCode}
-                  </p>
+            {/* Per-chat Theme & Notification Tone */}
+            <div className="rounded-2xl bg-[#181918] border border-white/[0.06] p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Palette className="w-4 h-4 text-[#25d366]" />
+                  <p className="text-[13px] font-medium">Chat theme</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(conversation.inviteCode!);
-                      onNotify('Invite code copied');
-                    } catch {
-                      onNotify('Could not copy');
-                    }
+                {chatTheme && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChatTheme(null);
+                      saveChatTheme(conversation.id, null);
+                      onNotify('Chat theme reset to global');
+                    }}
+                    className="inline-flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-white"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Reset
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-zinc-400">Accent color</p>
+                <div className="flex items-center flex-wrap gap-2">
+                  {ACCENT_PRESETS.slice(0, 6).map((p) => {
+                    const active = chatTheme?.accentColor === p.color;
+                    return (
+                      <button
+                        key={p.color}
+                        type="button"
+                        title={p.label}
+                        onClick={() => {
+                          const next = { ...(chatTheme || {}), accentColor: p.color };
+                          setChatTheme(next);
+                          saveChatTheme(conversation.id, next);
+                        }}
+                        className={`w-6 h-6 rounded-full ${
+                          active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#181918]' : ''
+                        }`}
+                        style={{ backgroundColor: p.color }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-zinc-400">Bubble color</p>
+                <div className="flex items-center flex-wrap gap-2">
+                  {BUBBLE_PRESETS.map((p) => {
+                    const active = chatTheme?.bubbleColor === p.color;
+                    return (
+                      <button
+                        key={p.color}
+                        type="button"
+                        title={p.label}
+                        onClick={() => {
+                          const next = { ...(chatTheme || {}), bubbleColor: p.color };
+                          setChatTheme(next);
+                          saveChatTheme(conversation.id, next);
+                        }}
+                        className={`w-6 h-6 rounded-full border border-white/15 ${
+                          active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#181918]' : ''
+                        }`}
+                        style={{ backgroundColor: p.color }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-[12px] font-medium text-zinc-200">Alert tone</p>
+                  <button
+                    type="button"
+                    onClick={() => playNotificationTone(chatTone, conversation.id)}
+                    className="inline-flex items-center gap-1 text-[11px] text-[#25d366]"
+                  >
+                    <Play className="w-3 h-3" /> Preview
+                  </button>
+                </div>
+                <select
+                  value={chatTone || 'default'}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const next = val === 'default' ? null : (val as NotificationToneId);
+                    setChatTone(next);
+                    saveChatNotificationTone(conversation.id, next);
+                    playNotificationTone(next, conversation.id);
+                    onNotify(next ? `Chat tone set to ${val}` : 'Using default alert tone');
                   }}
-                  className="px-3 py-1.5 rounded-full bg-white/[0.08] text-[12px] flex items-center gap-1"
+                  className="w-full h-9 px-2.5 rounded-xl bg-[#232523] border border-white/[0.08] text-[12.5px] text-white focus:outline-none focus:border-[#25d366]"
                 >
-                  <Copy className="w-3.5 h-3.5" /> Copy
-                </button>
+                  <option value="default">Default (from Settings)</option>
+                  {NOTIFICATION_TONES.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Invite code & QR */}
+            {conversation.inviteCode && (
+              <div className="rounded-2xl bg-[#181918] border border-white/[0.06] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[11.5px] text-zinc-400">Invite code</p>
+                    <p className="text-[14px] font-mono text-[#25d366] truncate">
+                      {conversation.inviteCode}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowGroupQr(true)}
+                      className="px-3 py-1.5 rounded-full bg-[#25d366]/18 border border-[#25d366]/35 text-[#25d366] text-[12px] font-semibold flex items-center gap-1"
+                    >
+                      <QrCode className="w-3.5 h-3.5" /> QR
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(conversation.inviteCode!);
+                          onNotify('Invite code copied');
+                        } catch {
+                          onNotify('Could not copy');
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-full bg-white/[0.08] text-[12px] flex items-center gap-1"
+                    >
+                      <Copy className="w-3.5 h-3.5" /> Copy
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -3666,6 +4052,188 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Schedule Message Modal */}
+      {showScheduleModal && (
+        <div
+          className="anim-backdrop-fade fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowScheduleModal(false)}
+        >
+          <div
+            className="anim-modal-pop liquid-glass-menu w-full max-w-sm rounded-[26px] p-5 space-y-4 text-white"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4.5 h-4.5 text-[#25d366]" />
+                <h3 className="text-[15.5px] font-bold">Schedule message</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowScheduleModal(false)}
+                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!text.trim() && (
+              <textarea
+                rows={2}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder="Type the message to send later…"
+                className="w-full p-3 rounded-2xl bg-white/[0.06] border border-white/[0.1] text-[13.5px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
+              />
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { label: 'In 5 min', offsetMs: 5 * 60 * 1000 },
+                { label: 'In 1 hour', offsetMs: 60 * 60 * 1000 },
+                { label: 'In 3 hours', offsetMs: 3 * 60 * 60 * 1000 },
+                {
+                  label: 'Tomorrow 9 AM',
+                  date: (() => {
+                    const d = new Date();
+                    d.setDate(d.getDate() + 1);
+                    d.setHours(9, 0, 0, 0);
+                    return d;
+                  })(),
+                },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={scheduleBusy}
+                  onClick={() =>
+                    void handleConfirmSchedule(
+                      preset.date || new Date(Date.now() + (preset.offsetMs || 0))
+                    )
+                  }
+                  className="h-9 rounded-xl bg-white/[0.07] hover:bg-white/[0.14] text-[12.5px] font-medium"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[11.5px] text-zinc-400 block">Or pick exact date & time</label>
+              <input
+                type="datetime-local"
+                value={scheduleInput}
+                onChange={(e) => setScheduleInput(e.target.value)}
+                className="w-full h-10 px-3 rounded-xl bg-[#232523] border border-white/[0.1] text-[13px] text-white focus:outline-none focus:border-[#25d366]"
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={scheduleBusy || !scheduleInput}
+              onClick={() => void handleConfirmSchedule(new Date(scheduleInput))}
+              className="w-full h-10 rounded-full bg-[#25d366] text-[#09120b] font-semibold text-[13.5px] disabled:opacity-50"
+            >
+              {scheduleBusy ? 'Scheduling…' : 'Schedule send'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Pending Scheduled Messages Drawer */}
+      {showScheduledList && (
+        <div
+          className="anim-backdrop-fade fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowScheduledList(false)}
+        >
+          <div
+            className="anim-modal-pop liquid-glass-menu w-full max-w-sm rounded-[26px] p-5 space-y-3 text-white max-h-[70vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-[15.5px] font-bold">Scheduled messages</h3>
+              <button
+                type="button"
+                onClick={() => setShowScheduledList(false)}
+                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {scheduledMsgs.length === 0 ? (
+              <p className="text-[12.5px] text-zinc-400">No pending scheduled messages.</p>
+            ) : (
+              <div className="space-y-2">
+                {scheduledMsgs.map((sm) => (
+                  <div
+                    key={sm.id}
+                    className="rounded-2xl bg-white/[0.05] border border-white/[0.08] p-3 flex items-start justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-[13px] text-white break-words">{sm.body}</p>
+                      <p className="text-[11px] text-[#25d366] mt-1">
+                        Sends {new Date(sm.sendAt).toLocaleString()}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await api.cancelScheduledMessage(sm.id);
+                          setScheduledMsgs((prev) => prev.filter((x) => x.id !== sm.id));
+                          onNotify('Scheduled message cancelled');
+                        } catch {
+                          onNotify('Could not cancel message');
+                        }
+                      }}
+                      className="text-[11.5px] text-rose-400 shrink-0"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Group / Community Invite QR Modal */}
+      {showGroupQr && conversation.inviteCode && (
+        <QrInviteModal
+          title={`${conversation.name} QR`}
+          subtitle="Scan to join this conversation instantly."
+          shareUrl={`${window.location.origin}/?join=${encodeURIComponent(conversation.inviteCode)}`}
+          shareCodeLabel={conversation.inviteCode}
+          onClose={() => setShowGroupQr(false)}
+          onScannedPayload={() => setShowGroupQr(false)}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Link Options Sheet: Open here / Open in browser / Copy link */}
+      {activeLink && (
+        <LinkActionModal
+          url={activeLink.url}
+          preview={activeLink.preview}
+          onClose={() => setActiveLink(null)}
+          onOpenHere={(url, preview) => {
+            setActiveLink(null);
+            setInAppLink({ url, preview });
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* In-app Sandboxed Link Viewer */}
+      {inAppLink && (
+        <InAppLinkViewerModal
+          url={inAppLink.url}
+          preview={inAppLink.preview}
+          onClose={() => setInAppLink(null)}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

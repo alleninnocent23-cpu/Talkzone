@@ -23,6 +23,7 @@ jobs:
   build-apk:
     name: Build ChatHub APK & Web Bundle
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -82,6 +83,8 @@ jobs:
           test -f dist/index.html
           test -f dist/manifest.json
           test -f dist/sw.js
+          test -f dist/assets/chathub-logo.jpg
+          test -f dist/assets/chathub-notif-badge.png
           echo "Built dist/ bundle targeting $VITE_API_BASE_URL"
 
       - name: Smoke-test backend server startup & health endpoint
@@ -115,7 +118,13 @@ jobs:
 
       - name: Generate ChatHub app launcher & notification icons
         run: |
-          LOGO="public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg"
+          mkdir -p android/app/src/main/res/drawable
+          if [ -f "public/assets/chathub-notif-badge.png" ]; then
+            cp "public/assets/chathub-notif-badge.png" "android/app/src/main/res/drawable/ic_stat_chathub.png"
+            echo "Installed crisp monochrome ic_stat_chathub.png status-bar notification icon."
+          fi
+
+          LOGO="public/assets/chathub-logo.jpg"
           if [ -f "$LOGO" ]; then
             if ! python3 -c "import PIL" 2>/dev/null; then
               sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil || python3 -m pip install --break-system-packages -q Pillow || true
@@ -125,11 +134,11 @@ jobs:
           try:
               from PIL import Image, ImageDraw
           except ImportError:
-              print("Pillow not available — keeping default Android icons.")
+              print("Pillow not available — keeping default launcher icons.")
               raise SystemExit(0)
 
           LANCZOS = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-          src = Image.open("public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg").convert("RGBA")
+          src = Image.open("public/assets/chathub-logo.jpg").convert("RGBA")
           res_root = "android/app/src/main/res"
 
           def crop_square(img):
@@ -139,7 +148,27 @@ jobs:
               top = (h - side) // 2
               return img.crop((left, top, left + side, top + side))
 
-          sq = crop_square(src)
+          def frame_emblem(img, pad_ratio=0.18):
+              rgb = img.convert("RGB")
+              w, h = rgb.size
+              # Detect non-black bubble & emerald glow pixels to center cleanly
+              mask = rgb.point(lambda p: 255 if p > 18 else 0).convert("L")
+              bbox = mask.getbbox()
+              if not bbox:
+                  return crop_square(img)
+              x0, y0, x1, y1 = bbox
+              bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+              side = int(max(bw, bh) * (1.0 + pad_ratio * 2))
+              cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+              canvas = Image.new("RGBA", (side, side), (0, 0, 0, 255))
+              paste_x = (side - w) // 2 - (cx - w // 2)
+              paste_y = (side - h) // 2 - (cy - h // 2)
+              canvas.paste(img, (paste_x, paste_y))
+              return canvas
+
+          sq = frame_emblem(src, pad_ratio=0.20)
+          fg = frame_emblem(src, pad_ratio=0.34)  # Adaptive icon safe-zone so tail & glow never clip
+          tight = frame_emblem(src, pad_ratio=0.12)
 
           densities = {
               "mipmap-mdpi": 48,
@@ -153,8 +182,9 @@ jobs:
               out_dir = os.path.join(res_root, folder)
               os.makedirs(out_dir, exist_ok=True)
               icon = sq.resize((size, size), LANCZOS)
+              fg_icon = fg.resize((size, size), LANCZOS)
               icon.save(os.path.join(out_dir, "ic_launcher.png"))
-              icon.save(os.path.join(out_dir, "ic_launcher_foreground.png"))
+              fg_icon.save(os.path.join(out_dir, "ic_launcher_foreground.png"))
 
               # Circular launcher icon
               mask = Image.new("L", (size, size), 0)
@@ -164,22 +194,58 @@ jobs:
               round_icon.paste(icon, (0, 0), mask)
               round_icon.save(os.path.join(out_dir, "ic_launcher_round.png"))
 
-          # Status-bar notification icon (drawable)
+          # Generate crisp multi-density status-bar notification icons matching the exact logo
+          badge_path = "public/assets/chathub-notif-badge.png"
+          if os.path.exists(badge_path):
+              badge_src = Image.open(badge_path).convert("RGBA")
+              notif_densities = {
+                  "drawable-mdpi": 24,
+                  "drawable-hdpi": 36,
+                  "drawable-xhdpi": 48,
+                  "drawable-xxhdpi": 72,
+                  "drawable-xxxhdpi": 96,
+              }
+              for folder, sz in notif_densities.items():
+                  out_dir = os.path.join(res_root, folder)
+                  os.makedirs(out_dir, exist_ok=True)
+                  badge_src.resize((sz, sz), LANCZOS).save(os.path.join(out_dir, "ic_stat_chathub.png"))
+              print("Generated multi-density ic_stat_chathub.png notification icons matching the logo.")
+
+          # Circular large icon for Android notification cards
           notif_dir = os.path.join(res_root, "drawable")
           os.makedirs(notif_dir, exist_ok=True)
-          notif = sq.resize((96, 96), LANCZOS).convert("L")
-          notif_rgba = Image.new("RGBA", (96, 96), (255, 255, 255, 0))
-          mask_n = Image.new("L", (96, 96), 0)
-          ImageDraw.Draw(mask_n).ellipse((6, 6, 90, 90), fill=255)
-          notif_alpha = notif.point(lambda p: 255 if p > 80 else 0)
-          combined = Image.new("L", (96, 96), 0)
-          combined.paste(notif_alpha, (0, 0), mask_n)
-          notif_rgba.putalpha(combined)
-          notif_rgba.save(os.path.join(notif_dir, "ic_stat_chathub.png"))
-          print("Generated ChatHub launcher and notification icons.")
+          large_sz = 192
+          large_sq = tight.resize((large_sz, large_sz), LANCZOS)
+          mask_l = Image.new("L", (large_sz, large_sz), 0)
+          ImageDraw.Draw(mask_l).ellipse((0, 0, large_sz - 1, large_sz - 1), fill=255)
+          large_round = Image.new("RGBA", (large_sz, large_sz), (0, 0, 0, 0))
+          large_round.paste(large_sq, (0, 0), mask_l)
+          large_round.save(os.path.join(notif_dir, "ic_notif_large.png"))
+
+          # ChatHub emerald accent color for Android notification small icon tint
+          values_dir = os.path.join(res_root, "values")
+          os.makedirs(values_dir, exist_ok=True)
+          with open(os.path.join(values_dir, "chathub_colors.xml"), "w", encoding="utf-8") as cf:
+              cf.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<resources>\n'
+                  '    <color name="chathub_notif_color">#25D366</color>\n'
+                  '</resources>\n'
+              )
+          # Match adaptive icon background to pure black without duplicating existing resource name
+          ic_bg_path = os.path.join(values_dir, "ic_launcher_background.xml")
+          if os.path.exists(ic_bg_path):
+              with open(ic_bg_path, "w", encoding="utf-8") as bf:
+                  bf.write(
+                      '<?xml version="1.0" encoding="utf-8"?>\n'
+                      '<resources>\n'
+                      '    <color name="ic_launcher_background">#000000</color>\n'
+                      '</resources>\n'
+                  )
+          print("Generated ChatHub launcher, adaptive foreground, ic_notif_large icons, and chathub_colors.xml.")
           PYEOF
           else
-            echo "Logo file not found at $LOGO — keeping default Android icons."
+            echo "Logo file not found at $LOGO — keeping default launcher icons."
           fi
 
       - name: Configure AndroidManifest permissions, Custom Tabs queries & OAuth deep links
@@ -255,7 +321,7 @@ jobs:
               app.set(f"{ANDROID}hardwareAccelerated", "true")
               app.set(f"{ANDROID}requestLegacyExternalStorage", "true")
 
-              # Default notification icon if generated
+              # Default notification icon & accent tint if generated
               if os.path.exists("android/app/src/main/res/drawable/ic_stat_chathub.png"):
                   meta_name = "com.google.firebase.messaging.default_notification_icon"
                   found = any(
@@ -266,6 +332,18 @@ jobs:
                       ET.SubElement(app, "meta-data", {
                           f"{ANDROID}name": meta_name,
                           f"{ANDROID}resource": "@drawable/ic_stat_chathub",
+                      })
+
+              if os.path.exists("android/app/src/main/res/values/chathub_colors.xml"):
+                  color_meta = "com.google.firebase.messaging.default_notification_color"
+                  found_color = any(
+                      m.attrib.get(f"{ANDROID}name") == color_meta
+                      for m in app.findall("meta-data")
+                  )
+                  if not found_color:
+                      ET.SubElement(app, "meta-data", {
+                          f"{ANDROID}name": color_meta,
+                          f"{ANDROID}resource": "@color/chathub_notif_color",
                       })
 
               # Keep singleTask launchMode so Chrome Custom Tabs OAuth deep-link returns straight to active WebView
@@ -384,6 +462,10 @@ jobs:
             echo "No Android keystore secrets configured — skipping signed release APK."
             exit 0
           fi
+          if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "WARNING: Partial Android keystore secrets configured — skipping signed release APK."
+            exit 0
+          fi
           echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
           ./gradlew assembleRelease --no-daemon \
             -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
@@ -397,6 +479,7 @@ jobs:
           CHATHUB_SERVER_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubl.ai.studio' }}
         run: |
           DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
           test -f "$DEBUG_APK"
           SIZE=$(du -h "$DEBUG_APK" | cut -f1)
           APK_SHA1=$(keytool -printcert -jarfile "$DEBUG_APK" 2>/dev/null | grep -m1 "SHA1:" | awk '{print $2}' || echo "unavailable")
@@ -404,22 +487,33 @@ jobs:
             echo "## ChatHub Android APK Build Ready"
             echo ""
             echo "- **Debug APK**: \`app-debug.apk\` ($SIZE)"
+            if [ -f "$RELEASE_APK" ]; then
+              REL_SIZE=$(du -h "$RELEASE_APK" | cut -f1)
+              echo "- **Signed Release APK**: \`app-release.apk\` ($REL_SIZE)"
+            fi
             echo "- **Auth / API Server URL**: \`$CHATHUB_SERVER_URL\` (must be published/live and listed in Firebase Auth Authorized domains — can also be updated in-app if Google Sign-In reports 404)"
             echo "- **Deep Link Callback**: \`com.chathub.app://auth\` (\`singleTask\`)"
             echo "- **APK Signing SHA-1**: \`$APK_SHA1\`"
             echo "- **Artifact**: Download \`ChatHub-APK\` below to install on Android"
             echo "- **Included Features**:"
+            echo "  - Redesigned minimalist bubble-with-three-dots ChatHub logo, launcher icon & exact-match multi-density transparent notification icon"
+            echo "  - Single-tap floating overlay popup menu on messages and videos with side-by-side Reply & Forward to options (plus Forward to in reply bar)"
+            echo "  - Status viewer Save button & 3-dots menu (Save photo/video/text card, Forward to chats, Hide with restore option in Updates)"
+            echo "  - Grouped notifications (single thread per chat with message count) & inline Reply / Mark read actions without opening the app"
+            echo "  - Rich link previews (with images, favicons & YouTube thumbnails) and tap options: Open here (in-app viewer), Open in browser, or Copy link"
+            echo "  - Personalization settings (accent & outgoing bubble colors, Liquid Glass vs Normal Blur switcher, image/video wallpaper with dim slider), per-chat themes & custom notification tones"
+            echo "  - View-once photos & videos, scheduled messages, saved drafts, QR friend & group invites, and chat export/backup (.txt, .html & full backup)"
+            echo "  - Spaced Liquid Glass floating navigation bar & clean chat header actions"
             echo "  - Resilient authentication: Chrome Custom Tabs + Google Identity Services fallback, Email sign-in/sign-up, Phone OTP, pre-flight 404 protection & in-app live Server URL switcher"
             echo "  - End-to-end encrypted direct text messages (ECDH P-256 + HKDF + AES-256-GCM)"
             echo "  - Disappearing messages, Clear Chat, Message Forwarding, Starred Messages & Shared Media/Files/Links browser"
-            echo "  - Custom chat folder organization & full offline IndexedDB caching for accounts, messages, statuses, stickers & backgrounds"
+            echo "  - Custom chat folder organization & offline IndexedDB caching for accounts, messages, statuses, stickers & backgrounds"
             echo "  - Background Web Push (VAPID + Service Worker) & native Android local notifications"
             echo "  - Multi-peer WebRTC group & 1-on-1 voice/video calling (email & phone accounts supported)"
             echo "  - Hold-to-record voice notes with signature Ding chime, live animated waveform bars, slide-left cancel, listen-before-send preview & speech-synced text"
             echo "  - Real-time chats, groups, communities, channels & live typing bubbles"
-            echo "  - Downward transparent-fade pic header with fast swipe-up shrink, custom photo/video backgrounds & smooth app-wide animations"
-            echo "  - Multi-slide photo, video & text statuses with duration progress bars, hold-to-pause & transparent captions"
-            echo "  - Custom sticker creator, sound stickers, reactions & ChatHub launcher/notification system icons"
+            echo "  - Synced multi-slide photo, video & text statuses with automatic 24-hour online and local expiry"
+            echo "  - Custom sticker creator, sound stickers & reactions"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload ChatHub Debug APK

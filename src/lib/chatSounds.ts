@@ -172,3 +172,104 @@ export function playChatSound(kind: ChatSoundKind, force = false): void {
       break;
   }
 }
+
+// ---------- Customizable notification tones (global & per-chat) ----------
+
+export type NotificationToneId = 'chime' | 'bubble' | 'crystal' | 'pulse' | 'bell' | 'silent';
+
+export const NOTIFICATION_TONES: Array<{ id: NotificationToneId; label: string }> = [
+  { id: 'chime', label: 'Chime' },
+  { id: 'bubble', label: 'Bubble' },
+  { id: 'crystal', label: 'Crystal' },
+  { id: 'pulse', label: 'Pulse' },
+  { id: 'bell', label: 'Soft Bell' },
+  { id: 'silent', label: 'Silent' },
+];
+
+const GLOBAL_TONE_KEY = 'tz_notif_tone_global_v1';
+
+function normalizeTone(raw: string | null): NotificationToneId | null {
+  if (!raw) return null;
+  if (
+    raw === 'chime' ||
+    raw === 'bubble' ||
+    raw === 'crystal' ||
+    raw === 'pulse' ||
+    raw === 'bell' ||
+    raw === 'silent'
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+export function loadGlobalNotificationTone(): NotificationToneId {
+  try {
+    return normalizeTone(localStorage.getItem(GLOBAL_TONE_KEY)) || 'chime';
+  } catch {
+    return 'chime';
+  }
+}
+
+export function saveGlobalNotificationTone(t: NotificationToneId): void {
+  try {
+    localStorage.setItem(GLOBAL_TONE_KEY, t);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadChatNotificationTone(conversationId: number): NotificationToneId | null {
+  try {
+    return normalizeTone(localStorage.getItem(`tz_notif_tone_chat_${conversationId}`));
+  } catch {
+    return null;
+  }
+}
+
+export function saveChatNotificationTone(
+  conversationId: number,
+  t: NotificationToneId | null
+): void {
+  try {
+    if (!t) localStorage.removeItem(`tz_notif_tone_chat_${conversationId}`);
+    else localStorage.setItem(`tz_notif_tone_chat_${conversationId}`, t);
+  } catch {
+    // ignore
+  }
+}
+
+export function playNotificationTone(toneOverride?: NotificationToneId | null, convId?: number): void {
+  const chosen: NotificationToneId =
+    toneOverride ||
+    (convId ? loadChatNotificationTone(convId) : null) ||
+    loadGlobalNotificationTone();
+  if (chosen === 'silent') return;
+
+  const ctx = ensureAudioContext();
+  if (!ctx) return;
+
+  switch (chosen) {
+    case 'chime':
+      tone(ctx, 659.25, 987.77, 0.24, 'sine', 0, 0.12);
+      break;
+    case 'bubble':
+      tone(ctx, 360, 820, 0.12, 'triangle', 0, 0.14);
+      tone(ctx, 560, 1080, 0.11, 'sine', 0.055, 0.1);
+      break;
+    case 'crystal':
+      tone(ctx, 1046.5, 1046.5, 0.18, 'sine', 0, 0.11);
+      tone(ctx, 1318.5, 1318.5, 0.22, 'sine', 0.07, 0.09);
+      tone(ctx, 1568, 1568, 0.28, 'sine', 0.14, 0.07);
+      break;
+    case 'pulse':
+      tone(ctx, 520, 520, 0.09, 'triangle', 0, 0.12);
+      tone(ctx, 680, 680, 0.11, 'triangle', 0.12, 0.11);
+      break;
+    case 'bell':
+      tone(ctx, 880, 872, 0.42, 'sine', 0, 0.14);
+      tone(ctx, 1760, 1744, 0.28, 'sine', 0.01, 0.05);
+      break;
+  }
+}
+

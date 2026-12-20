@@ -35,14 +35,14 @@ export const ProfilePreviewModal: React.FC<ProfilePreviewModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="anim-modal-pop w-full max-w-[270px] rounded-[28px] bg-[#161816]/95 border border-white/[0.12] backdrop-blur-2xl shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden"
+        className="anim-modal-pop liquid-glass-menu w-full max-w-[270px] rounded-[28px] overflow-hidden"
       >
         <div className="relative flex flex-col items-center pt-5 pb-4 px-4 text-center">
           <button
             type="button"
             onClick={onClose}
             aria-label="Close preview"
-            className="absolute top-3 right-3 w-7 h-7 rounded-full bg-white/[0.08] hover:bg-white/[0.16] flex items-center justify-center text-zinc-300"
+            className="liquid-glass-btn absolute top-3 right-3 w-7.5 h-7.5 rounded-full flex items-center justify-center text-zinc-100"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -87,7 +87,7 @@ export const ProfilePreviewModal: React.FC<ProfilePreviewModalProps> = ({
                 onClose();
                 onViewStatus(activeStatus);
               }}
-              className="mt-3 px-3.5 py-1.5 rounded-full bg-[#25d366]/18 hover:bg-[#25d366]/28 border border-[#25d366]/40 text-[#25d366] text-[12px] font-semibold flex items-center gap-1.5 transition-colors"
+              className="liquid-glass-green-soft mt-3 px-3.5 py-1.5 rounded-full text-[#4ade80] text-[12px] font-semibold flex items-center gap-1.5 transition-transform active:scale-95"
             >
               <CircleDot className="w-3.5 h-3.5" />
               View status

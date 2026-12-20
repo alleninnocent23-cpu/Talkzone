@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   ChevronRight,
+  Download,
   Image as ImageIcon,
   KeyRound,
   Laptop,
@@ -10,8 +11,12 @@ import {
   LogOut,
   Moon,
   Palette,
+  Play,
+  QrCode,
   RefreshCw,
+  RotateCcw,
   Shield,
+  Sparkles,
   Sun,
   Trash2,
   UserX,
@@ -22,7 +27,14 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { DbUser, PublicUser, SessionEntry, PrivacyLevel, StarredMessageEntry } from '../types';
+import type {
+  ConversationSummary,
+  DbUser,
+  PublicUser,
+  SessionEntry,
+  PrivacyLevel,
+  StarredMessageEntry,
+} from '../types';
 import { api, compressImageFile } from '../lib/api';
 import { isVideoFile } from '../lib/media';
 import {
@@ -34,10 +46,17 @@ import {
   saveDeviceMedia,
 } from '../lib/deviceMedia';
 import {
+  ACCENT_PRESETS,
+  BUBBLE_PRESETS,
+  DEFAULT_PERSONALIZATION,
   loadAppBackground,
+  loadPersonalization,
   saveAppBackground,
   saveGlobalChatBackground,
+  savePersonalization,
   type CustomBackgroundConfig,
+  type GlassMode,
+  type PersonalizationConfig,
 } from '../lib/appearance';
 import { logOut } from '../lib/firebase';
 import {
@@ -47,16 +66,28 @@ import {
   regenerateIdentityKeyPair,
 } from '../lib/crypto';
 import {
+  NOTIFICATION_TONES,
   isChatSoundsEnabled,
+  loadGlobalNotificationTone,
   playChatSound,
+  playNotificationTone,
+  saveGlobalNotificationTone,
   setChatSoundsEnabled,
+  type NotificationToneId,
 } from '../lib/chatSounds';
+import {
+  exportAllChatsBackup,
+  exportConversationAsHtml,
+  exportConversationAsText,
+} from '../lib/chatExport';
 import { TALKZONE_LOGO_URL } from '../data';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
+import { QrInviteModal } from './QrInviteModal';
 
 interface SettingsScreenProps {
   me: DbUser;
+  conversations?: ConversationSummary[];
   pushEnabled: boolean;
   webPushActive?: boolean;
   onTogglePush: () => void;
@@ -64,12 +95,14 @@ interface SettingsScreenProps {
   onUpdated: (user: DbUser) => void;
   onOpenProfile: () => void;
   onOpenConversation?: (conversationId: number, messageId?: number) => void;
+  onScannedInvite?: (payload: { type: 'user' | 'group'; value: string }) => void;
   onOpenLogo: () => void;
   onNotify: (msg: string) => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   me,
+  conversations = [],
   pushEnabled,
   webPushActive = false,
   onTogglePush,
@@ -77,6 +110,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onUpdated,
   onOpenProfile,
   onOpenConversation,
+  onScannedInvite,
   onOpenLogo,
   onNotify,
 }) => {
@@ -91,8 +125,19 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [starredList, setStarredList] = useState<Array<StarredMessageEntry & { decryptedBody: string }>>([]);
   const [showStarred, setShowStarred] = useState(false);
   const [chatSoundsOn, setChatSoundsOn] = useState(() => isChatSoundsEnabled());
+  const [globalTone, setGlobalTone] = useState<NotificationToneId>(() => loadGlobalNotificationTone());
+  const [exportConvId, setExportConvId] = useState<string>('all');
+  const [exporting, setExporting] = useState(false);
+  const [showQr, setShowQr] = useState(false);
   const [appBg, setAppBg] = useState<CustomBackgroundConfig | null>(() => loadAppBackground());
+  const [personalization, setPersonalization] = useState<PersonalizationConfig>(() => loadPersonalization());
   const appBgFileRef = useRef<HTMLInputElement>(null);
+
+  const updatePersonalization = (patch: Partial<PersonalizationConfig>) => {
+    const next: PersonalizationConfig = { ...personalization, ...patch };
+    setPersonalization(next);
+    savePersonalization(next);
+  };
 
   useEffect(() => {
     api.getSessions().then(setSessions).catch(() => {});
@@ -315,26 +360,214 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </button>
           </div>
 
+          <div className="px-4 py-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <p className="text-[13.5px] font-medium">Notification tone</p>
+              <button
+                type="button"
+                onClick={() => playNotificationTone(globalTone)}
+                className="inline-flex items-center gap-1 text-[11.5px] text-[#25d366] hover:underline"
+              >
+                <Play className="w-3 h-3" /> Preview
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              {NOTIFICATION_TONES.map((t) => {
+                const active = globalTone === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setGlobalTone(t.id);
+                      saveGlobalNotificationTone(t.id);
+                      playNotificationTone(t.id);
+                      onNotify(`Notification tone set to ${t.label}`);
+                    }}
+                    className={`h-8 rounded-xl text-[12px] font-medium transition-all ${
+                      active
+                        ? 'bg-[#25d366] text-[#09120b] font-semibold'
+                        : 'bg-white/[0.06] text-zinc-300 hover:bg-white/[0.11]'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+        </div>
+
+        {/* Personalization */}
+        <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
+              <Palette className="w-3.5 h-3.5 text-[#25d366]" />
+              Personalization
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setPersonalization(DEFAULT_PERSONALIZATION);
+                savePersonalization(DEFAULT_PERSONALIZATION);
+                saveAppBackground(null);
+                saveGlobalChatBackground(null);
+                setAppBg(null);
+                onNotify('Personalization reset to defaults');
+              }}
+              className="flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-white transition-colors"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Reset all
+            </button>
+          </div>
+
+          {/* Light / Dark Theme */}
           <button
             type="button"
             onClick={handleToggleTheme}
-            className="w-full flex items-center justify-between px-4 py-3.5 hover:bg-white/[0.04] transition-colors"
+            className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] transition-colors"
           >
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5">
               {me.theme === 'dark' ? (
-                <Moon className="w-4.5 h-4.5 text-zinc-300" />
+                <Moon className="w-4 h-4 text-zinc-300" />
               ) : (
-                <Sun className="w-4.5 h-4.5 text-amber-400" />
+                <Sun className="w-4 h-4 text-amber-400" />
               )}
-              <span className="text-[14px] font-medium">Appearance</span>
+              <span className="text-[13.5px] font-medium">Theme mode</span>
             </div>
-            <span className="text-[12.5px] text-zinc-400 capitalize flex items-center gap-1">
-              <Palette className="w-3.5 h-3.5" />
-              {me.theme}
-            </span>
+            <span className="text-[12px] text-zinc-400 capitalize">{me.theme}</span>
           </button>
 
-          <div className="px-4 py-3.5 space-y-2.5">
+          {/* Glass Style: Liquid Glass vs Normal Blur */}
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-3.5 h-3.5 text-[#25d366]" />
+              <p className="text-[13px] font-medium text-zinc-200">Glass style</p>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-white/[0.05] border border-white/[0.06]">
+              {(
+                [
+                  { id: 'liquid' as GlassMode, label: 'Liquid Glass' },
+                  { id: 'normal' as GlassMode, label: 'Normal Blur' },
+                ]
+              ).map((opt) => {
+                const active = personalization.glassMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      updatePersonalization({ glassMode: opt.id });
+                      onNotify(`Switched to ${opt.label}`);
+                    }}
+                    className={`h-9 rounded-xl text-[12.5px] font-semibold transition-all ${
+                      active
+                        ? 'bg-[#25d366] text-[#09120b] shadow-sm'
+                        : 'text-zinc-300 hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Accent Color */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="text-[13px] font-medium text-zinc-200">Accent color</p>
+              <span className="text-[11px] font-mono text-zinc-400 uppercase">
+                {personalization.accentColor}
+              </span>
+            </div>
+            <div className="flex items-center flex-wrap gap-2">
+              {ACCENT_PRESETS.map((preset) => {
+                const active = personalization.accentColor === preset.color;
+                return (
+                  <button
+                    key={preset.color}
+                    type="button"
+                    aria-label={preset.label}
+                    title={preset.label}
+                    onClick={() => updatePersonalization({ accentColor: preset.color })}
+                    className={`w-7 h-7 rounded-full transition-transform ${
+                      active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#181918] scale-105' : 'hover:scale-105'
+                    }`}
+                    style={{ backgroundColor: preset.color }}
+                  />
+                );
+              })}
+              <label
+                title="Custom accent color"
+                className="relative w-7 h-7 rounded-full border border-dashed border-white/35 flex items-center justify-center text-[12px] text-zinc-300 cursor-pointer hover:border-white/70 overflow-hidden"
+              >
+                +
+                <input
+                  type="color"
+                  aria-label="Pick custom accent color"
+                  value={personalization.accentColor}
+                  onChange={(e) => updatePersonalization({ accentColor: e.target.value })}
+                  className="absolute inset-0 opacity-0 cursor-pointer"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Outgoing Chat Bubble Color */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="text-[13px] font-medium text-zinc-200">Chat bubble color</p>
+              <span className="text-[11px] font-mono text-zinc-400 uppercase">
+                {personalization.bubbleColor}
+              </span>
+            </div>
+            <div className="flex items-center flex-wrap gap-2">
+              {BUBBLE_PRESETS.map((preset) => {
+                const active = personalization.bubbleColor === preset.color;
+                return (
+                  <button
+                    key={preset.color}
+                    type="button"
+                    aria-label={preset.label}
+                    title={preset.label}
+                    onClick={() => updatePersonalization({ bubbleColor: preset.color })}
+                    className={`w-7 h-7 rounded-full border border-white/15 transition-transform ${
+                      active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#181918] scale-105' : 'hover:scale-105'
+                    }`}
+                    style={{ backgroundColor: preset.color }}
+                  />
+                );
+              })}
+              <label
+                title="Custom bubble color"
+                className="relative w-7 h-7 rounded-full border border-dashed border-white/35 flex items-center justify-center text-[12px] text-zinc-300 cursor-pointer hover:border-white/70 overflow-hidden"
+              >
+                +
+                <input
+                  type="color"
+                  aria-label="Pick custom chat bubble color"
+                  value={personalization.bubbleColor}
+                  onChange={(e) => updatePersonalization({ bubbleColor: e.target.value })}
+                  className="absolute inset-0 opacity-0 cursor-pointer"
+                />
+              </label>
+            </div>
+            {/* Live preview bubble */}
+            <div className="flex justify-end pt-1">
+              <span
+                className="px-3 py-1.5 rounded-2xl rounded-br-[5px] text-[12px] text-white border border-white/10"
+                style={{ backgroundColor: personalization.bubbleColor }}
+              >
+                Outgoing message preview
+              </span>
+            </div>
+          </div>
+
+          {/* Video & Image Wallpaper */}
+          <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
             <input
               ref={appBgFileRef}
               type="file"
@@ -346,7 +579,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 e.target.value = '';
                 const isVid = isVideoFile(file);
                 if (isVid && file.size > 60 * 1024 * 1024) {
-                  onNotify('UI background video must be under 60 MB.');
+                  onNotify('Wallpaper video must be under 60 MB.');
                   return;
                 }
                 try {
@@ -374,20 +607,20 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   saveGlobalChatBackground(cfg);
                   setAppBg(cfg);
                   getDeviceStorageUsage().then(setDeviceUsage).catch(() => {});
-                  onNotify(isVid ? 'Video UI background applied' : 'Photo UI background applied');
+                  onNotify(isVid ? 'Video wallpaper applied' : 'Image wallpaper applied');
                 } catch {
-                  onNotify('Could not set UI background');
+                  onNotify('Could not set wallpaper');
                 }
               }}
             />
 
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-3 min-w-0">
-                <ImageIcon className="w-4.5 h-4.5 text-[#25d366] shrink-0" />
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ImageIcon className="w-4 h-4 text-[#25d366] shrink-0" />
                 <div className="min-w-0">
-                  <p className="text-[14px] font-medium">Custom UI background</p>
+                  <p className="text-[13.5px] font-medium">Wallpaper</p>
                   <p className="text-[11.5px] text-zinc-400 truncate">
-                    {appBg ? `Using local ${appBg.mediaType}` : 'Use a photo or video behind the app'}
+                    {appBg ? `Active ${appBg.mediaType} wallpaper` : 'Set an image or looping video wallpaper'}
                   </p>
                 </div>
               </div>
@@ -398,11 +631,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     saveAppBackground(null);
                     saveGlobalChatBackground(null);
                     setAppBg(null);
-                    onNotify('Background reset for app and all chats');
+                    onNotify('Wallpaper removed');
                   }}
                   className="text-[12px] text-rose-400 shrink-0"
                 >
-                  Reset
+                  Remove
                 </button>
               ) : null}
             </div>
@@ -412,16 +645,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               onClick={() => appBgFileRef.current?.click()}
               className="w-full h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] font-medium text-white transition-colors"
             >
-              Choose photo or video
+              Choose image or video wallpaper
             </button>
             <p className="text-[11px] text-zinc-500">
-              Applies to the app backdrop and as default background for all chats.
+              Supports photos and MP4/WebM/MOV videos (up to 60 MB). Applies to the app and all chats.
             </p>
 
             {appBg && (
               <label className="block text-[11.5px] text-zinc-400">
                 <div className="flex justify-between mb-1">
-                  <span>Background dim</span>
+                  <span>Wallpaper dim</span>
                   <span className="tabular-nums text-zinc-200">
                     {Math.round(appBg.dim * 100)}%
                   </span>
@@ -436,6 +669,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     const next = { ...appBg, dim: Number(e.target.value) };
                     setAppBg(next);
                     saveAppBackground(next);
+                    saveGlobalChatBackground(next);
                   }}
                   className="w-full accent-[#25d366]"
                 />
@@ -719,6 +953,103 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </div>
         )}
 
+        {/* QR Code & Invites + Chat Export & Backup */}
+        <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-4">
+          <button
+            type="button"
+            onClick={() => setShowQr(true)}
+            className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-white/[0.04] hover:bg-white/[0.08] transition-colors"
+          >
+            <div className="flex items-center gap-2.5">
+              <QrCode className="w-4 h-4 text-[#25d366]" />
+              <div className="text-left">
+                <p className="text-[13.5px] font-medium">QR Code & Invites</p>
+                <p className="text-[11px] text-zinc-400">Share your profile or scan to join</p>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-zinc-500" />
+          </button>
+
+          <div className="pt-3 border-t border-white/[0.06] space-y-2.5">
+            <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
+              <Download className="w-3.5 h-3.5 text-[#25d366]" />
+              Chat export & backup
+            </div>
+            <select
+              value={exportConvId}
+              onChange={(e) => setExportConvId(e.target.value)}
+              className="w-full h-9.5 px-3 rounded-xl bg-[#232523] border border-white/[0.08] text-[13px] text-white focus:outline-none focus:border-[#25d366]"
+            >
+              <option value="all">All chats ({conversations.length})</option>
+              {conversations.map((c) => (
+                <option key={c.id} value={String(c.id)}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={exporting || conversations.length === 0}
+                onClick={async () => {
+                  setExporting(true);
+                  try {
+                    if (exportConvId === 'all') {
+                      const total = await exportAllChatsBackup(conversations, (id) =>
+                        api.getMessages(id)
+                      );
+                      onNotify(`Backed up ${total} messages`);
+                    } else {
+                      const cid = Number(exportConvId);
+                      const conv = conversations.find((c) => c.id === cid);
+                      const msgs = await api.getMessages(cid);
+                      exportConversationAsText(conv?.name || `Chat ${cid}`, msgs);
+                      onNotify(`Exported ${msgs.length} messages (.txt)`);
+                    }
+                  } catch {
+                    onNotify('Could not export chat');
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+                className="h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[12.5px] font-medium text-white flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                {exportConvId === 'all' ? 'Full backup' : 'Export .TXT'}
+              </button>
+              <button
+                type="button"
+                disabled={exporting || conversations.length === 0}
+                onClick={async () => {
+                  setExporting(true);
+                  try {
+                    if (exportConvId === 'all') {
+                      const total = await exportAllChatsBackup(conversations, (id) =>
+                        api.getMessages(id)
+                      );
+                      onNotify(`Backed up ${total} messages (.html)`);
+                    } else {
+                      const cid = Number(exportConvId);
+                      const conv = conversations.find((c) => c.id === cid);
+                      const msgs = await api.getMessages(cid);
+                      exportConversationAsHtml(conv?.name || `Chat ${cid}`, msgs);
+                      onNotify(`Exported ${msgs.length} messages (.html)`);
+                    }
+                  } catch {
+                    onNotify('Could not export archive');
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+                className="h-9 rounded-full bg-[#25d366]/18 hover:bg-[#25d366]/28 border border-[#25d366]/35 text-[#25d366] text-[12.5px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                HTML archive
+              </button>
+            </div>
+          </div>
+        </div>
+
         {/* Branding & Sign-in note */}
         <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] overflow-hidden divide-y divide-white/[0.05]">
           <button
@@ -744,6 +1075,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </span>
           </div>
         </div>
+
+        {showQr && (
+          <QrInviteModal
+            title="QR Code & Invites"
+            subtitle="Share your profile QR or scan a friend or group code."
+            shareUrl={`${window.location.origin}/?addUser=${encodeURIComponent(
+              me.username || String(me.id)
+            )}`}
+            shareCodeLabel={me.username ? `@${me.username}` : `ID #${me.id}`}
+            onClose={() => setShowQr(false)}
+            onScannedPayload={(payload) => {
+              setShowQr(false);
+              onScannedInvite?.(payload);
+            }}
+            onNotify={onNotify}
+          />
+        )}
 
         {/* Account actions */}
         <div className="space-y-2 pb-4">

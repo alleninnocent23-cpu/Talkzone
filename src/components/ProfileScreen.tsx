@@ -6,6 +6,7 @@ import {
   Copy,
   Loader2,
   Move,
+  QrCode,
   RotateCcw,
   Share2,
   SlidersHorizontal,
@@ -31,12 +32,14 @@ import {
 import { HERO_PROFILE_IMAGE } from '../data';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
+import { QrInviteModal } from './QrInviteModal';
 
 interface ProfileScreenProps {
   me: DbUser;
   onUpdated: (user: DbUser) => void;
   onBack?: () => void;
   onNotify: (msg: string) => void;
+  onScannedInvite?: (payload: { type: 'user' | 'group'; value: string }) => void;
 }
 
 export const ProfileScreen: React.FC<ProfileScreenProps> = ({
@@ -44,6 +47,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   onUpdated,
   onBack,
   onNotify,
+  onScannedInvite,
 }) => {
   const [displayName, setDisplayName] = useState(me.displayName);
   const [username, setUsername] = useState(me.username || '');
@@ -51,6 +55,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const [bio, setBio] = useState(me.bio || '');
   const [frame, setFrame] = useState<AvatarFrame>(() => loadAvatarFrame());
   const [showAdjuster, setShowAdjuster] = useState(false);
+  const [showQr, setShowQr] = useState(false);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -206,7 +211,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               type="button"
               onClick={onBack}
               aria-label="Back"
-              className="w-9 h-9 rounded-full bg-white/[0.14] hover:bg-white/[0.22] border border-white/[0.14] backdrop-blur-xl flex items-center justify-center transition-colors"
+              className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center"
             >
               <ArrowLeft className="w-4.5 h-4.5" />
             </button>
@@ -218,7 +223,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
         <button
           type="button"
           onClick={handleShare}
-          className="h-9 px-3.5 rounded-full bg-white/[0.14] hover:bg-white/[0.22] border border-white/[0.14] backdrop-blur-xl text-[12.5px] font-medium flex items-center gap-1.5 transition-colors"
+          className="h-9 px-3.5 rounded-full liquid-glass-btn text-[12.5px] font-medium flex items-center gap-1.5"
         >
           <Share2 className="w-3.5 h-3.5 text-[#25d366]" />
           Share
@@ -290,6 +295,15 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowQr(true)}
+            className="mt-3 h-8.5 px-4 rounded-full bg-[#25d366]/15 hover:bg-[#25d366]/25 border border-[#25d366]/40 text-[#25d366] text-[12.5px] font-semibold inline-flex items-center gap-1.5 transition-colors"
+          >
+            <QrCode className="w-3.5 h-3.5" />
+            My QR code & scan
           </button>
         </div>
 
@@ -478,6 +492,23 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           </button>
         </form>
       </div>
+
+      {showQr && (
+        <QrInviteModal
+          title="My ChatHub QR Code"
+          subtitle="Let friends scan this to start chatting with you instantly."
+          shareUrl={`${window.location.origin}/?addUser=${encodeURIComponent(
+            me.username || String(me.id)
+          )}`}
+          shareCodeLabel={me.username ? `@${me.username}` : `ID #${me.id}`}
+          onClose={() => setShowQr(false)}
+          onScannedPayload={(payload) => {
+            setShowQr(false);
+            onScannedInvite?.(payload);
+          }}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 };

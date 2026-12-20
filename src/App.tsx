@@ -21,7 +21,8 @@ import {
   getApiBaseUrl,
   setCustomApiBaseUrl,
 } from './lib/endpoints';
-import { api, fileToDataUrl, playNotificationSound } from './lib/api';
+import { api, fileToDataUrl } from './lib/api';
+import { playNotificationTone } from './lib/chatSounds';
 import {
   decryptDirectText,
   getOrCreateIdentityKeyPair,
@@ -31,10 +32,12 @@ import {
   extractLocalMediaId,
   getDeviceMedia,
   isLocalMediaRef,
+  pruneExpiredDeviceMedia,
 } from './lib/deviceMedia';
 import {
+  clearConversationNotification,
   initOutsideNotifications,
-  listenNotificationTaps,
+  listenNotificationActions,
   registerBackgroundPush,
   sendOutsideNotification,
   unregisterBackgroundPush,
@@ -43,6 +46,7 @@ import {
   addPendingClearChat,
   appendCachedMessage,
   clearCachedMessages,
+  filterActiveStatuses,
   getPendingClearChats,
   loadCachedMessages,
   loadCachedMessagesAsync,
@@ -69,8 +73,10 @@ import { HeroBackdrop, HERO_HEIGHT, TopActionBar } from './components/Header';
 import { Avatar } from './components/Avatar';
 import { BackgroundLayer } from './components/BackgroundLayer';
 import {
+  applyPersonalization,
   loadAppBackground,
   loadAvatarFrame,
+  loadPersonalization,
   onAppearanceChange,
   type AvatarFrame,
   type CustomBackgroundConfig,
@@ -169,6 +175,7 @@ export default function App() {
     url: string;
     mime?: string;
     name?: string;
+    viewOnce?: boolean;
   } | null>(null);
 
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
@@ -190,9 +197,11 @@ export default function App() {
   const [appBg, setAppBg] = useState<CustomBackgroundConfig | null>(() => loadAppBackground());
 
   useEffect(() => {
+    applyPersonalization(loadPersonalization(), frameRef.current);
     return onAppearanceChange(() => {
       setProfileFrame(loadAvatarFrame());
       setAppBg(loadAppBackground());
+      applyPersonalization(loadPersonalization(), frameRef.current);
     });
   }, []);
 
@@ -215,6 +224,7 @@ export default function App() {
 
   const fbUserRef = useRef<FirebaseUser | null>(null);
   fbUserRef.current = fbUser;
+  const refreshAllRef = useRef<() => Promise<void>>(async () => {});
 
   const showToast = useCallback((title: string, body = '') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -225,15 +235,33 @@ export default function App() {
   const notifySimple = useCallback((msg: string) => showToast(msg, ''), [showToast]);
 
   const firePushNotification = useCallback(
-    async (title: string, body: string, conversationId?: number) => {
+    async (
+      title: string,
+      body: string,
+      conversationId?: number,
+      opts?: {
+        senderName?: string;
+        conversationName?: string;
+        isGroup?: boolean;
+        tag?: string;
+      }
+    ) => {
       if (!pushEnabledRef.current) return;
-      playNotificationSound();
-      await sendOutsideNotification({ title, body, conversationId });
+      playNotificationTone(null, conversationId);
+      await sendOutsideNotification({
+        title,
+        body,
+        conversationId,
+        senderName: opts?.senderName,
+        conversationName: opts?.conversationName,
+        isGroup: opts?.isGroup,
+        tag: opts?.tag,
+      });
     },
     []
   );
 
-  // Prepare outside OS notifications, background Web Push subscription & notification click routing
+  // Prepare outside OS notifications, background Web Push subscription & notification click/reply routing
   useEffect(() => {
     if (!me) return;
     if (pushEnabled) {
@@ -251,6 +279,7 @@ export default function App() {
       const openChatParam = Number(params.get('openChat'));
       if (Number.isInteger(openChatParam) && openChatParam > 0) {
         setActiveChatId(openChatParam);
+        void clearConversationNotification(openChatParam);
         params.delete('openChat');
         const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
         window.history.replaceState({}, '', nextUrl);
@@ -259,16 +288,139 @@ export default function App() {
       // ignore
     }
 
-    return listenNotificationTaps((convId) => {
-      setActiveChatId(convId);
+    return listenNotificationActions({
+      onOpenConversation: (convId) => {
+        setActiveChatId(convId);
+      },
+      onQuickReply: (convId, text) => {
+        const currentMe = meRef.current;
+        if (!currentMe) return;
+        const trimmed = text.trim();
+        if (!trimmed) return;
+
+        const clientMsgId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const nowIso = new Date().toISOString();
+        const optimisticMsg: ChatMessage = {
+          id: -Date.now(),
+          clientMsgId,
+          conversationId: convId,
+          senderId: currentMe.id,
+          senderName: currentMe.displayName,
+          senderAvatar: currentMe.avatarUrl,
+          type: 'text',
+          body: trimmed,
+          mediaUrl: null,
+          mediaName: null,
+          mediaMime: null,
+          replyToId: null,
+          forwardedFromId: null,
+          metadata: null,
+          isEdited: false,
+          isDeletedEveryone: false,
+          isPinned: false,
+          isStarred: false,
+          reactions: [],
+          expiresAt: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          status: 'pending',
+        };
+
+        const uid = fbUserRef.current?.uid;
+        if (uid) appendCachedMessage(uid, convId, optimisticMsg);
+        if (activeChatIdRef.current === convId) {
+          setActiveMessages((prev) => [...prev, optimisticMsg]);
+        }
+        setConversations((prev) =>
+          prev
+            .map((c) =>
+              c.id === convId
+                ? {
+                    ...c,
+                    unreadCount: 0,
+                    updatedAt: nowIso,
+                    lastMessage: {
+                      id: optimisticMsg.id,
+                      type: 'text' as const,
+                      body: trimmed,
+                      senderId: currentMe.id,
+                      senderName: currentMe.displayName,
+                      createdAt: nowIso,
+                      isDeletedEveryone: false,
+                    },
+                  }
+                : c
+            )
+            .sort((a, b) => {
+              if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+              return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+            })
+        );
+
+        const queueForRetry = () => {
+          try {
+            const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+            const list = raw ? (JSON.parse(raw) as OfflineQueuedMessage[]) : [];
+            list.push({
+              clientMsgId,
+              conversationId: convId,
+              type: 'text',
+              body: trimmed,
+              createdAt: nowIso,
+            });
+            localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(list));
+          } catch {
+            // ignore
+          }
+        };
+
+        if (!navigator.onLine) {
+          queueForRetry();
+          return;
+        }
+
+        api
+          .sendMessage(convId, {
+            clientMsgId,
+            type: 'text',
+            body: trimmed,
+          })
+          .then((saved) => {
+            if (uid) appendCachedMessage(uid, convId, saved);
+            if (activeChatIdRef.current === convId) {
+              setActiveMessages((prev) =>
+                prev.map((m) => (m.clientMsgId === clientMsgId ? { ...saved, status: 'sent' } : m))
+              );
+            }
+            api.markRead(convId).catch(() => {});
+          })
+          .catch(() => {
+            queueForRetry();
+          });
+      },
+      onQuickReplySent: (convId) => {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, unreadCount: 0 } : c))
+        );
+        void refreshAllRef.current();
+      },
+      onMarkRead: (convId) => {
+        setConversations((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, unreadCount: 0 } : c))
+        );
+        if (navigator.onLine) {
+          api.markRead(convId).catch(() => {});
+        }
+      },
     });
   }, [me, pushEnabled]);
 
-  // Sync light/dark theme attribute on shell
+  // Sync light/dark theme and personalization attributes on shell
   useEffect(() => {
     if (!frameRef.current) return;
     frameRef.current.setAttribute('data-theme', me?.theme === 'light' ? 'light' : 'dark');
-  }, [me?.theme]);
+    applyPersonalization(loadPersonalization(), frameRef.current);
+  }, [me?.theme, me]);
 
   // Measure phone frame width for smooth portrait clip-path math
   useEffect(() => {
@@ -293,23 +445,46 @@ export default function App() {
     };
   }, []);
 
+  // Auto-prune expired 24-hour statuses from phone memory & offline snapshot
+  useEffect(() => {
+    const sweep = () => {
+      void pruneExpiredDeviceMedia();
+      setStatuses((prev) => {
+        const active = filterActiveStatuses(prev);
+        if (active.length !== prev.length) {
+          const uid = fbUserRef.current?.uid;
+          if (uid) saveOfflineSnapshot(uid, { statuses: active });
+          return active;
+        }
+        return prev;
+      });
+    };
+    sweep();
+    const timer = window.setInterval(sweep, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
       const [convs, st, ch, cl] = await Promise.all([
         api.getConversations(),
-        api.getStatuses().catch(() => []),
+        api.getStatuses().catch(() => null),
         api.discoverChannels().catch(() => []),
         api.getCalls().catch(() => []),
       ]);
       setConversations(convs);
-      setStatuses(st);
       setChannels(ch);
       setCalls(cl);
+      const nextStatuses = st !== null ? filterActiveStatuses(st) : undefined;
+      if (nextStatuses !== undefined) {
+        setStatuses(nextStatuses);
+        void pruneExpiredDeviceMedia();
+      }
       const uid = fbUserRef.current?.uid;
       if (uid) {
         saveOfflineSnapshot(uid, {
           conversations: convs,
-          statuses: st,
+          ...(nextStatuses !== undefined ? { statuses: nextStatuses } : {}),
           channels: ch,
           calls: cl,
         });
@@ -318,6 +493,7 @@ export default function App() {
       // Keep existing cached state when offline
     }
   }, []);
+  refreshAllRef.current = refreshAll;
 
   // Auth listener & offline-first bootstrap
   useEffect(() => {
@@ -461,6 +637,7 @@ export default function App() {
       return;
     }
     let alive = true;
+    void clearConversationNotification(activeChatId);
     const uid = fbUserRef.current?.uid || '';
     const cachedMsgs = uid ? loadCachedMessages(uid, activeChatId) : [];
     setActiveMessages(cachedMsgs);
@@ -629,6 +806,12 @@ export default function App() {
             const conv = conversationsRef.current.find((c) => c.id === msg.conversationId);
             if (!conv?.isMuted) {
               const title = conv?.name || msg.senderName;
+              const isGroup = conv ? conv.type !== 'direct' : false;
+              const notifOpts = {
+                senderName: msg.senderName,
+                conversationName: title,
+                isGroup,
+              };
               if (msg.type === 'text' && isE2eeMetadata(msg.metadata)) {
                 decryptDirectText({
                   metadata: msg.metadata,
@@ -639,27 +822,36 @@ export default function App() {
                   firePushNotification(
                     title,
                     dec.decrypted ? dec.text : 'Encrypted message',
-                    msg.conversationId
+                    msg.conversationId,
+                    notifOpts
                   );
                 });
               } else {
                 firePushNotification(
                   title,
                   msg.type === 'text' ? msg.body : `Sent a ${msg.type}`,
-                  msg.conversationId
+                  msg.conversationId,
+                  notifOpts
                 );
               }
             }
+          } else if (isCurrent && !document.hidden) {
+            void clearConversationNotification(msg.conversationId);
           }
           break;
         }
         case 'message:updated': {
           const msgId = Number(evt.messageId);
-          const body = String(evt.body ?? '');
-          const metadata =
-            evt.metadata !== undefined
-              ? (evt.metadata as Record<string, unknown> | null)
-              : undefined;
+          const hasBody = evt.body !== undefined;
+          const body = hasBody ? String(evt.body ?? '') : undefined;
+          const hasMeta = evt.metadata !== undefined;
+          const metadata = hasMeta
+            ? (evt.metadata as Record<string, unknown> | null)
+            : undefined;
+          const hasMediaUrl = evt.mediaUrl !== undefined;
+          const mediaUrl = hasMediaUrl ? (evt.mediaUrl as string | null) : undefined;
+          const hasPinned = evt.isPinned !== undefined;
+          const isPinned = hasPinned ? Boolean(evt.isPinned) : undefined;
           const convId = Number(evt.conversationId);
           if (activeChatIdRef.current === convId) {
             setActiveMessages((prev) =>
@@ -667,14 +859,20 @@ export default function App() {
                 m.id === msgId
                   ? {
                       ...m,
-                      body,
-                      metadata: metadata !== undefined ? metadata : m.metadata,
-                      isEdited: true,
+                      body: hasBody ? body! : m.body,
+                      metadata: hasMeta ? metadata! : m.metadata,
+                      mediaUrl: hasMediaUrl ? mediaUrl! : m.mediaUrl,
+                      isPinned: hasPinned ? isPinned! : m.isPinned,
+                      isEdited: hasBody ? true : m.isEdited,
                     }
                   : m
               )
             );
           }
+          break;
+        }
+        case 'scheduled:sent': {
+          void refreshAll();
           break;
         }
         case 'message:deleted': {
@@ -774,7 +972,8 @@ export default function App() {
           firePushNotification(
             isVideo ? `Group video call · ${convName}` : `Group voice call · ${convName}`,
             `${fromName} started a call`,
-            convId
+            convId,
+            { tag: `chathub-group-call-${convId}` }
           );
           setActiveCall({
             peerUserId: Number(evt.fromUserId) || 0,
@@ -988,7 +1187,7 @@ export default function App() {
   };
 
   const handleTestNotification = async () => {
-    playNotificationSound();
+    playNotificationTone();
     const sent = await sendOutsideNotification({
       title: 'ChatHub',
       body: 'System notifications are active outside the app!',
@@ -997,6 +1196,63 @@ export default function App() {
       notifySimple('Enable notification permission in device settings to show alerts outside the app');
     }
   };
+
+  const handleScannedInvite = useCallback(
+    async (payload: { type: 'user' | 'group'; value: string }) => {
+      try {
+        if (payload.type === 'group') {
+          const joined = await api.joinByInvite(payload.value);
+          await refreshAll();
+          setShowProfileView(false);
+          setActiveTab('chats');
+          setActiveChatId(joined.conversationId);
+          notifySimple(`Joined ${joined.name}`);
+        } else {
+          const raw = payload.value.trim();
+          let targetId = Number(raw);
+          if (!Number.isInteger(targetId) || targetId <= 0) {
+            const hits = await api.searchUsers(raw.replace(/^@/, ''));
+            const match =
+              hits.find((u) => u.username?.toLowerCase() === raw.replace(/^@/, '').toLowerCase()) ||
+              hits[0];
+            if (!match) {
+              notifySimple(`User "${raw}" not found`);
+              return;
+            }
+            targetId = match.id;
+          }
+          const conv = await api.startDirectChat(targetId);
+          await refreshAll();
+          setShowProfileView(false);
+          setActiveTab('chats');
+          setActiveChatId(conv.id);
+        }
+      } catch (err) {
+        notifySimple(err instanceof Error ? err.message : 'Could not open invite');
+      }
+    },
+    [notifySimple, refreshAll]
+  );
+
+  // Auto-handle ?join= and ?addUser= invite links once signed in
+  const handledInviteLinkRef = useRef(false);
+  useEffect(() => {
+    if (!me || handledInviteLinkRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const joinCode = params.get('join');
+    const addUser = params.get('addUser');
+    if (!joinCode && !addUser) return;
+    handledInviteLinkRef.current = true;
+    params.delete('join');
+    params.delete('addUser');
+    const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', nextUrl);
+    if (joinCode) {
+      void handleScannedInvite({ type: 'group', value: joinCode });
+    } else if (addUser) {
+      void handleScannedInvite({ type: 'user', value: addUser });
+    }
+  }, [me, handleScannedInvite]);
 
   const handleClearChat = useCallback(
     async (convId: number) => {
@@ -1414,7 +1670,7 @@ export default function App() {
 
         {/* Subtle offline / reconnecting banner */}
         {(!browserOnline || !wsConnected) && (
-          <div className="absolute top-2 left-1/2 -translate-x-1/2 z-50 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-400/30 backdrop-blur-md flex items-center gap-1.5 text-[11px] text-amber-200 pointer-events-none">
+          <div className="liquid-glass-subtle absolute top-2 left-1/2 -translate-x-1/2 z-50 px-3 py-1 rounded-full border-amber-400/35 flex items-center gap-1.5 text-[11px] text-amber-200 pointer-events-none">
             <WifiOff className="w-3 h-3" />
             <span>{browserOnline ? 'Reconnecting…' : 'Offline — messages queued'}</span>
           </div>
@@ -1422,7 +1678,7 @@ export default function App() {
 
         {/* In-app glass push toast */}
         {toast && (
-          <div className="anim-pop-in absolute top-14 left-3 right-3 z-[60] rounded-2xl bg-[#1a1c1a]/95 border border-white/[0.12] backdrop-blur-2xl px-3.5 py-2.5 shadow-2xl flex items-center gap-2.5">
+          <div className="anim-pop-in liquid-glass-menu absolute top-14 left-3 right-3 z-[60] rounded-2xl px-3.5 py-2.5 flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-[#25d366]/15 flex items-center justify-center shrink-0">
               <Bell className="w-4 h-4 text-[#25d366]" />
             </div>
@@ -1468,8 +1724,13 @@ export default function App() {
             onStartCall={handleStartCall}
             onStartGroupCall={handleStartGroupCall}
             onCreateFolder={addFolderLabel}
-            onOpenMedia={(url, type, caption) =>
-              setMediaPreview({ url, mime: type === 'video' ? 'video/mp4' : 'image/jpeg', name: caption })
+            onOpenMedia={(url, type, caption, opts) =>
+              setMediaPreview({
+                url,
+                mime: type === 'video' ? 'video/mp4' : 'image/jpeg',
+                name: caption,
+                viewOnce: Boolean(opts?.viewOnce),
+              })
             }
             onEnqueueOffline={enqueueOffline}
             onNotify={notifySimple}
@@ -1485,6 +1746,7 @@ export default function App() {
             onUpdated={(u) => setMe(u)}
             onBack={() => setShowProfileView(false)}
             onNotify={notifySimple}
+            onScannedInvite={handleScannedInvite}
           />
         ) : (
           <div className="relative flex-1 overflow-hidden">
@@ -1565,21 +1827,21 @@ export default function App() {
                           setShowAssistant(true);
                         }
                       }}
-                      className="flex items-center gap-2.5 h-12 px-4 rounded-full bg-[#242524]/82 border border-white/[0.1] backdrop-blur-2xl shadow-[0_6px_24px_rgba(0,0,0,0.3)]"
+                      className="liquid-glass flex items-center gap-2.5 h-12 px-4 rounded-full"
                     >
-                      <Search className="w-4.5 h-4.5 text-zinc-300 shrink-0" />
+                      <Search className="w-4.5 h-4.5 text-zinc-200 shrink-0" />
                       <input
                         type="text"
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         placeholder="Ask AI or search"
-                        className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-zinc-300/80 focus:outline-none min-w-0"
+                        className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-zinc-200/75 focus:outline-none min-w-0"
                       />
                       {searchQuery && (
                         <button
                           type="button"
                           onClick={() => setSearchQuery('')}
-                          className="text-zinc-400 hover:text-white"
+                          className="text-zinc-300 hover:text-white"
                         >
                           <X className="w-4 h-4" />
                         </button>
@@ -1591,7 +1853,7 @@ export default function App() {
                           setShowAssistant(true);
                         }}
                         aria-label="Open ChatHub AI assistant"
-                        className="w-7 h-7 rounded-full bg-[#25d366]/18 hover:bg-[#25d366]/30 text-[#25d366] flex items-center justify-center shrink-0 transition-colors"
+                        className="w-7.5 h-7.5 rounded-full liquid-glass-green-soft text-[#4ade80] flex items-center justify-center shrink-0 transition-transform active:scale-95"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                       </button>
@@ -1615,7 +1877,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setShowArchived((a) => !a)}
-                      className="mx-4 mb-2 w-[calc(100%-2rem)] flex items-center justify-between px-4 py-2 rounded-2xl bg-[#181918]/90 border border-white/[0.06] text-[13px] text-zinc-300 hover:bg-[#202220] transition-colors"
+                      className="mx-4 mb-2 w-[calc(100%-2rem)] flex items-center justify-between px-4 py-2 rounded-2xl liquid-glass-subtle hover:brightness-110 text-[13px] text-zinc-200 transition-all"
                     >
                       <span className="flex items-center gap-2">
                         <Archive className="w-4 h-4 text-[#25d366]" />
@@ -1699,6 +1961,7 @@ export default function App() {
                 me={me}
                 statuses={statuses}
                 channels={channels}
+                conversations={conversations}
                 onRefresh={refreshAll}
                 onOpenChannel={(id) => {
                   refreshAll().then(() => setActiveChatId(id));
@@ -1734,6 +1997,7 @@ export default function App() {
             {activeTab === 'settings' && (
               <SettingsScreen
                 me={me}
+                conversations={conversations}
                 pushEnabled={pushEnabled}
                 webPushActive={webPushActive}
                 onTogglePush={handleTogglePush}
@@ -1744,6 +2008,7 @@ export default function App() {
                   setActiveTab('chats');
                   setActiveChatId(convId);
                 }}
+                onScannedInvite={handleScannedInvite}
                 onOpenLogo={() => setShowLogoModal(true)}
                 onNotify={notifySimple}
               />
@@ -1790,6 +2055,7 @@ export default function App() {
             url={mediaPreview.url}
             mime={mediaPreview.mime}
             name={mediaPreview.name}
+            viewOnce={mediaPreview.viewOnce}
             onClose={() => setMediaPreview(null)}
           />
         )}

@@ -77,7 +77,7 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({ onUnlock }) => {
                 type="button"
                 onClick={() => setPin((p) => p.slice(0, -1))}
                 aria-label="Delete digit"
-                className="h-16 rounded-full bg-white/[0.06] hover:bg-white/[0.12] flex items-center justify-center text-zinc-200"
+                className="liquid-glass-btn h-16 rounded-full flex items-center justify-center text-zinc-100"
               >
                 <Delete className="w-5 h-5" />
               </button>
@@ -88,7 +88,7 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({ onUnlock }) => {
               key={idx}
               type="button"
               onClick={() => handleDigit(key)}
-              className="h-16 rounded-full bg-white/[0.08] hover:bg-white/[0.16] text-[22px] font-medium text-white tabular-nums transition-colors"
+              className="liquid-glass-btn h-16 rounded-full text-[22px] font-medium text-white tabular-nums"
             >
               {key}
             </button>

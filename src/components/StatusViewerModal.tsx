@@ -1,12 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, HardDrive, Loader2, Trash2, Volume2, VolumeX, X } from 'lucide-react';
-import type { DbUser, StatusItem } from '../types';
+import {
+  Check,
+  Download,
+  Eye,
+  EyeOff,
+  Forward,
+  HardDrive,
+  Loader2,
+  MoreVertical,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type { ConversationSummary, DbUser, StatusItem } from '../types';
 import { api } from '../lib/api';
 import { resolveMediaUrl } from '../lib/endpoints';
 import {
+  downloadDeviceMedia,
   extractLocalMediaId,
   getDeviceMediaUrl,
+  getRemoteLocalMediaAlias,
   isLocalMediaRef,
   saveDeviceMedia,
 } from '../lib/deviceMedia';
@@ -17,19 +32,85 @@ import { FadeHeaderScrim } from './FadeHeader';
 interface StatusViewerModalProps {
   me: DbUser;
   status: StatusItem;
+  conversations?: ConversationSummary[];
   onClose: () => void;
   onReact: (statusId: number, emoji: string) => void;
   onDelete: (statusId: number) => void;
+  onHide?: (status: StatusItem) => void;
+  onNotify?: (title: string, body: string) => void;
 }
 
 const REACTION_EMOJIS = ['❤️', '😂', '👏', '🔥', '😮'];
 
+function renderTextStatusToPngBlob(text: string, bgColor: string): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1080;
+      canvas.height = 1920;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+
+      ctx.fillStyle = bgColor || '#14532d';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const fontSize = text.length > 160 ? 52 : text.length > 80 ? 64 : 76;
+      ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
+
+      const maxWidth = 880;
+      const words = text.split(/\s+/);
+      const lines: string[] = [];
+      let current = '';
+      for (const word of words) {
+        const test = current ? `${current} ${word}` : word;
+        if (ctx.measureText(test).width > maxWidth && current) {
+          lines.push(current);
+          current = word;
+        } else {
+          current = test;
+        }
+      }
+      if (current) lines.push(current);
+
+      const lineHeight = fontSize * 1.32;
+      const startY = canvas.height / 2 - ((lines.length - 1) * lineHeight) / 2;
+      lines.forEach((line, i) => {
+        ctx.fillText(line, canvas.width / 2, startY + i * lineHeight);
+      });
+
+      canvas.toBlob((blob) => resolve(blob), 'image/png');
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function triggerBlobDownload(blob: Blob, fileName: string) {
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+}
+
 export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   me,
   status,
+  conversations = [],
   onClose,
   onReact,
   onDelete,
+  onHide,
+  onNotify,
 }) => {
   const slides = useMemo(() => parseStatusSlides(status), [status]);
   const [index, setIndex] = useState(0);
@@ -39,6 +120,13 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
   const [mediaState, setMediaState] = useState<'loading' | 'ready' | 'missing'>('ready');
   const [videoDurationMs, setVideoDurationMs] = useState<number | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+  const [showMenu, setShowMenu] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [showForwardModal, setShowForwardModal] = useState(false);
+  const [forwardSearch, setForwardSearch] = useState('');
+  const [forwardSelectedIds, setForwardSelectedIds] = useState<number[]>([]);
+  const [forwardingBusy, setForwardingBusy] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const rafRef = useRef<number | null>(null);
@@ -49,6 +137,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   const advancedRef = useRef(false);
 
   const activeSlide: StatusSlide = slides[Math.min(index, slides.length - 1)];
+  const effectivelyPaused = isPaused || showMenu || showForwardModal;
 
   const goNext = useCallback(() => {
     if (index < slides.length - 1) {
@@ -79,6 +168,130 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
     }
   }, [index]);
 
+  const handleSaveSlide = async () => {
+    setShowMenu(false);
+    if (saving) return;
+    setSaving(true);
+    try {
+      const safeUser = (status.userName || 'status').replace(/[^a-z0-9_-]+/gi, '_').slice(0, 24);
+      if (activeSlide.type === 'text') {
+        const blob = await renderTextStatusToPngBlob(
+          activeSlide.caption || '',
+          activeSlide.backgroundColor || '#14532d'
+        );
+        if (blob) {
+          triggerBlobDownload(blob, `chathub-status-${safeUser}-${Date.now()}.png`);
+          onNotify?.('Saved', 'Status image saved to your device.');
+        } else {
+          onNotify?.('Error', 'Could not save this text status.');
+        }
+        return;
+      }
+
+      const ext = activeSlide.type === 'video' ? 'mp4' : 'jpg';
+      const fileName = `chathub-status-${safeUser}-${Date.now()}.${ext}`;
+
+      if (activeSlide.mediaUrl && isLocalMediaRef(activeSlide.mediaUrl)) {
+        const mediaId = extractLocalMediaId(activeSlide.mediaUrl);
+        const ok = await downloadDeviceMedia(mediaId, fileName);
+        if (ok) {
+          onNotify?.('Saved', `Status ${activeSlide.type} saved to your device.`);
+          return;
+        }
+      }
+
+      const targetUrl =
+        resolvedUrl ||
+        (activeSlide.mediaUrl && !isLocalMediaRef(activeSlide.mediaUrl)
+          ? resolveMediaUrl(activeSlide.mediaUrl)
+          : '');
+
+      if (!targetUrl) {
+        onNotify?.('Error', 'Status media is not ready to save yet.');
+        return;
+      }
+
+      try {
+        const res = await fetch(targetUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          triggerBlobDownload(blob, fileName);
+          onNotify?.('Saved', `Status ${activeSlide.type} saved to your device.`);
+          return;
+        }
+      } catch {
+        // Fallback to direct anchor download below
+      }
+
+      const a = document.createElement('a');
+      a.href = targetUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      onNotify?.('Saved', `Downloading status ${activeSlide.type}…`);
+    } catch {
+      onNotify?.('Error', 'Could not save this status.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmForward = async () => {
+    if (forwardSelectedIds.length === 0 || forwardingBusy) return;
+    setForwardingBusy(true);
+    try {
+      const caption = activeSlide.caption?.trim() || '';
+      const isMedia =
+        (activeSlide.type === 'image' || activeSlide.type === 'video') &&
+        Boolean(activeSlide.mediaUrl);
+      const bodyText =
+        caption ||
+        (isMedia
+          ? `Status ${activeSlide.type} from ${status.userName}`
+          : `Status from ${status.userName}`);
+
+      for (const convId of forwardSelectedIds) {
+        await api.sendMessage(convId, {
+          type: isMedia ? activeSlide.type : 'text',
+          body: bodyText,
+          mediaUrl: isMedia ? activeSlide.mediaUrl : null,
+          mediaMime: isMedia ? activeSlide.mime || null : null,
+          mediaName: isMedia
+            ? `status-${activeSlide.type}.${activeSlide.type === 'video' ? 'mp4' : 'jpg'}`
+            : null,
+          metadata: {
+            forwardedFromStatus: true,
+            statusUserName: status.userName,
+          },
+        });
+      }
+
+      onNotify?.(
+        'Forwarded',
+        forwardSelectedIds.length === 1
+          ? 'Status forwarded to chat.'
+          : `Status forwarded to ${forwardSelectedIds.length} chats.`
+      );
+      setShowForwardModal(false);
+      setForwardSelectedIds([]);
+      setForwardSearch('');
+    } catch {
+      onNotify?.('Error', 'Could not forward status.');
+    } finally {
+      setForwardingBusy(false);
+    }
+  };
+
+  const handleHide = () => {
+    setShowMenu(false);
+    if (onHide) {
+      onHide(status);
+    } else {
+      onClose();
+    }
+  };
+
   // Reset per slide & resolve local:<id> media from device storage
   useEffect(() => {
     setProgress(0);
@@ -94,13 +307,33 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
       return;
     }
 
+    let alive = true;
+
     if (!isLocalMediaRef(url)) {
-      setResolvedUrl(resolveMediaUrl(url));
-      setMediaState('ready');
-      return;
+      const remoteUrl = resolveMediaUrl(url);
+      const alias = getRemoteLocalMediaAlias(url);
+      if (alias?.mediaId) {
+        setMediaState('loading');
+        getDeviceMediaUrl(alias.mediaId)
+          .then((localUrl) => {
+            if (!alive) return;
+            setResolvedUrl(localUrl || remoteUrl);
+            setMediaState('ready');
+          })
+          .catch(() => {
+            if (!alive) return;
+            setResolvedUrl(remoteUrl);
+            setMediaState('ready');
+          });
+      } else {
+        setResolvedUrl(remoteUrl);
+        setMediaState('ready');
+      }
+      return () => {
+        alive = false;
+      };
     }
 
-    let alive = true;
     const mediaId = extractLocalMediaId(url);
     setMediaState('loading');
     setResolvedUrl(null);
@@ -139,34 +372,33 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
     return () => {
       alive = false;
     };
-  }, [activeSlide.id, activeSlide.mediaUrl, activeSlide.type, activeSlide.mime]);
+  }, [activeSlide.id, activeSlide.mediaUrl, activeSlide.type, activeSlide.mime, retryTick]);
 
-  // Pause / resume video playback when holding screen
+  // Pause / resume video playback when holding screen or opening menu/forward sheet
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || activeSlide.type !== 'video' || mediaState !== 'ready') return;
-    if (isPaused) {
+    if (effectivelyPaused) {
       vid.pause();
     } else {
       vid.muted = muted;
       const playPromise = vid.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          // Retry muted if browser blocked autoplay with sound
           vid.muted = true;
           setMuted(true);
           vid.play().catch(() => {});
         });
       }
     }
-  }, [isPaused, muted, activeSlide.type, mediaState, resolvedUrl]);
+  }, [effectivelyPaused, muted, activeSlide.type, mediaState, resolvedUrl]);
 
   // Smooth progress line synced to image/text timer OR real video duration
   useEffect(() => {
     if (mediaState === 'loading') return;
 
     const tick = (now: number) => {
-      if (isPaused) {
+      if (effectivelyPaused) {
         lastFrameRef.current = now;
         rafRef.current = requestAnimationFrame(tick);
         return;
@@ -174,7 +406,10 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
 
       if (activeSlide.type === 'video' && videoRef.current && mediaState === 'ready') {
         const vid = videoRef.current;
-        const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration * 1000 : videoDurationMs || activeSlide.durationMs;
+        const dur =
+          Number.isFinite(vid.duration) && vid.duration > 0
+            ? vid.duration * 1000
+            : videoDurationMs || activeSlide.durationMs;
         if (vid.ended && !advancedRef.current) {
           advancedRef.current = true;
           setProgress(1);
@@ -188,7 +423,6 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
         return;
       }
 
-      // Image / text / missing media fallback timer
       if (lastFrameRef.current === null) {
         lastFrameRef.current = now;
       }
@@ -213,11 +447,16 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
-  }, [isPaused, mediaState, activeSlide.id, activeSlide.type, activeSlide.durationMs, videoDurationMs, goNext]);
+  }, [effectivelyPaused, mediaState, activeSlide.id, activeSlide.type, activeSlide.durationMs, videoDurationMs, goNext]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    // Ignore taps on interactive buttons inside header / footer
-    if ((e.target as HTMLElement).closest('button')) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, input, [data-status-popup="true"]')) return;
+    if (showMenu) {
+      setShowMenu(false);
+      return;
+    }
+    if (showForwardModal) return;
     pointerDownAtRef.current = Date.now();
     pointerDownXRef.current = e.clientX;
     setIsPaused(true);
@@ -230,7 +469,6 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
     const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
     setIsPaused(false);
 
-    // Quick tap navigates slides; holding anywhere just pauses until released
     if (heldMs < 230) {
       if (relX < 0.28) {
         goPrev();
@@ -267,11 +505,21 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
         )}
 
         {mediaState === 'missing' && (
-          <div className="flex flex-col items-center gap-2.5 text-center px-8 text-zinc-300">
+          <div className="flex flex-col items-center gap-3 text-center px-8 text-zinc-300">
             <HardDrive className="w-8 h-8 text-zinc-400" />
-            <p className="text-[13.5px] leading-snug">
-              This status media is stored on the sender&apos;s device only.
+            <p className="text-[13.5px] leading-snug max-w-xs">
+              This status is still syncing from {status.userName}&apos;s device. Ask them to open ChatHub once, or try again.
             </p>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRetryTick((t) => t + 1);
+              }}
+              className="liquid-glass-btn px-4 py-1.5 rounded-full text-white text-[12.5px] font-medium"
+            >
+              Retry
+            </button>
           </div>
         )}
 
@@ -280,6 +528,17 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
             src={resolvedUrl}
             alt={activeSlide.caption || 'Status image'}
             draggable={false}
+            onError={() => {
+              const fallbackRemote =
+                activeSlide.mediaUrl && !isLocalMediaRef(activeSlide.mediaUrl)
+                  ? resolveMediaUrl(activeSlide.mediaUrl)
+                  : '';
+              if (fallbackRemote && resolvedUrl !== fallbackRemote) {
+                setResolvedUrl(fallbackRemote);
+              } else {
+                setMediaState('missing');
+              }
+            }}
             className="w-full h-full object-contain"
           />
         )}
@@ -305,6 +564,17 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
                 goNext();
               }
             }}
+            onError={() => {
+              const fallbackRemote =
+                activeSlide.mediaUrl && !isLocalMediaRef(activeSlide.mediaUrl)
+                  ? resolveMediaUrl(activeSlide.mediaUrl)
+                  : '';
+              if (fallbackRemote && resolvedUrl !== fallbackRemote) {
+                setResolvedUrl(fallbackRemote);
+              } else {
+                setMediaState('missing');
+              }
+            }}
             className="w-full h-full object-contain bg-black"
           />
         )}
@@ -319,13 +589,18 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
       </div>
 
       {/* Transparent fade header with per-slide duration progress line */}
-      <FadeHeaderScrim height={118} className={`z-10 transition-opacity duration-200 ${isPaused ? 'opacity-0' : 'opacity-100'}`} />
+      <FadeHeaderScrim
+        height={118}
+        className={`z-10 transition-opacity duration-200 ${
+          isPaused && !showMenu && !showForwardModal ? 'opacity-0' : 'opacity-100'
+        }`}
+      />
       <div
-        className={`relative z-20 px-3 pt-3 transition-opacity duration-200 ${
-          isPaused ? 'opacity-0 pointer-events-none' : 'opacity-100'
+        className={`relative z-30 px-3 pt-3 transition-opacity duration-200 ${
+          isPaused && !showMenu && !showForwardModal ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
       >
-        {/* Segmented progress line above the image/video synced to duration length */}
+        {/* Segmented progress line */}
         <div className="flex items-center gap-1 mb-3">
           {slides.map((s, i) => {
             const fillPct = i < index ? 100 : i === index ? progress * 100 : 0;
@@ -366,7 +641,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="relative flex items-center gap-1.5 shrink-0">
             {activeSlide.type === 'video' && (
               <button
                 type="button"
@@ -375,11 +650,31 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
                   setMuted((m) => !m);
                 }}
                 aria-label={muted ? 'Unmute status video' : 'Mute status video'}
-                className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md flex items-center justify-center transition-colors"
+                className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center"
               >
                 {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
             )}
+
+            {/* Quick Save button for status */}
+            <button
+              type="button"
+              disabled={saving}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleSaveSlide();
+              }}
+              aria-label="Save status"
+              title="Save status"
+              className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center disabled:opacity-50"
+            >
+              {saving ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[#25d366]" />
+              ) : (
+                <Download className="w-4 h-4 text-white" />
+              )}
+            </button>
+
             {status.userId === me.id && (
               <button
                 type="button"
@@ -388,11 +683,25 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
                   onDelete(status.id);
                 }}
                 aria-label="Delete status"
-                className="w-9 h-9 rounded-full bg-white/15 hover:bg-rose-500/35 backdrop-blur-md flex items-center justify-center transition-colors"
+                className="w-9 h-9 rounded-full liquid-glass-btn hover:!bg-rose-500/35 flex items-center justify-center"
               >
                 <Trash2 className="w-4 h-4 text-rose-200" />
               </button>
             )}
+
+            {/* 3-dots menu trigger: Save / Forward / Hide */}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowMenu((m) => !m);
+              }}
+              aria-label="Status options"
+              className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center"
+            >
+              <MoreVertical className="w-4.5 h-4.5" />
+            </button>
+
             <button
               type="button"
               onClick={(e) => {
@@ -400,10 +709,49 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
                 onClose();
               }}
               aria-label="Close status"
-              className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md flex items-center justify-center transition-colors"
+              className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center"
             >
               <X className="w-5 h-5" />
             </button>
+
+            {/* Floating liquid-glass 3-dots menu */}
+            {showMenu && (
+              <div
+                data-status-popup="true"
+                onClick={(e) => e.stopPropagation()}
+                className="anim-pop-in liquid-glass-menu absolute top-full right-10 mt-2 z-50 w-44 rounded-2xl overflow-hidden py-1 shadow-[0_16px_40px_rgba(0,0,0,0.72)] border border-white/[0.15]"
+              >
+                <button
+                  type="button"
+                  onClick={() => void handleSaveSlide()}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[13px] font-medium text-white hover:bg-white/[0.08]"
+                >
+                  <Download className="w-4 h-4 text-[#25d366]" />
+                  <span>Save</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMenu(false);
+                    setForwardSelectedIds([]);
+                    setForwardSearch('');
+                    setShowForwardModal(true);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[13px] font-medium text-white hover:bg-white/[0.08]"
+                >
+                  <Forward className="w-4 h-4 text-[#6ef7a2]" />
+                  <span>Forward</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleHide}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[13px] font-medium text-zinc-200 hover:bg-white/[0.08]"
+                >
+                  <EyeOff className="w-4 h-4 text-zinc-400" />
+                  <span>Hide</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -411,7 +759,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
       {/* Bottom transparent caption + views / reactions */}
       <div
         className={`relative z-20 px-5 pb-6 pt-10 flex flex-col items-center gap-3.5 transition-opacity duration-200 ${
-          isPaused ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          isPaused && !showMenu && !showForwardModal ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
         style={{
           background: isTextOnly
@@ -438,7 +786,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
             )}
           </div>
         ) : (
-          <div className="flex items-center justify-center gap-2.5">
+          <div className="liquid-glass-dock flex items-center justify-center gap-1.5 p-1.5 rounded-full">
             {REACTION_EMOJIS.map((emoji) => (
               <button
                 key={emoji}
@@ -447,10 +795,10 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
                   e.stopPropagation();
                   onReact(status.id, emoji);
                 }}
-                className={`w-11 h-11 rounded-full text-xl flex items-center justify-center transition ${
+                className={`w-10.5 h-10.5 rounded-full text-xl flex items-center justify-center transition-all ${
                   status.myReaction === emoji
-                    ? 'bg-white/30 scale-110 backdrop-blur-md'
-                    : 'bg-white/10 hover:bg-white/25 backdrop-blur-md'
+                    ? 'liquid-glass-active scale-110'
+                    : 'hover:bg-white/[0.16] active:scale-90'
                 }`}
               >
                 {emoji}
@@ -459,6 +807,93 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
           </div>
         )}
       </div>
+
+      {/* Forward status modal */}
+      {showForwardModal && (
+        <div
+          data-status-popup="true"
+          className="anim-backdrop-fade fixed inset-0 z-[140] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowForwardModal(false);
+          }}
+        >
+          <div
+            className="anim-modal-pop liquid-glass-menu w-full max-w-sm rounded-[28px] border border-white/[0.14] p-4 space-y-3 text-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-[16px] font-semibold">Forward status to…</h3>
+              <button
+                type="button"
+                onClick={() => setShowForwardModal(false)}
+                className="w-8 h-8 rounded-full liquid-glass-btn flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              value={forwardSearch}
+              onChange={(e) => setForwardSearch(e.target.value)}
+              placeholder="Search chats…"
+              className="w-full h-9 px-3 rounded-xl bg-white/[0.08] border border-white/[0.1] text-[13px] text-white placeholder:text-zinc-400 focus:outline-none focus:border-[#25d366]"
+            />
+            <div className="max-h-60 overflow-y-auto divide-y divide-white/[0.06] no-scrollbar">
+              {conversations.length === 0 ? (
+                <p className="py-6 text-center text-[13px] text-zinc-400">
+                  No chats available to forward to yet.
+                </p>
+              ) : (
+                conversations
+                  .filter((c) =>
+                    c.name.toLowerCase().includes(forwardSearch.trim().toLowerCase())
+                  )
+                  .map((c) => {
+                    const selected = forwardSelectedIds.includes(c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() =>
+                          setForwardSelectedIds((prev) =>
+                            prev.includes(c.id)
+                              ? prev.filter((id) => id !== c.id)
+                              : [...prev, c.id]
+                          )
+                        }
+                        className="w-full flex items-center justify-between gap-2.5 py-2.5 px-1.5 hover:bg-white/[0.06] rounded-xl text-left"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <Avatar src={c.avatarUrl || undefined} name={c.name} size="sm" />
+                          <span className="text-[13.5px] font-medium truncate">{c.name}</span>
+                        </div>
+                        <span
+                          className={`w-5 h-5 rounded-full border flex items-center justify-center shrink-0 ${
+                            selected
+                              ? 'bg-[#25d366] border-[#25d366] text-[#09120b]'
+                              : 'border-white/25'
+                          }`}
+                        >
+                          {selected && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                      </button>
+                    );
+                  })
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={forwardSelectedIds.length === 0 || forwardingBusy}
+              onClick={() => void handleConfirmForward()}
+              className="w-full h-10 rounded-full bg-[#25d366] disabled:opacity-45 text-[#09120b] font-semibold text-[13.5px] flex items-center justify-center gap-1.5"
+            >
+              {forwardingBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+              Send {forwardSelectedIds.length > 0 ? `(${forwardSelectedIds.length})` : ''}
+            </button>
+          </div>
+        </div>
+      )}
     </div>,
     document.body
   );

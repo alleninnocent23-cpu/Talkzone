@@ -100,6 +100,22 @@ export const api = {
     });
     return jsonOrThrow(res);
   },
+  async uploadFile(
+    blob: Blob,
+    fileName?: string,
+    mime?: string
+  ): Promise<{ url: string; mime: string; fileName: string; size: number }> {
+    const resolvedMime = (mime || blob.type || 'application/octet-stream').split(';')[0].trim();
+    const res = await authFetch('/api/upload/raw', {
+      method: 'POST',
+      headers: {
+        'Content-Type': resolvedMime || 'application/octet-stream',
+        ...(fileName ? { 'X-File-Name': encodeURIComponent(fileName.slice(0, 120)) } : {}),
+      },
+      body: blob,
+    });
+    return jsonOrThrow(res);
+  },
   async uploadRelayMedia(payload: {
     mediaId: string;
     conversationId: number;
@@ -335,6 +351,104 @@ export const api = {
     });
     await jsonOrThrow(res);
   },
+  async markViewOnceOpened(id: number): Promise<{
+    metadata: Record<string, unknown>;
+    opened: boolean;
+    mediaUrl?: string | null;
+  }> {
+    const res = await authFetch(`/api/messages/${id}/view-once`, {
+      method: 'POST',
+    });
+    return jsonOrThrow(res);
+  },
+  async getScheduledMessages(convId: number): Promise<
+    Array<{
+      id: number;
+      conversationId: number;
+      type: string;
+      body: string;
+      metadata: Record<string, unknown> | null;
+      sendAt: string;
+      status: string;
+      createdAt: string;
+    }>
+  > {
+    const res = await authFetch(`/api/conversations/${convId}/scheduled`);
+    const data = await jsonOrThrow<{
+      scheduled: Array<{
+        id: number;
+        conversationId: number;
+        type: string;
+        body: string;
+        metadata: Record<string, unknown> | null;
+        sendAt: string;
+        status: string;
+        createdAt: string;
+      }>;
+    }>(res);
+    return data.scheduled;
+  },
+  async scheduleMessage(
+    convId: number,
+    payload: { body: string; sendAt: string; metadata?: Record<string, unknown> | null }
+  ): Promise<{
+    id: number;
+    conversationId: number;
+    type: string;
+    body: string;
+    metadata: Record<string, unknown> | null;
+    sendAt: string;
+    status: string;
+    createdAt: string;
+  }> {
+    const res = await authFetch(`/api/conversations/${convId}/scheduled`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await jsonOrThrow<{
+      scheduled: {
+        id: number;
+        conversationId: number;
+        type: string;
+        body: string;
+        metadata: Record<string, unknown> | null;
+        sendAt: string;
+        status: string;
+        createdAt: string;
+      };
+    }>(res);
+    return data.scheduled;
+  },
+  async cancelScheduledMessage(id: number): Promise<void> {
+    const res = await authFetch(`/api/scheduled/${id}`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async getLinkPreview(url: string): Promise<{
+    url: string;
+    domain: string;
+    title: string;
+    description: string;
+    image: string | null;
+    favicon?: string | null;
+    siteName: string | null;
+    isFallback?: boolean;
+  } | null> {
+    const res = await authFetch(`/api/link-preview?url=${encodeURIComponent(url)}`);
+    if (!res.ok) return null;
+    const data = await jsonOrThrow<{
+      preview: {
+        url: string;
+        domain: string;
+        title: string;
+        description: string;
+        image: string | null;
+        favicon?: string | null;
+        siteName: string | null;
+        isFallback?: boolean;
+      } | null;
+    }>(res);
+    return data.preview;
+  },
   async getVapidPublicKey(): Promise<string> {
     const res = await authFetch('/api/push/vapid-public-key');
     const data = await jsonOrThrow<{ publicKey: string }>(res);
@@ -378,6 +492,16 @@ export const api = {
   }): Promise<void> {
     const res = await authFetch('/api/statuses', {
       method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    await jsonOrThrow(res);
+  },
+  async updateStatusMedia(
+    id: number,
+    payload: { content: string; mediaUrl?: string | null }
+  ): Promise<void> {
+    const res = await authFetch(`/api/statuses/${id}/media`, {
+      method: 'PATCH',
       body: JSON.stringify(payload),
     });
     await jsonOrThrow(res);

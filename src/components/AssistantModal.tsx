@@ -62,7 +62,7 @@ export const AssistantModal: React.FC<AssistantModalProps> = ({ initialPrompt, o
             type="button"
             onClick={onClose}
             aria-label="Close AI assistant"
-            className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center"
+            className="w-9 h-9 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center"
           >
             <X className="w-4 h-4" />
           </button>
@@ -82,7 +82,7 @@ export const AssistantModal: React.FC<AssistantModalProps> = ({ initialPrompt, o
                     key={sample}
                     type="button"
                     onClick={() => ask(sample)}
-                    className="px-3.5 py-2 rounded-full bg-[#1d1e1d] border border-white/[0.08] text-[12px] text-zinc-200 hover:bg-[#262826]"
+                    className="liquid-glass-btn px-3.5 py-2 rounded-full text-[12px] text-zinc-100"
                   >
                     {sample}
                   </button>
@@ -135,13 +135,13 @@ export const AssistantModal: React.FC<AssistantModalProps> = ({ initialPrompt, o
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Ask AI anything…"
-            className="flex-1 h-11 bg-[#232423] border border-white/[0.08] rounded-full px-4 text-[14px] text-white placeholder-zinc-500 focus:outline-none focus:border-[#22c55e]"
+            className="liquid-glass flex-1 h-11 rounded-full px-4 text-[14px] text-white placeholder-zinc-300/75 focus:outline-none focus:border-[#22c55e]"
           />
           <button
             type="submit"
             disabled={loading || !input.trim()}
             aria-label="Send prompt"
-            className="w-11 h-11 rounded-full bg-[#22c55e] text-[#08120a] flex items-center justify-center disabled:opacity-50"
+            className="liquid-glass-green w-11 h-11 rounded-full text-[#07130a] flex items-center justify-center disabled:opacity-50"
           >
             <Send className="w-4 h-4" />
           </button>

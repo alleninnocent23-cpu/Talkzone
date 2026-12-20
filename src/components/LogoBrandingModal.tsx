@@ -16,7 +16,7 @@ export const LogoBrandingModal: React.FC<LogoBrandingModalProps> = ({ onClose })
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center transition-colors"
+            className="w-9 h-9 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center"
           >
             <X className="w-4 h-4" />
           </button>
@@ -49,7 +49,7 @@ export const LogoBrandingModal: React.FC<LogoBrandingModalProps> = ({ onClose })
           <button
             type="button"
             onClick={onClose}
-            className="w-full h-11 rounded-full bg-white hover:bg-zinc-100 text-[#0d0e0d] font-semibold text-[13.5px] transition-colors"
+            className="w-full h-11 rounded-full liquid-glass-active text-[#0d0e0d] font-semibold text-[13.5px]"
           >
             Done
           </button>

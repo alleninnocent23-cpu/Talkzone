@@ -256,7 +256,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="w-9 h-9 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center"
+            className="w-9 h-9 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center"
           >
             <X className="w-4 h-4" />
           </button>
@@ -277,8 +277,8 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                 setMode(id as typeof mode);
                 setError('');
               }}
-              className={`h-8 px-3 rounded-full text-[12px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
-                mode === id ? 'bg-white text-[#0e0f0e] font-semibold' : 'bg-[#232423] text-zinc-300'
+              className={`h-8 px-3 rounded-full text-[12px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
+                mode === id ? 'liquid-glass-active text-[#0e0f0e] font-semibold' : 'liquid-glass-subtle text-zinc-200 hover:brightness-110'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
@@ -303,17 +303,17 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Name, @username, email, or phone"
-                  className="w-full h-10 bg-[#232423] border border-white/[0.08] rounded-full pl-9 pr-3 text-[13.5px] text-white placeholder-zinc-500 focus:outline-none focus:border-[#22c55e]"
+                  className="liquid-glass w-full h-10 rounded-full pl-9 pr-3 text-[13.5px] text-white placeholder-zinc-300/75 focus:outline-none focus:border-[#22c55e]"
                 />
               </div>
               <button
                 type="button"
                 onClick={() => setShowAddContact((v) => !v)}
                 aria-label="Add contact"
-                className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 border transition-colors ${
+                className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-all ${
                   showAddContact
-                    ? 'bg-[#22c55e] border-[#22c55e] text-[#09120b]'
-                    : 'bg-[#232423] border-white/[0.08] text-[#25d366] hover:bg-white/[0.08]'
+                    ? 'liquid-glass-green text-[#07130a]'
+                    : 'liquid-glass-btn text-[#4ade80]'
                 }`}
               >
                 <UserPlus className="w-4.5 h-4.5" />

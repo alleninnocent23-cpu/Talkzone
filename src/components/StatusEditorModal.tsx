@@ -9,9 +9,16 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import { api } from '../lib/api';
+import { api, compressImageFile } from '../lib/api';
 import { isVideoFile } from '../lib/media';
-import { createLocalMediaId, saveDeviceMedia } from '../lib/deviceMedia';
+import {
+  createLocalMediaId,
+  dataUrlToBlob,
+  deleteDeviceMedia,
+  registerRemoteLocalMediaAlias,
+  removeRemoteLocalMediaAlias,
+  saveDeviceMedia,
+} from '../lib/deviceMedia';
 import {
   detectVideoDurationMs,
   formatDurationBadge,
@@ -160,19 +167,49 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
     if (valid.length === 0) return;
 
     setPosting(true);
+    const savedTempIds: string[] = [];
+    const savedAliases: string[] = [];
     try {
       const finalSlides: StatusSlide[] = [];
+      const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
 
       for (const s of valid) {
         if ((s.type === 'image' || s.type === 'video') && s.file) {
-          const mediaId = createLocalMediaId();
-          const mime = s.mime || s.file.type || (s.type === 'video' ? 'video/mp4' : 'image/jpeg');
-          await saveDeviceMedia(mediaId, s.file, mime, s.file.name || `status-${s.type}`);
+          if (!navigator.onLine) {
+            throw new Error('Connect to the internet to share photo or video statuses with everyone.');
+          }
+          const mediaId = `sts-${createLocalMediaId()}`;
+          const rawMime = s.mime || s.file.type || (s.type === 'video' ? 'video/mp4' : 'image/jpeg');
+          const fileName = s.file.name || `status-${s.type}.${s.type === 'video' ? 'mp4' : 'jpg'}`;
+
+          let uploadBlob: Blob = s.file;
+          let uploadMime = rawMime;
+
+          if (s.type === 'image') {
+            try {
+              const compressedDataUrl = await compressImageFile(s.file, 1440, 0.84);
+              const compressedBlob = dataUrlToBlob(compressedDataUrl);
+              if (compressedBlob.size > 0 && compressedBlob.size < s.file.size) {
+                uploadBlob = compressedBlob;
+                uploadMime = compressedBlob.type || 'image/jpeg';
+              }
+            } catch {
+              uploadBlob = s.file;
+              uploadMime = rawMime;
+            }
+          }
+
+          await saveDeviceMedia(mediaId, uploadBlob, uploadMime, fileName, { expiresAt });
+          savedTempIds.push(mediaId);
+          const uploaded = await api.uploadFile(uploadBlob, fileName, uploadMime);
+          registerRemoteLocalMediaAlias(uploaded.url, mediaId, s.type === 'video', expiresAt);
+          savedAliases.push(uploaded.url);
+
           finalSlides.push({
             id: s.id,
             type: s.type,
-            mediaUrl: `local:${mediaId}`,
-            mime,
+            mediaUrl: uploaded.url,
+            mime: uploaded.mime || uploadMime,
             caption: s.caption.trim(),
             backgroundColor: '#000000',
             durationMs: s.durationMs,
@@ -202,10 +239,16 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
       onNotify(
         'Status posted',
         finalSlides.length > 1
-          ? `${finalSlides.length} slides saved on device · live for 24h.`
-          : 'Saved on device · visible for 24 hours.'
+          ? `${finalSlides.length} slides shared · auto-deletes everywhere after 24h.`
+          : 'Shared · auto-deletes online and on your phone after 24h.'
       );
     } catch (err) {
+      for (const url of savedAliases) {
+        removeRemoteLocalMediaAlias(url);
+      }
+      for (const id of savedTempIds) {
+        await deleteDeviceMedia(id).catch(() => {});
+      }
       onNotify('Status error', err instanceof Error ? err.message : 'Failed to publish status.');
     } finally {
       setPosting(false);
@@ -248,7 +291,7 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
           type="button"
           onClick={onClose}
           aria-label="Close status editor"
-          className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white flex items-center justify-center"
+          className="w-10 h-10 rounded-full liquid-glass-btn text-white flex items-center justify-center"
         >
           <X className="w-5 h-5" />
         </button>
@@ -261,8 +304,8 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
                 type="button"
                 onClick={() => updateCurrent({ backgroundColor: c })}
                 className={`w-6 h-6 rounded-full border-2 ${
-                  current.backgroundColor === c ? 'border-white' : 'border-transparent'
-                }`}
+                  current.backgroundColor === c ? 'border-white scale-110' : 'border-white/25'
+                } transition-transform`}
                 style={{ backgroundColor: c }}
                 aria-label="Pick background color"
               />
@@ -273,7 +316,7 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
             onClick={handleAddTextSlide}
             aria-label="Add text slide"
             title="Add text slide"
-            className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white flex items-center justify-center"
+            className="w-9 h-9 rounded-full liquid-glass-btn text-white flex items-center justify-center"
           >
             <Type className="w-4 h-4" />
           </button>
@@ -284,7 +327,7 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
             disabled={addingMedia}
             aria-label="Add photo or video"
             title="Add photos or videos"
-            className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white flex items-center justify-center disabled:opacity-60"
+            className="w-9 h-9 rounded-full liquid-glass-btn text-white flex items-center justify-center disabled:opacity-60"
           >
             {addingMedia ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -390,7 +433,7 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
                 onClick={() => mediaInputRef.current?.click()}
                 disabled={addingMedia}
                 aria-label="Add another photo or video to this post"
-                className="w-12 h-14 rounded-xl border-2 border-dashed border-white/40 bg-white/10 hover:bg-white/20 backdrop-blur-md flex flex-col items-center justify-center gap-0.5 text-white"
+                className="liquid-glass-btn w-12 h-14 rounded-xl border-dashed border-white/45 flex flex-col items-center justify-center gap-0.5 text-white"
               >
                 <Plus className="w-4 h-4" />
                 <span className="text-[8.5px] font-medium">Add</span>
@@ -400,14 +443,14 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
 
           <div className="flex items-center justify-between gap-3">
             <span className="text-[11px] text-white/75 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
-              {slides.length} slide{slides.length === 1 ? '' : 's'} · saved on device
+              {slides.length} slide{slides.length === 1 ? '' : 's'} · auto-deletes everywhere after 24h
             </span>
             <button
               type="submit"
               disabled={posting || !canPost}
-              className="h-11 px-6 rounded-full bg-[#25d366] hover:bg-[#2be070] text-[#08120a] font-semibold text-[14px] shadow-lg disabled:opacity-50"
+              className="liquid-glass-green h-11 px-6 rounded-full text-[#07130a] font-semibold text-[14px] disabled:opacity-50"
             >
-              {posting ? 'Posting…' : 'Post status'}
+              {posting ? 'Uploading…' : 'Post status'}
             </button>
           </div>
         </div>

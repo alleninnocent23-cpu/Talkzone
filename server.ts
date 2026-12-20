@@ -3,9 +3,11 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
-import { and, desc, eq, ilike, inArray, ne, or } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, lte, ne, or } from 'drizzle-orm';
 import { GoogleGenAI } from '@google/genai';
 import * as dotenv from 'dotenv';
 import * as webPush from 'web-push';
@@ -24,6 +26,7 @@ import {
   messages,
   pushSubscriptions,
   reports,
+  scheduledMessages,
   starredMessages,
   statuses,
   statusViews,
@@ -136,7 +139,7 @@ const parseId = (raw: string | undefined): number | null => {
   return Number.isInteger(n) && n > 0 ? n : null;
 };
 
-// Safe file serving for uploaded media
+// Safe file serving for uploaded media (with Range support for smooth mobile video streaming)
 app.get('/uploads/:filename', (req, res) => {
   const filename = path.basename(req.params.filename || '');
   if (!filename || !/^[a-f0-9-]+\.[a-z0-9]+$/i.test(filename)) {
@@ -148,7 +151,14 @@ app.get('/uploads/:filename', (req, res) => {
     res.status(404).json({ error: 'File not found' });
     return;
   }
+  const ext = path.extname(filename).replace(/^\./, '').toLowerCase();
+  const mime = EXT_TO_MIME[ext];
+  if (mime) {
+    res.setHeader('Content-Type', mime);
+  }
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
   res.sendFile(resolved);
 });
 
@@ -267,12 +277,64 @@ async function getOrCreateVapidKeys(): Promise<{ publicKey: string; privateKey: 
   return vapidInitPromise;
 }
 
+interface PushReplyClaims {
+  userId: number;
+  subId: number;
+  convId: number;
+  exp: number;
+}
+
+function signPushReplyToken(claims: PushReplyClaims, secret: string): string {
+  const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyPushReplyToken(token: string, secret: string): PushReplyClaims | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [payload, sig] = parts;
+    if (!payload || !sig) return null;
+    const expectedSig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Partial<PushReplyClaims>;
+    if (
+      typeof parsed.userId !== 'number' ||
+      typeof parsed.subId !== 'number' ||
+      typeof parsed.convId !== 'number' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return null;
+    }
+    if (
+      !Number.isInteger(parsed.userId) ||
+      !Number.isInteger(parsed.subId) ||
+      !Number.isInteger(parsed.convId) ||
+      parsed.userId <= 0 ||
+      parsed.subId <= 0 ||
+      parsed.convId <= 0 ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return parsed as PushReplyClaims;
+  } catch {
+    return null;
+  }
+}
+
 async function sendBackgroundPushToUsers(
   userIds: number[],
   payload: {
     title: string;
     body: string;
     conversationId?: number;
+    senderName?: string;
+    conversationName?: string;
+    isGroup?: boolean;
     tag?: string;
   }
 ) {
@@ -288,16 +350,36 @@ async function sendBackgroundPushToUsers(
       .where(inArray(pushSubscriptions.userId, uniqueIds));
     if (subs.length === 0) return;
 
-    const serialized = JSON.stringify({
+    const basePayload = {
       title: payload.title,
       body: payload.body,
       conversationId: payload.conversationId ?? null,
+      senderName: payload.senderName ?? null,
+      conversationName: payload.conversationName ?? null,
+      isGroup: Boolean(payload.isGroup),
       tag: payload.tag || (payload.conversationId ? `chathub-conv-${payload.conversationId}` : 'chathub-alert'),
-    });
+    };
+    const replyExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
 
     await Promise.allSettled(
       subs.map(async (sub) => {
         try {
+          const replyToken =
+            payload.conversationId && payload.conversationId > 0
+              ? signPushReplyToken(
+                  {
+                    userId: sub.userId,
+                    subId: sub.id,
+                    convId: payload.conversationId,
+                    exp: replyExpiry,
+                  },
+                  keys.privateKey
+                )
+              : null;
+          const serialized = JSON.stringify({
+            ...basePayload,
+            replyToken,
+          });
           await webPush.sendNotification(
             {
               endpoint: sub.endpoint,
@@ -393,6 +475,247 @@ app.delete('/api/push/subscribe', requireAuth, async (req: AuthRequest, res) => 
   } catch (err) {
     console.error('DELETE /api/push/subscribe error:', err);
     res.status(500).json({ error: 'Failed to remove push subscription' });
+  }
+});
+
+// Send an inline reply directly from a push notification without opening the app
+app.post('/api/push/reply', rateLimit(30), async (req, res) => {
+  const schema = z.object({
+    replyToken: z.string().min(10).max(1024),
+    body: z.string().trim().min(1).max(4000),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid reply payload' });
+    return;
+  }
+  try {
+    const keys = await getOrCreateVapidKeys();
+    if (!keys) {
+      res.status(503).json({ error: 'Push service unavailable' });
+      return;
+    }
+    const claims = verifyPushReplyToken(parsed.data.replyToken, keys.privateKey);
+    if (!claims) {
+      res.status(401).json({ error: 'Invalid or expired notification reply token' });
+      return;
+    }
+
+    const [sub] = await db
+      .select({ id: pushSubscriptions.id })
+      .from(pushSubscriptions)
+      .where(
+        and(
+          eq(pushSubscriptions.id, claims.subId),
+          eq(pushSubscriptions.userId, claims.userId)
+        )
+      )
+      .limit(1);
+    if (!sub) {
+      res.status(401).json({ error: 'Push subscription revoked' });
+      return;
+    }
+
+    const [me] = await db
+      .select()
+      .from(users)
+      .where(eq(users.id, claims.userId))
+      .limit(1);
+    if (!me) {
+      res.status(401).json({ error: 'User not found' });
+      return;
+    }
+
+    const member = await getMemberRecord(claims.convId, me.id);
+    if (!member) {
+      res.status(403).json({ error: 'Not a member of this conversation' });
+      return;
+    }
+
+    const [conv] = await db
+      .select()
+      .from(conversations)
+      .where(eq(conversations.id, claims.convId))
+      .limit(1);
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found' });
+      return;
+    }
+    if (conv.type === 'channel' && member.role === 'member') {
+      res.status(403).json({ error: 'Only channel admins can post' });
+      return;
+    }
+
+    const memberIds = await getConversationMemberIds(claims.convId);
+    if (conv.type === 'direct') {
+      const otherId = memberIds.find((id) => id !== me.id);
+      if (otherId && (await isBlockedBetween(me.id, otherId))) {
+        res.status(403).json({ error: 'Messaging is unavailable because a user is blocked.' });
+        return;
+      }
+    }
+
+    const expiresAt = conv.disappearingSeconds
+      ? new Date(Date.now() + conv.disappearingSeconds * 1000)
+      : null;
+
+    const [inserted] = await db
+      .insert(messages)
+      .values({
+        conversationId: claims.convId,
+        senderId: me.id,
+        type: 'text',
+        body: parsed.data.body,
+        expiresAt,
+      })
+      .returning();
+
+    const now = new Date();
+    await db
+      .update(conversations)
+      .set({ updatedAt: now })
+      .where(eq(conversations.id, claims.convId));
+
+    await db
+      .update(conversationMembers)
+      .set({ unreadCount: 0, lastReadAt: now })
+      .where(eq(conversationMembers.id, member.id));
+
+    const otherIds = memberIds.filter((id) => id !== me.id);
+    const notifyIds: number[] = [];
+    if (otherIds.length > 0) {
+      const otherRows = await db
+        .select({
+          id: conversationMembers.id,
+          userId: conversationMembers.userId,
+          unreadCount: conversationMembers.unreadCount,
+          isMuted: conversationMembers.isMuted,
+        })
+        .from(conversationMembers)
+        .where(
+          and(
+            eq(conversationMembers.conversationId, claims.convId),
+            inArray(conversationMembers.userId, otherIds)
+          )
+        );
+      for (const row of otherRows) {
+        await db
+          .update(conversationMembers)
+          .set({ unreadCount: row.unreadCount + 1 })
+          .where(eq(conversationMembers.id, row.id));
+        if (!row.isMuted) {
+          notifyIds.push(row.userId);
+        }
+      }
+    }
+
+    const payload = {
+      id: inserted.id,
+      clientMsgId: inserted.clientMsgId,
+      conversationId: inserted.conversationId,
+      senderId: inserted.senderId,
+      senderName: me.displayName,
+      senderAvatar: me.avatarUrl,
+      type: inserted.type,
+      body: inserted.body,
+      mediaUrl: inserted.mediaUrl,
+      mediaName: inserted.mediaName,
+      mediaMime: inserted.mediaMime,
+      replyToId: inserted.replyToId,
+      forwardedFromId: inserted.forwardedFromId,
+      metadata: inserted.metadata,
+      isEdited: inserted.isEdited,
+      isDeletedEveryone: inserted.isDeletedEveryone,
+      isPinned: inserted.isPinned,
+      isStarred: false,
+      reactions: [],
+      expiresAt: inserted.expiresAt?.toISOString() ?? null,
+      createdAt: inserted.createdAt.toISOString(),
+      updatedAt: inserted.updatedAt.toISOString(),
+    };
+
+    const convTitle = conv.type === 'direct' ? me.displayName : conv.name || 'Group';
+    broadcastToUsers(memberIds, {
+      type: 'message:new',
+      conversationId: claims.convId,
+      conversationName: convTitle,
+      message: payload,
+    });
+
+    if (notifyIds.length > 0) {
+      const pushTitle = conv.type === 'direct' ? me.displayName : `${me.displayName} · ${convTitle}`;
+      void sendBackgroundPushToUsers(notifyIds, {
+        title: pushTitle,
+        body: inserted.body.slice(0, 180),
+        conversationId: claims.convId,
+        senderName: me.displayName,
+        conversationName: convTitle,
+        isGroup: conv.type !== 'direct',
+      });
+    }
+
+    res.status(201).json({ ok: true, message: payload });
+  } catch (err) {
+    console.error('POST /api/push/reply error:', err);
+    res.status(500).json({ error: 'Failed to send notification reply' });
+  }
+});
+
+app.post('/api/push/mark-read', rateLimit(30), async (req, res) => {
+  const schema = z.object({
+    replyToken: z.string().min(10).max(1024),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid request' });
+    return;
+  }
+  try {
+    const keys = await getOrCreateVapidKeys();
+    if (!keys) {
+      res.status(503).json({ error: 'Push service unavailable' });
+      return;
+    }
+    const claims = verifyPushReplyToken(parsed.data.replyToken, keys.privateKey);
+    if (!claims) {
+      res.status(401).json({ error: 'Invalid token' });
+      return;
+    }
+    const [sub] = await db
+      .select({ id: pushSubscriptions.id })
+      .from(pushSubscriptions)
+      .where(
+        and(
+          eq(pushSubscriptions.id, claims.subId),
+          eq(pushSubscriptions.userId, claims.userId)
+        )
+      )
+      .limit(1);
+    if (!sub) {
+      res.status(401).json({ error: 'Subscription revoked' });
+      return;
+    }
+    const member = await getMemberRecord(claims.convId, claims.userId);
+    if (!member) {
+      res.status(403).json({ error: 'Not a member' });
+      return;
+    }
+    const now = new Date();
+    await db
+      .update(conversationMembers)
+      .set({ unreadCount: 0, lastReadAt: now })
+      .where(eq(conversationMembers.id, member.id));
+    const memberIds = await getConversationMemberIds(claims.convId);
+    broadcastToUsers(memberIds, {
+      type: 'receipt:read',
+      conversationId: claims.convId,
+      userId: claims.userId,
+      readAt: now.toISOString(),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/push/mark-read error:', err);
+    res.status(500).json({ error: 'Failed to mark read' });
   }
 });
 
@@ -850,6 +1173,77 @@ app.post('/api/upload', requireAuth, rateLimit(30), async (req: AuthRequest, res
     res.status(500).json({ error: 'Upload failed' });
   }
 });
+
+// Raw binary upload for large status videos and photos (up to 60 MB, no base64 bloat)
+app.post(
+  '/api/upload/raw',
+  requireAuth,
+  rateLimit(30),
+  express.raw({
+    type: [
+      'image/*',
+      'video/*',
+      'audio/*',
+      'application/octet-stream',
+      'application/pdf',
+    ],
+    limit: '62mb',
+  }),
+  async (req: AuthRequest, res) => {
+    try {
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        res.status(400).json({ error: 'Empty upload body' });
+        return;
+      }
+      if (buf.length > 60 * 1024 * 1024) {
+        res.status(400).json({ error: 'File exceeds 60 MB limit' });
+        return;
+      }
+
+      const rawHeaderName = String(req.headers['x-file-name'] || '');
+      let fileName = '';
+      try {
+        fileName = rawHeaderName ? decodeURIComponent(rawHeaderName).slice(0, 120) : '';
+      } catch {
+        fileName = rawHeaderName.slice(0, 120);
+      }
+
+      let mime = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!MIME_EXT[mime] && fileName) {
+        const fileExt = path.extname(fileName).replace(/^\./, '').toLowerCase();
+        if (EXT_TO_MIME[fileExt]) {
+          mime = EXT_TO_MIME[fileExt];
+        }
+      }
+      const ext = MIME_EXT[mime];
+      if (!ext) {
+        res.status(400).json({ error: 'Unsupported media file type' });
+        return;
+      }
+
+      const storedName = `${crypto.randomUUID()}.${ext}`;
+      const targetPath = path.resolve(UPLOAD_DIR, storedName);
+      if (!targetPath.startsWith(UPLOAD_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid target path' });
+        return;
+      }
+      fs.writeFileSync(targetPath, buf);
+      res.json({
+        url: `/uploads/${storedName}`,
+        mime,
+        fileName: fileName || storedName,
+        size: buf.length,
+      });
+    } catch (err) {
+      console.error('POST /api/upload/raw error:', err);
+      res.status(500).json({ error: 'Media upload failed' });
+    }
+  }
+);
 
 // ------------------------------------------------------------
 // 3b. TEMPORARY RAM-ONLY MEDIA RELAY (never stored in database)
@@ -1798,6 +2192,9 @@ app.post(
           title: pushTitle,
           body: pushPreview.slice(0, 180),
           conversationId: convId,
+          senderName: me.displayName,
+          conversationName: convTitle,
+          isGroup: conv.type !== 'direct',
         });
       }
 
@@ -2121,6 +2518,734 @@ app.get('/api/messages/starred', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// ---------- View-once media consumption ----------
+
+app.post('/api/messages/:id/view-once', requireAuth, rateLimit(60), async (req: AuthRequest, res) => {
+  const msgId = parseId(req.params.id);
+  if (!msgId) {
+    res.status(400).json({ error: 'Invalid ID' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const [msg] = await db.select().from(messages).where(eq(messages.id, msgId)).limit(1);
+    if (!msg || (msg.type !== 'image' && msg.type !== 'video')) {
+      res.status(404).json({ error: 'View-once media not found' });
+      return;
+    }
+    const meta = (msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {}) as Record<
+      string,
+      unknown
+    >;
+    if (!meta['viewOnce']) {
+      res.status(400).json({ error: 'Not a view-once message' });
+      return;
+    }
+    const member = await getMemberRecord(msg.conversationId, me.id);
+    if (!member || member.status !== 'active') {
+      res.status(403).json({ error: 'Not authorized' });
+      return;
+    }
+
+    // Sender viewing their own bubble does not consume the recipient's view
+    if (msg.senderId === me.id) {
+      res.json({ metadata: meta, opened: Boolean(meta['opened']) });
+      return;
+    }
+
+    const prevViewed = Array.isArray(meta['viewedBy'])
+      ? (meta['viewedBy'] as unknown[]).map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+      : [];
+    const nextViewed = prevViewed.includes(me.id) ? prevViewed : [...prevViewed, me.id];
+
+    const memberIds = await getConversationMemberIds(msg.conversationId);
+    const recipientIds = memberIds.filter((id) => id !== msg.senderId);
+    const allOpened = recipientIds.length > 0 && recipientIds.every((id) => nextViewed.includes(id));
+
+    const nextMeta: Record<string, unknown> = {
+      ...meta,
+      viewOnce: true,
+      viewedBy: nextViewed,
+      opened: allOpened,
+      openedAt: allOpened ? new Date().toISOString() : meta['openedAt'] ?? null,
+    };
+
+    const nextMediaUrl = allOpened ? null : msg.mediaUrl;
+
+    await db
+      .update(messages)
+      .set({
+        metadata: nextMeta,
+        mediaUrl: nextMediaUrl,
+        updatedAt: new Date(),
+      })
+      .where(eq(messages.id, msgId));
+
+    broadcastToUsers(memberIds, {
+      type: 'message:updated',
+      conversationId: msg.conversationId,
+      messageId: msgId,
+      metadata: nextMeta,
+      mediaUrl: nextMediaUrl,
+    });
+
+    res.json({ metadata: nextMeta, opened: allOpened, mediaUrl: nextMediaUrl });
+  } catch (err) {
+    console.error('POST /api/messages/:id/view-once error:', err);
+    res.status(500).json({ error: 'Failed to mark view-once media opened' });
+  }
+});
+
+// ---------- Scheduled messages ----------
+
+app.get('/api/conversations/:id/scheduled', requireAuth, async (req: AuthRequest, res) => {
+  const convId = parseId(req.params.id);
+  if (!convId) {
+    res.status(400).json({ error: 'Invalid conversation ID' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const member = await getMemberRecord(convId, me.id);
+    if (!member || member.status !== 'active') {
+      res.status(403).json({ error: 'Not a member of this conversation' });
+      return;
+    }
+    const rows = await db
+      .select()
+      .from(scheduledMessages)
+      .where(
+        and(
+          eq(scheduledMessages.conversationId, convId),
+          eq(scheduledMessages.senderId, me.id),
+          eq(scheduledMessages.status, 'pending')
+        )
+      )
+      .orderBy(asc(scheduledMessages.sendAt));
+
+    res.json({
+      scheduled: rows.map((r) => ({
+        id: r.id,
+        conversationId: r.conversationId,
+        type: r.type,
+        body: r.body,
+        metadata: r.metadata,
+        sendAt: r.sendAt.toISOString(),
+        status: r.status,
+        createdAt: r.createdAt.toISOString(),
+      })),
+    });
+  } catch (err) {
+    console.error('GET scheduled messages error:', err);
+    res.status(500).json({ error: 'Failed to load scheduled messages' });
+  }
+});
+
+const scheduleMessageSchema = z.object({
+  body: z.string().trim().min(1).max(4000),
+  sendAt: z.string().datetime({ offset: true }).or(z.string().min(10).max(40)),
+  type: z.enum(['text']).default('text'),
+  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+});
+
+app.post(
+  '/api/conversations/:id/scheduled',
+  requireAuth,
+  rateLimit(40),
+  async (req: AuthRequest, res) => {
+    const convId = parseId(req.params.id);
+    const parsed = scheduleMessageSchema.safeParse(req.body);
+    if (!convId || !parsed.success) {
+      res.status(400).json({ error: 'Invalid scheduled message payload' });
+      return;
+    }
+    const sendDate = new Date(parsed.data.sendAt);
+    if (Number.isNaN(sendDate.getTime())) {
+      res.status(400).json({ error: 'Invalid schedule date' });
+      return;
+    }
+    const now = Date.now();
+    if (sendDate.getTime() < now + 20_000) {
+      res.status(400).json({ error: 'Schedule time must be at least 20 seconds in the future' });
+      return;
+    }
+    if (sendDate.getTime() > now + 365 * 24 * 60 * 60 * 1000) {
+      res.status(400).json({ error: 'Schedule time must be within 1 year' });
+      return;
+    }
+    try {
+      const me = await resolveDbUser(req);
+      const member = await getMemberRecord(convId, me.id);
+      if (!member || member.status !== 'active') {
+        res.status(403).json({ error: 'Not a member of this conversation' });
+        return;
+      }
+      const [conv] = await db
+        .select()
+        .from(conversations)
+        .where(eq(conversations.id, convId))
+        .limit(1);
+      if (!conv) {
+        res.status(404).json({ error: 'Conversation not found' });
+        return;
+      }
+      if (conv.announcementOnly && member.role === 'member') {
+        res.status(403).json({ error: 'Only admins can post in this channel/group' });
+        return;
+      }
+
+      const [inserted] = await db
+        .insert(scheduledMessages)
+        .values({
+          conversationId: convId,
+          senderId: me.id,
+          type: 'text',
+          body: parsed.data.body,
+          metadata: parsed.data.metadata || null,
+          sendAt: sendDate,
+          status: 'pending',
+        })
+        .returning();
+
+      res.status(201).json({
+        scheduled: {
+          id: inserted.id,
+          conversationId: inserted.conversationId,
+          type: inserted.type,
+          body: inserted.body,
+          metadata: inserted.metadata,
+          sendAt: inserted.sendAt.toISOString(),
+          status: inserted.status,
+          createdAt: inserted.createdAt.toISOString(),
+        },
+      });
+    } catch (err) {
+      console.error('POST scheduled message error:', err);
+      res.status(500).json({ error: 'Failed to schedule message' });
+    }
+  }
+);
+
+app.delete('/api/scheduled/:id', requireAuth, async (req: AuthRequest, res) => {
+  const schedId = parseId(req.params.id);
+  if (!schedId) {
+    res.status(400).json({ error: 'Invalid ID' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const [existing] = await db
+      .select()
+      .from(scheduledMessages)
+      .where(eq(scheduledMessages.id, schedId))
+      .limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Scheduled message not found' });
+      return;
+    }
+    if (existing.senderId !== me.id) {
+      res.status(403).json({ error: 'Not authorized' });
+      return;
+    }
+    await db.delete(scheduledMessages).where(eq(scheduledMessages.id, schedId));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('DELETE scheduled message error:', err);
+    res.status(500).json({ error: 'Failed to cancel scheduled message' });
+  }
+});
+
+let dispatchingScheduled = false;
+async function dispatchDueScheduledMessages() {
+  if (dispatchingScheduled) return;
+  dispatchingScheduled = true;
+  try {
+    const due = await db
+      .select()
+      .from(scheduledMessages)
+      .where(
+        and(eq(scheduledMessages.status, 'pending'), lte(scheduledMessages.sendAt, new Date()))
+      )
+      .limit(20);
+
+    for (const row of due) {
+      // Atomically claim the scheduled message so it can never send twice
+      const [claimed] = await db
+        .update(scheduledMessages)
+        .set({ status: 'sent' })
+        .where(and(eq(scheduledMessages.id, row.id), eq(scheduledMessages.status, 'pending')))
+        .returning();
+      if (!claimed) continue;
+
+      try {
+        const [sender] = await db
+          .select({ id: users.id, displayName: users.displayName, avatarUrl: users.avatarUrl })
+          .from(users)
+          .where(eq(users.id, claimed.senderId))
+          .limit(1);
+        const [conv] = await db
+          .select()
+          .from(conversations)
+          .where(eq(conversations.id, claimed.conversationId))
+          .limit(1);
+        if (!sender || !conv) continue;
+
+        const memberIds = await getConversationMemberIds(conv.id);
+        if (!memberIds.includes(sender.id)) continue;
+
+        if (conv.type === 'direct') {
+          const otherId = memberIds.find((id) => id !== sender.id);
+          if (otherId && (await isBlockedBetween(sender.id, otherId))) {
+            await db
+              .update(scheduledMessages)
+              .set({ status: 'cancelled' })
+              .where(eq(scheduledMessages.id, claimed.id));
+            continue;
+          }
+        }
+
+        const expiresAt = conv.disappearingSeconds
+          ? new Date(Date.now() + conv.disappearingSeconds * 1000)
+          : null;
+
+        const [inserted] = await db
+          .insert(messages)
+          .values({
+            clientMsgId: `sched-${claimed.id}`,
+            conversationId: conv.id,
+            senderId: sender.id,
+            type: claimed.type,
+            body: claimed.body,
+            metadata: {
+              ...(claimed.metadata || {}),
+              wasScheduled: true,
+            },
+            expiresAt,
+          })
+          .returning();
+
+        await db
+          .update(conversations)
+          .set({ updatedAt: new Date() })
+          .where(eq(conversations.id, conv.id));
+
+        const otherIds = memberIds.filter((id) => id !== sender.id);
+        const notifyIds: number[] = [];
+        if (otherIds.length > 0) {
+          const otherRows = await db
+            .select({
+              id: conversationMembers.id,
+              userId: conversationMembers.userId,
+              unreadCount: conversationMembers.unreadCount,
+              isMuted: conversationMembers.isMuted,
+            })
+            .from(conversationMembers)
+            .where(
+              and(
+                eq(conversationMembers.conversationId, conv.id),
+                inArray(conversationMembers.userId, otherIds)
+              )
+            );
+          for (const mr of otherRows) {
+            await db
+              .update(conversationMembers)
+              .set({ unreadCount: mr.unreadCount + 1 })
+              .where(eq(conversationMembers.id, mr.id));
+            if (!mr.isMuted) notifyIds.push(mr.userId);
+          }
+        }
+
+        const payload = {
+          id: inserted.id,
+          clientMsgId: inserted.clientMsgId,
+          conversationId: inserted.conversationId,
+          senderId: inserted.senderId,
+          senderName: sender.displayName,
+          senderAvatar: sender.avatarUrl,
+          type: inserted.type,
+          body: inserted.body,
+          mediaUrl: inserted.mediaUrl,
+          mediaName: inserted.mediaName,
+          mediaMime: inserted.mediaMime,
+          replyToId: inserted.replyToId,
+          forwardedFromId: inserted.forwardedFromId,
+          metadata: inserted.metadata,
+          isEdited: inserted.isEdited,
+          isDeletedEveryone: inserted.isDeletedEveryone,
+          isPinned: inserted.isPinned,
+          isStarred: false,
+          reactions: [],
+          expiresAt: inserted.expiresAt?.toISOString() ?? null,
+          createdAt: inserted.createdAt.toISOString(),
+          updatedAt: inserted.updatedAt.toISOString(),
+        };
+
+        const convTitle = conv.type === 'direct' ? sender.displayName : conv.name || 'Group';
+        broadcastToUsers(memberIds, {
+          type: 'message:new',
+          conversationId: conv.id,
+          conversationName: convTitle,
+          message: payload,
+        });
+        broadcastToUsers([sender.id], {
+          type: 'scheduled:sent',
+          conversationId: conv.id,
+          scheduledId: claimed.id,
+        });
+
+        if (notifyIds.length > 0) {
+          const isE2ee = Boolean(
+            inserted.metadata &&
+              typeof inserted.metadata === 'object' &&
+              (inserted.metadata as Record<string, unknown>)['e2ee']
+          );
+          const pushPreview = isE2ee ? 'Encrypted message' : inserted.body;
+          const pushTitle =
+            conv.type === 'direct' ? sender.displayName : `${sender.displayName} · ${convTitle}`;
+          void sendBackgroundPushToUsers(notifyIds, {
+            title: pushTitle,
+            body: pushPreview.slice(0, 180),
+            conversationId: conv.id,
+            senderName: sender.displayName,
+            conversationName: convTitle,
+            isGroup: conv.type !== 'direct',
+          });
+        }
+      } catch (innerErr) {
+        console.error('Failed to dispatch scheduled message:', claimed.id, innerErr);
+        await db
+          .update(scheduledMessages)
+          .set({ status: 'failed' })
+          .where(eq(scheduledMessages.id, claimed.id))
+          .catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.error('dispatchDueScheduledMessages error:', err);
+  } finally {
+    dispatchingScheduled = false;
+  }
+}
+
+// ---------- Safe link preview fetcher (with strict private-network blocking) ----------
+
+interface LinkPreviewResult {
+  url: string;
+  domain: string;
+  title: string;
+  description: string;
+  image: string | null;
+  favicon: string | null;
+  siteName: string | null;
+  isFallback?: boolean;
+}
+
+const linkPreviewCache = new Map<string, { data: LinkPreviewResult | null; expiresAt: number }>();
+
+function isDisallowedIp(ip: string): boolean {
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (family === 6) {
+    const norm = ip.toLowerCase();
+    if (norm === '::' || norm === '::1') return true;
+    if (norm.startsWith('fe80:') || norm.startsWith('fc') || norm.startsWith('fd') || norm.startsWith('ff')) {
+      return true;
+    }
+    if (norm.startsWith('::ffff:')) {
+      return isDisallowedIp(norm.slice(7));
+    }
+    return false;
+  }
+  return true;
+}
+
+async function validatePublicHttpUrl(rawUrl: string): Promise<URL | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return null;
+  }
+  if (net.isIP(host)) {
+    return isDisallowedIp(host) ? null : parsed;
+  }
+  try {
+    const records = await dns.lookup(host, { all: true });
+    if (!records.length) return null;
+    for (const rec of records) {
+      if (isDisallowedIp(rec.address)) return null;
+    }
+  } catch {
+    return null;
+  }
+  return parsed;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractMetaContent(html: string, key: string): string | null {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re1 = new RegExp(
+    `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']{1,600})["']`,
+    'i'
+  );
+  const re2 = new RegExp(
+    `<meta[^>]+content=["']([^"']{1,600})["'][^>]+(?:property|name)=["']${escaped}["']`,
+    'i'
+  );
+  const match = html.match(re1) || html.match(re2);
+  return match?.[1] ? decodeHtmlEntities(match[1]) : null;
+}
+
+function extractFaviconHref(html: string): string | null {
+  const relMatch =
+    html.match(/<link[^>]+rel=["'][^"']*(?:apple-touch-icon|shortcut icon|icon)[^"']*["'][^>]+href=["']([^"']{1,400})["']/i) ||
+    html.match(/<link[^>]+href=["']([^"']{1,400})["'][^>]+rel=["'][^"']*(?:apple-touch-icon|shortcut icon|icon)[^"']*["']/i);
+  return relMatch?.[1] ? decodeHtmlEntities(relMatch[1]) : null;
+}
+
+function getYouTubeIdServer(u: URL): string | null {
+  const host = u.hostname.toLowerCase().replace(/^www\.|^m\./, '');
+  let candidate: string | null = null;
+  if (host === 'youtu.be') {
+    candidate = u.pathname.slice(1).split('/')[0] || null;
+  } else if (host === 'youtube.com') {
+    if (u.pathname === '/watch') candidate = u.searchParams.get('v');
+    else if (u.pathname.startsWith('/shorts/') || u.pathname.startsWith('/embed/') || u.pathname.startsWith('/live/')) {
+      candidate = u.pathname.split('/')[2] || null;
+    }
+  }
+  return candidate && /^[A-Za-z0-9_-]{11}$/.test(candidate) ? candidate : null;
+}
+
+function resolveSafeHttpAsset(raw: string | null | undefined, base: URL): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw, base);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    const h = u.hostname.toLowerCase();
+    if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return null;
+    if (net.isIP(h) && isDisallowedIp(h)) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function buildFallbackPreview(targetUrl: URL): LinkPreviewResult {
+  const domain = targetUrl.hostname.replace(/^www\./, '');
+  const pathHint = decodeURIComponent(targetUrl.pathname || '').replace(/\/+$/, '');
+  const ytId = getYouTubeIdServer(targetUrl);
+  const displayPath = pathHint && pathHint !== '/' ? pathHint.slice(0, 120) : '';
+  return {
+    url: targetUrl.toString(),
+    domain,
+    title: ytId ? 'YouTube Video' : domain,
+    description: displayPath || targetUrl.toString().slice(0, 140),
+    image: ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : null,
+    favicon: `${targetUrl.origin}/favicon.ico`,
+    siteName: ytId ? 'YouTube' : domain,
+    isFallback: !ytId,
+  };
+}
+
+app.get('/api/link-preview', requireAuth, rateLimit(45), async (req: AuthRequest, res) => {
+  const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!rawUrl || rawUrl.length > 1000) {
+    res.status(400).json({ error: 'Invalid URL' });
+    return;
+  }
+
+  const cached = linkPreviewCache.get(rawUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    res.json({ preview: cached.data });
+    return;
+  }
+
+  let validatedInitial: URL | null = null;
+  try {
+    validatedInitial = await validatePublicHttpUrl(rawUrl);
+    if (!validatedInitial) {
+      res.status(400).json({ error: 'URL is not allowed' });
+      return;
+    }
+
+    let currentUrl = validatedInitial;
+    let response: Response | null = null;
+    for (let hop = 0; hop < 5; hop++) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        response = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: ctrl.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (response.status >= 300 && response.status < 400) {
+        const loc = response.headers.get('location');
+        if (!loc) break;
+        const resolved = new URL(loc, currentUrl).toString();
+        const nextValid = await validatePublicHttpUrl(resolved);
+        if (!nextValid) {
+          res.status(400).json({ error: 'Redirect target is not allowed' });
+          return;
+        }
+        currentUrl = nextValid;
+        response = null;
+        continue;
+      }
+      break;
+    }
+
+    const ytId = getYouTubeIdServer(currentUrl);
+    const domain = currentUrl.hostname.replace(/^www\./, '');
+
+    if (!response || !response.ok) {
+      const fallback = buildFallbackPreview(currentUrl);
+      linkPreviewCache.set(rawUrl, { data: fallback, expiresAt: Date.now() + 3 * 60 * 1000 });
+      res.json({ preview: fallback });
+      return;
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType.startsWith('image/')) {
+      const preview: LinkPreviewResult = {
+        url: currentUrl.toString(),
+        domain,
+        title: currentUrl.pathname.split('/').pop() || 'Shared image',
+        description: domain,
+        image: currentUrl.toString(),
+        favicon: `${currentUrl.origin}/favicon.ico`,
+        siteName: domain,
+      };
+      linkPreviewCache.set(rawUrl, { data: preview, expiresAt: Date.now() + 60 * 60 * 1000 });
+      res.json({ preview });
+      return;
+    }
+
+    if (!contentType.includes('text/html') && !contentType.includes('application/xhtml+xml')) {
+      const filePart = decodeURIComponent(currentUrl.pathname.split('/').pop() || '').slice(0, 120);
+      const preview: LinkPreviewResult = {
+        url: currentUrl.toString(),
+        domain,
+        title: filePart || domain,
+        description: contentType.split(';')[0] || currentUrl.toString().slice(0, 140),
+        image: null,
+        favicon: `${currentUrl.origin}/favicon.ico`,
+        siteName: domain,
+        isFallback: true,
+      };
+      linkPreviewCache.set(rawUrl, { data: preview, expiresAt: Date.now() + 30 * 60 * 1000 });
+      res.json({ preview });
+      return;
+    }
+
+    const reader = response.body?.getReader();
+    let html = '';
+    if (reader) {
+      const decoder = new TextDecoder();
+      let total = 0;
+      while (total < 250_000) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        total += value.byteLength;
+        html += decoder.decode(value, { stream: true });
+        if (html.toLowerCase().includes('</head>')) break;
+      }
+      reader.cancel().catch(() => {});
+    }
+
+    const titleMatch = html.match(/<title[^>]*>([^<]{1,260})<\/title>/i);
+    const title =
+      extractMetaContent(html, 'og:title') ||
+      extractMetaContent(html, 'twitter:title') ||
+      (titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1]) : '') ||
+      (ytId ? 'YouTube Video' : domain);
+    const description =
+      extractMetaContent(html, 'og:description') ||
+      extractMetaContent(html, 'twitter:description') ||
+      extractMetaContent(html, 'description') ||
+      '';
+    const siteName = extractMetaContent(html, 'og:site_name');
+    const rawImage =
+      extractMetaContent(html, 'og:image:secure_url') ||
+      extractMetaContent(html, 'og:image') ||
+      extractMetaContent(html, 'twitter:image') ||
+      extractMetaContent(html, 'twitter:image:src') ||
+      (ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : null);
+    const rawFavicon = extractFaviconHref(html) || `${currentUrl.origin}/favicon.ico`;
+
+    const safeImage = resolveSafeHttpAsset(rawImage, currentUrl);
+    const safeFavicon = resolveSafeHttpAsset(rawFavicon, currentUrl);
+
+    const preview: LinkPreviewResult = {
+      url: currentUrl.toString(),
+      domain,
+      title: title.slice(0, 140),
+      description: description.slice(0, 220),
+      image: safeImage,
+      favicon: safeFavicon,
+      siteName: siteName ? siteName.slice(0, 60) : null,
+    };
+
+    if (linkPreviewCache.size > 250) {
+      const firstKey = linkPreviewCache.keys().next().value;
+      if (firstKey) linkPreviewCache.delete(firstKey);
+    }
+    linkPreviewCache.set(rawUrl, { data: preview, expiresAt: Date.now() + 60 * 60 * 1000 });
+    res.json({ preview });
+  } catch {
+    const fallback = validatedInitial ? buildFallbackPreview(validatedInitial) : null;
+    linkPreviewCache.set(rawUrl, { data: fallback, expiresAt: Date.now() + 2 * 60 * 1000 });
+    res.json({ preview: fallback });
+  }
+});
+
 app.get('/api/search', requireAuth, async (req: AuthRequest, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   if (!q) {
@@ -2174,10 +3299,131 @@ app.get('/api/search', requireAuth, async (req: AuthRequest, res) => {
 });
 
 // ------------------------------------------------------------
-// 6. STATUSES (24-HOUR AUTO-EXPIRY)
+// 6. STATUSES (24-HOUR AUTO-EXPIRY — DB + UPLOADED MEDIA)
 // ------------------------------------------------------------
+function extractUploadFilenamesFromStatus(row: {
+  mediaUrl?: string | null;
+  content?: string | null;
+}): string[] {
+  const urls: string[] = [];
+  if (typeof row.mediaUrl === 'string' && row.mediaUrl.startsWith('/uploads/')) {
+    urls.push(row.mediaUrl);
+  }
+  if (typeof row.content === 'string' && row.content.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(row.content) as {
+        tzSlides?: Array<{ mediaUrl?: string | null }>;
+      };
+      if (Array.isArray(parsed.tzSlides)) {
+        for (const slide of parsed.tzSlides) {
+          if (typeof slide?.mediaUrl === 'string' && slide.mediaUrl.startsWith('/uploads/')) {
+            urls.push(slide.mediaUrl);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  const unique = new Set<string>();
+  for (const url of urls) {
+    const file = path.basename(url.split('?')[0] || '');
+    if (file && /^[a-f0-9-]+\.[a-z0-9]+$/i.test(file)) {
+      unique.add(file);
+    }
+  }
+  return Array.from(unique);
+}
+
+async function deleteUnusedStatusUploadFiles(filenames: string[]): Promise<void> {
+  if (filenames.length === 0) return;
+  try {
+    const targetUrls = filenames.map((f) => `/uploads/${f}`);
+    const stillUsedUrls = new Set<string>();
+
+    const activeStatusRows = await db
+      .select({ mediaUrl: statuses.mediaUrl, content: statuses.content })
+      .from(statuses);
+    for (const s of activeStatusRows) {
+      for (const name of extractUploadFilenamesFromStatus(s)) {
+        stillUsedUrls.add(`/uploads/${name}`);
+      }
+    }
+
+    const avatarRows = await db
+      .select({ avatarUrl: users.avatarUrl })
+      .from(users)
+      .where(inArray(users.avatarUrl, targetUrls));
+    for (const a of avatarRows) {
+      if (a.avatarUrl) stillUsedUrls.add(a.avatarUrl);
+    }
+
+    const msgRows = await db
+      .select({ mediaUrl: messages.mediaUrl })
+      .from(messages)
+      .where(inArray(messages.mediaUrl, targetUrls));
+    for (const m of msgRows) {
+      if (m.mediaUrl) stillUsedUrls.add(m.mediaUrl);
+    }
+
+    for (const name of filenames) {
+      if (stillUsedUrls.has(`/uploads/${name}`)) continue;
+      const resolved = path.resolve(UPLOAD_DIR, name);
+      if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+        fs.unlinkSync(resolved);
+      }
+    }
+  } catch (err) {
+    console.error('deleteUnusedStatusUploadFiles error:', err);
+  }
+}
+
+let lastStatusPruneAt = 0;
+let statusPruneRunning = false;
+
+async function pruneExpiredStatuses(force = false): Promise<void> {
+  const now = Date.now();
+  if (statusPruneRunning) return;
+  if (!force && now - lastStatusPruneAt < 60_000) return;
+  statusPruneRunning = true;
+  lastStatusPruneAt = now;
+  try {
+    const expiredRows = await db
+      .select({
+        id: statuses.id,
+        mediaUrl: statuses.mediaUrl,
+        content: statuses.content,
+      })
+      .from(statuses)
+      .where(lte(statuses.expiresAt, new Date(now)));
+
+    if (expiredRows.length === 0) return;
+
+    const expiredIds = expiredRows.map((r) => r.id);
+    const filenames = Array.from(
+      new Set(expiredRows.flatMap((r) => extractUploadFilenamesFromStatus(r)))
+    );
+
+    await db.delete(statuses).where(inArray(statuses.id, expiredIds));
+    await deleteUnusedStatusUploadFiles(filenames);
+  } catch (err) {
+    console.error('pruneExpiredStatuses error:', err);
+  } finally {
+    statusPruneRunning = false;
+  }
+}
+
+// Run expired status cleanup shortly after boot and every 10 minutes
+setTimeout(() => {
+  void pruneExpiredStatuses(true);
+}, 5_000).unref();
+setInterval(() => {
+  void pruneExpiredStatuses(true);
+}, 10 * 60 * 1000).unref();
+
 app.get('/api/statuses', requireAuth, async (req: AuthRequest, res) => {
   try {
+    await pruneExpiredStatuses(false);
     const me = await resolveDbUser(req);
     const list = await listActiveStatuses(me.id);
     res.json({ statuses: list });
@@ -2222,6 +3468,53 @@ app.post('/api/statuses', requireAuth, rateLimit(20), async (req: AuthRequest, r
   }
 });
 
+// Sync uploaded server media URLs back onto an existing owner status so everyone can view it
+app.patch('/api/statuses/:id/media', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
+  const id = parseId(req.params.id);
+  const schema = z.object({
+    content: z.string().max(20_000),
+    mediaUrl: z.string().max(10_000_000).nullable().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!id || !parsed.success || !isSafeMediaUrl(parsed.data.mediaUrl)) {
+    res.status(400).json({ error: 'Invalid status media update' });
+    return;
+  }
+  try {
+    const parsedContent = JSON.parse(parsed.data.content) as { tzSlides?: Array<{ mediaUrl?: string | null }> };
+    if (Array.isArray(parsedContent.tzSlides)) {
+      for (const slide of parsedContent.tzSlides) {
+        if (!isSafeMediaUrl(slide?.mediaUrl)) {
+          res.status(400).json({ error: 'Unsafe slide media URL' });
+          return;
+        }
+      }
+    }
+  } catch {
+    res.status(400).json({ error: 'Invalid slides JSON' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const [updated] = await db
+      .update(statuses)
+      .set({
+        content: parsed.data.content,
+        mediaUrl: parsed.data.mediaUrl ?? null,
+      })
+      .where(and(eq(statuses.id, id), eq(statuses.userId, me.id)))
+      .returning({ id: statuses.id });
+    if (!updated) {
+      res.status(404).json({ error: 'Status not found' });
+      return;
+    }
+    res.json({ ok: true, id: updated.id });
+  } catch (err) {
+    console.error('PATCH /api/statuses/:id/media error:', err);
+    res.status(500).json({ error: 'Failed to sync status media' });
+  }
+});
+
 app.delete('/api/statuses/:id', requireAuth, async (req: AuthRequest, res) => {
   const id = parseId(req.params.id);
   if (!id) {
@@ -2230,7 +3523,18 @@ app.delete('/api/statuses/:id', requireAuth, async (req: AuthRequest, res) => {
   }
   try {
     const me = await resolveDbUser(req);
-    await db.delete(statuses).where(and(eq(statuses.id, id), eq(statuses.userId, me.id)));
+    const [deleted] = await db
+      .delete(statuses)
+      .where(and(eq(statuses.id, id), eq(statuses.userId, me.id)))
+      .returning({
+        id: statuses.id,
+        mediaUrl: statuses.mediaUrl,
+        content: statuses.content,
+      });
+    if (deleted) {
+      const files = extractUploadFilenamesFromStatus(deleted);
+      await deleteUnusedStatusUploadFiles(files);
+    }
     res.json({ ok: true });
   } catch (err) {
     console.error('DELETE status error:', err);
@@ -2611,6 +3915,10 @@ async function start() {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
+
+  setInterval(() => {
+    void dispatchDueScheduledMessages();
+  }, 15_000).unref();
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ChatHub server listening on http://0.0.0.0:${PORT}`);

@@ -16,6 +16,7 @@ import {
   Check,
 } from 'lucide-react';
 import { decryptDirectText, isE2eeMetadata } from '../lib/crypto';
+import { loadAllDrafts, onDraftsChange, type DraftMap } from '../lib/drafts';
 import { Avatar } from './Avatar';
 
 interface ChatListProps {
@@ -64,6 +65,11 @@ export const ChatList: React.FC<ChatListProps> = ({
   const [menuId, setMenuId] = useState<number | null>(null);
   const [folderMenuId, setFolderMenuId] = useState<number | null>(null);
   const [decryptedPreviews, setDecryptedPreviews] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<DraftMap>(() => loadAllDrafts());
+
+  useEffect(() => {
+    return onDraftsChange(() => setDrafts(loadAllDrafts()));
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -233,8 +239,17 @@ export const ChatList: React.FC<ChatListProps> = ({
                       conv.unreadCount > 0 ? 'text-zinc-200 font-medium' : 'text-[#8e908e]'
                     }`}
                   >
-                    {isLastE2ee && <Lock className="w-3 h-3 text-[#25d366] shrink-0 inline" />}
-                    <span className="truncate">{preview}</span>
+                    {drafts[String(conv.id)] ? (
+                      <>
+                        <span className="text-[#25d366] font-semibold shrink-0">Draft:</span>
+                        <span className="truncate text-zinc-300">{drafts[String(conv.id)]}</span>
+                      </>
+                    ) : (
+                      <>
+                        {isLastE2ee && <Lock className="w-3 h-3 text-[#25d366] shrink-0 inline" />}
+                        <span className="truncate">{preview}</span>
+                      </>
+                    )}
                   </p>
 
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -268,7 +283,7 @@ export const ChatList: React.FC<ChatListProps> = ({
               </button>
 
               {menuId === conv.id && (
-                <div className="anim-pop-in origin-top-right absolute right-0 top-9 z-40 w-48 rounded-2xl bg-[#1f201f] border border-white/[0.1] shadow-2xl py-1 overflow-hidden">
+                <div className="anim-pop-in liquid-glass-menu origin-top-right absolute right-0 top-9 z-40 w-48 rounded-2xl py-1 overflow-hidden">
                   {folderMenuId === conv.id ? (
                     <>
                       <div className="px-3.5 py-1.5 text-[11px] font-semibold text-zinc-400 border-b border-white/[0.06] flex items-center justify-between">
