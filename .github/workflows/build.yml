@@ -97,15 +97,18 @@ jobs:
         run: |
           LOGO="public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg"
           if [ -f "$LOGO" ]; then
+            if ! python3 -c "import PIL" 2>/dev/null; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil || python3 -m pip install --break-system-packages -q Pillow || true
+            fi
             python3 - <<'PYEOF'
-          import os, sys
+          import os
           try:
               from PIL import Image, ImageDraw
           except ImportError:
-              import subprocess
-              subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "Pillow"])
-              from PIL import Image, ImageDraw
+              print("Pillow not available — keeping default Android icons.")
+              raise SystemExit(0)
 
+          LANCZOS = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
           src = Image.open("public/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg").convert("RGBA")
           res_root = "android/app/src/main/res"
 
@@ -129,7 +132,7 @@ jobs:
           for folder, size in densities.items():
               out_dir = os.path.join(res_root, folder)
               os.makedirs(out_dir, exist_ok=True)
-              icon = sq.resize((size, size), Image.Resampling.LANCZOS)
+              icon = sq.resize((size, size), LANCZOS)
               icon.save(os.path.join(out_dir, "ic_launcher.png"))
               icon.save(os.path.join(out_dir, "ic_launcher_foreground.png"))
 
@@ -144,7 +147,7 @@ jobs:
           # Status-bar notification icon (drawable)
           notif_dir = os.path.join(res_root, "drawable")
           os.makedirs(notif_dir, exist_ok=True)
-          notif = sq.resize((96, 96), Image.Resampling.LANCZOS).convert("L")
+          notif = sq.resize((96, 96), LANCZOS).convert("L")
           notif_rgba = Image.new("RGBA", (96, 96), (255, 255, 255, 0))
           mask_n = Image.new("L", (96, 96), 0)
           ImageDraw.Draw(mask_n).ellipse((6, 6, 90, 90), fill=255)
