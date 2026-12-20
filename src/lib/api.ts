@@ -121,7 +121,7 @@ export const api = {
     const blob = await res.blob();
     const mime = res.headers.get('Content-Type') || blob.type || 'application/octet-stream';
     const rawName = res.headers.get('X-File-Name');
-    const fileName = rawName ? decodeURIComponent(rawName) : 'talkzone-media';
+    const fileName = rawName ? decodeURIComponent(rawName) : 'chathub-media';
     return { blob, mime, fileName };
   },
   async ackRelayMedia(mediaId: string): Promise<void> {

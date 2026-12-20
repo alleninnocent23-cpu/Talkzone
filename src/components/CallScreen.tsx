@@ -18,7 +18,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   const missedCount = callLogs.filter((c) => c.direction === 'missed').length;
 
   return (
-    <div className="relative z-10 flex flex-col h-full bg-transparent text-[#f4f5f4] overflow-hidden">
+    <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-transparent text-[#f4f5f4] overflow-hidden">
       <FadeHeaderScrim height={104} />
       <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 px-4 pt-5 pb-3 flex items-end justify-between">
         <div>
@@ -33,7 +33,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           type="button"
           onClick={onStartNewCall}
           aria-label="New call"
-          className="w-10 h-10 rounded-full bg-white hover:bg-zinc-100 text-[#0d0e0d] flex items-center justify-center shadow-lg transition-colors"
+          className="w-10 h-10 rounded-full bg-white hover:bg-zinc-100 active:scale-90 text-[#0d0e0d] flex items-center justify-center shadow-lg transition-all"
         >
           <Plus className="w-5 h-5 stroke-[2.2]" />
         </button>
@@ -53,7 +53,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             {callLogs.map((call, idx) => (
               <div
                 key={call.id}
-                className={`flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors ${
+                style={idx < 10 ? { animationDelay: `${idx * 24}ms` } : undefined}
+                className={`anim-row-in flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors ${
                   idx !== callLogs.length - 1 ? 'border-b border-white/[0.045]' : ''
                 }`}
               >

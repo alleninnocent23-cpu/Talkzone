@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Loader2,
+  Mail,
   MessageCircle,
   Phone,
   ShieldCheck,
@@ -11,7 +12,10 @@ import {
 } from 'lucide-react';
 import {
   createPhoneRecaptcha,
+  getFriendlyAuthError,
+  registerWithEmail,
   sendPhoneOtp,
+  signInWithEmail,
   type ConfirmationResult,
   type RecaptchaVerifier,
 } from '../lib/firebase';
@@ -24,10 +28,14 @@ interface AuthGateProps {
 
 export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) => {
   const [signingIn, setSigningIn] = useState(false);
-  const [mode, setMode] = useState<'main' | 'phone' | 'otp'>('main');
+  const [mode, setMode] = useState<'main' | 'email' | 'phone' | 'otp'>('main');
+  const [emailSignUp, setEmailSignUp] = useState(false);
+  const [nameInput, setNameInput] = useState('');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('+1');
   const [otpInput, setOtpInput] = useState('');
-  const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
@@ -42,7 +50,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
 
   const handleGoogleClick = async () => {
     setSigningIn(true);
-    setPhoneError(null);
+    setFormError(null);
     try {
       await onSignIn();
     } finally {
@@ -50,12 +58,42 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
     }
   };
 
+  const handleEmailAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    const email = emailInput.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setFormError('Enter a valid email address.');
+      return;
+    }
+    if (passwordInput.length < 6) {
+      setFormError('Password must be at least 6 characters.');
+      return;
+    }
+    if (emailSignUp && !nameInput.trim()) {
+      setFormError('Enter your display name.');
+      return;
+    }
+    setBusy(true);
+    try {
+      if (emailSignUp) {
+        await registerWithEmail(nameInput, email, passwordInput);
+      } else {
+        await signInWithEmail(email, passwordInput);
+      }
+    } catch (err) {
+      setFormError(getFriendlyAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSendOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    setPhoneError(null);
+    setFormError(null);
     const cleaned = phoneInput.replace(/[\s()-]/g, '');
     if (!/^\+[1-9]\d{6,14}$/.test(cleaned)) {
-      setPhoneError('Enter a valid international number (e.g. +14155550199).');
+      setFormError('Enter a valid international number (e.g. +14155550199).');
       return;
     }
 
@@ -75,7 +113,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
         err instanceof Error
           ? err.message
           : 'Could not send verification code. Ensure Phone Sign-In is enabled in Firebase Console.';
-      setPhoneError(msg);
+      setFormError(msg);
     } finally {
       setBusy(false);
     }
@@ -83,14 +121,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    setPhoneError(null);
+    setFormError(null);
     const code = otpInput.trim();
     if (!/^\d{6}$/.test(code)) {
-      setPhoneError('Enter the 6-digit SMS verification code.');
+      setFormError('Enter the 6-digit SMS verification code.');
       return;
     }
     if (!confirmationRef.current) {
-      setPhoneError('Verification session expired. Please request a new code.');
+      setFormError('Verification session expired. Please request a new code.');
       setMode('phone');
       return;
     }
@@ -98,7 +136,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
     try {
       await confirmationRef.current.confirm(code);
     } catch (err) {
-      setPhoneError(
+      setFormError(
         err instanceof Error ? err.message : 'Invalid verification code. Try again.'
       );
     } finally {
@@ -106,11 +144,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
     }
   };
 
-  const displayError = phoneError || error;
+  const displayError = formError || error;
 
   return (
     <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center p-0 md:py-6">
-      <div className="relative w-full md:max-w-[412px] h-[100dvh] md:h-[852px] bg-[#0c0d0c] md:rounded-[48px] overflow-hidden shadow-[0_32px_90px_rgba(0,0,0,0.85)] border-0 md:border-[7px] md:border-[#1c1d1c] flex flex-col justify-between px-7 py-12">
+      <div className="relative w-full md:max-w-[412px] h-[100dvh] md:h-[852px] bg-[#0c0d0c] md:rounded-[48px] overflow-hidden shadow-[0_32px_90px_rgba(0,0,0,0.85)] border-0 md:border-[7px] md:border-[#1c1d1c] flex flex-col justify-between px-7 py-10">
         <div
           className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-80 h-80 rounded-full opacity-25 blur-3xl"
           style={{ background: 'radial-gradient(circle, #22c55e 0%, transparent 70%)' }}
@@ -118,24 +156,24 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
 
         <div id="tz-recaptcha-container" />
 
-        <div className="relative z-10 flex flex-col items-center text-center pt-8">
+        <div className="relative z-10 flex flex-col items-center text-center pt-6">
           <img
             src={TALKZONE_LOGO_URL}
-            alt="TalkZone logo"
-            className="w-28 h-28 rounded-[28px] object-cover bg-black shadow-[0_18px_48px_rgba(34,197,94,0.28)] border border-white/[0.1]"
+            alt="ChatHub logo"
+            className="w-24 h-24 rounded-[26px] object-cover bg-black shadow-[0_18px_48px_rgba(34,197,94,0.28)] border border-white/[0.1]"
           />
-          <h1 className="text-[36px] font-semibold tracking-[-0.03em] text-white mt-6">
-            TalkZone
+          <h1 className="text-[34px] font-semibold tracking-[-0.03em] text-white mt-5">
+            ChatHub
           </h1>
-          <p className="text-[14px] text-zinc-400 mt-2 max-w-[280px] leading-relaxed">
+          <p className="text-[13.5px] text-zinc-400 mt-1.5 max-w-[280px] leading-relaxed">
             Real-time private chats, group communities, status updates, videos, and live calling.
           </p>
         </div>
 
-        <div className="relative z-10 space-y-4">
+        <div className="relative z-10 space-y-3">
           {mode === 'main' && (
             <>
-              <div className="rounded-[24px] bg-[#161716] border border-white/[0.06] p-4 space-y-3">
+              <div className="rounded-[24px] bg-[#161716] border border-white/[0.06] p-4 space-y-2.5">
                 <div className="flex items-center gap-3 text-[13px] text-zinc-200">
                   <MessageCircle className="w-4 h-4 text-[#25d366] shrink-0" />
                   <span>Real-time WebSocket messaging & receipts</span>
@@ -146,13 +184,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
                 </div>
                 <div className="flex items-center gap-3 text-[13px] text-zinc-200">
                   <ShieldCheck className="w-4 h-4 text-[#25d366] shrink-0" />
-                  <span>Google & Firebase Phone OTP authentication</span>
+                  <span>Google, Email & Phone OTP authentication</span>
                 </div>
               </div>
 
               {displayError && (
-                <div className="rounded-2xl bg-rose-500/10 border border-rose-500/25 px-4 py-2.5 text-[12.5px] text-rose-300 text-center">
-                  {displayError}
+                <div className="rounded-2xl bg-rose-500/10 border border-rose-500/25 px-4 py-2.5 text-[12.5px] text-rose-300 text-center space-y-2">
+                  <p>{displayError}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormError(null);
+                      setMode('email');
+                    }}
+                    className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-white/[0.1] hover:bg-white/[0.16] text-white text-[11.5px] font-medium"
+                  >
+                    Sign in with Email instead
+                  </button>
                 </div>
               )}
 
@@ -168,19 +216,127 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
                 {!loading && !signingIn && <ArrowRight className="w-4 h-4" />}
               </button>
 
-              <button
-                type="button"
-                disabled={loading || signingIn}
-                onClick={() => {
-                  setPhoneError(null);
-                  setMode('phone');
-                }}
-                className="w-full h-12 rounded-full bg-[#22c55e]/15 hover:bg-[#22c55e]/25 border border-[#25d366]/35 text-[#25d366] font-semibold text-[14.5px] flex items-center justify-center gap-2 transition-all disabled:opacity-60"
-              >
-                <Phone className="w-4 h-4" />
-                <span>Sign in with Phone Number</span>
-              </button>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={loading || signingIn}
+                  onClick={() => {
+                    setFormError(null);
+                    setMode('email');
+                  }}
+                  className="h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-white font-semibold text-[13.5px] flex items-center justify-center gap-1.5 transition-all disabled:opacity-60"
+                >
+                  <Mail className="w-4 h-4 text-[#25d366]" />
+                  <span>Email</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={loading || signingIn}
+                  onClick={() => {
+                    setFormError(null);
+                    setMode('phone');
+                  }}
+                  className="h-11 rounded-full bg-[#22c55e]/15 hover:bg-[#22c55e]/25 border border-[#25d366]/35 text-[#25d366] font-semibold text-[13.5px] flex items-center justify-center gap-1.5 transition-all disabled:opacity-60"
+                >
+                  <Phone className="w-4 h-4" />
+                  <span>Phone OTP</span>
+                </button>
+              </div>
             </>
+          )}
+
+          {mode === 'email' && (
+            <form onSubmit={handleEmailAuth} className="space-y-3 rounded-[24px] bg-[#161716] border border-white/[0.08] p-5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('main');
+                      setFormError(null);
+                    }}
+                    aria-label="Back"
+                    className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center text-white"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <h2 className="text-[16px] font-semibold text-white">
+                    {emailSignUp ? 'Create account' : 'Email sign in'}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEmailSignUp((s) => !s);
+                    setFormError(null);
+                  }}
+                  className="text-[12px] text-[#25d366] font-medium hover:underline"
+                >
+                  {emailSignUp ? 'Use existing' : 'Create new'}
+                </button>
+              </div>
+
+              {emailSignUp && (
+                <input
+                  type="text"
+                  value={nameInput}
+                  onChange={(e) => setNameInput(e.target.value)}
+                  placeholder="Display name"
+                  className="w-full h-11 px-4 rounded-2xl bg-white/[0.06] border border-white/[0.1] text-[14px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
+                />
+              )}
+
+              <input
+                type="email"
+                autoFocus
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                placeholder="you@example.com"
+                className="w-full h-11 px-4 rounded-2xl bg-white/[0.06] border border-white/[0.1] text-[14px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
+              />
+
+              <input
+                type="password"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="Password (min 6 chars)"
+                className="w-full h-11 px-4 rounded-2xl bg-white/[0.06] border border-white/[0.1] text-[14px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
+              />
+
+              {displayError && (
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-3 py-2 text-[12px] text-rose-300 space-y-1.5">
+                  <p>{displayError}</p>
+                  {!emailSignUp && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmailSignUp(true);
+                        setFormError(null);
+                      }}
+                      className="text-[11.5px] text-[#25d366] font-medium hover:underline"
+                    >
+                      New here? Create account with this email →
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full h-11 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[14px] flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                {busy
+                  ? emailSignUp
+                    ? 'Creating account…'
+                    : 'Signing in…'
+                  : emailSignUp
+                  ? 'Create account'
+                  : 'Sign in'}
+              </button>
+            </form>
           )}
 
           {mode === 'phone' && (
@@ -190,7 +346,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
                   type="button"
                   onClick={() => {
                     setMode('main');
-                    setPhoneError(null);
+                    setFormError(null);
                   }}
                   aria-label="Back"
                   className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center text-white"
@@ -241,7 +397,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
                   type="button"
                   onClick={() => {
                     setMode('phone');
-                    setPhoneError(null);
+                    setFormError(null);
                   }}
                   aria-label="Back"
                   className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center text-white"

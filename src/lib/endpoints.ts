@@ -1,6 +1,6 @@
 // Resolves API and WebSocket URLs for both the web app and the Capacitor Android APK.
 // In the browser, requests use the current origin.
-// In an Android APK build, set VITE_API_BASE_URL to your deployed TalkZone server URL.
+// In an Android APK build, set VITE_API_BASE_URL to your deployed ChatHub server URL.
 
 const configuredBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 

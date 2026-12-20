@@ -132,7 +132,10 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
   };
 
   return (
-    <div className="mx-3 mb-2 rounded-3xl bg-[#161716]/95 backdrop-blur-2xl border border-white/[0.12] p-3 shadow-2xl space-y-2.5">
+    <div
+      data-chat-popup="true"
+      className="mx-3 mb-2 rounded-3xl bg-[#161716]/95 backdrop-blur-2xl border border-white/[0.12] p-3 shadow-2xl space-y-2.5"
+    >
       {/* Header row with sections + create '+' button */}
       <div className="flex items-center gap-1.5">
         <div className="flex-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar">

@@ -43,15 +43,15 @@ export const BottomNav: React.FC<BottomNavProps> = ({
               onClick={() => setActiveTab(id)}
               aria-label={label}
               aria-current={isActive ? 'page' : undefined}
-              className={`relative h-12 rounded-full flex items-center justify-center transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366] ${
+              className={`relative h-12 rounded-full flex items-center justify-center transition-all duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366] ${
                 isActive
                   ? 'bg-white text-[#101110] px-4.5 gap-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.5)] font-semibold'
                   : 'w-12 bg-[#232423]/92 hover:bg-[#2d2f2d] text-zinc-200 border border-white/[0.08] backdrop-blur-2xl shadow-[0_6px_20px_rgba(0,0,0,0.4)]'
               }`}
             >
-              <Icon className={`w-[19px] h-[19px] shrink-0 ${isActive ? 'stroke-[2.2]' : 'stroke-[1.75]'}`} />
+              <Icon className={`w-[19px] h-[19px] shrink-0 transition-transform duration-200 ${isActive ? 'stroke-[2.2] scale-105' : 'stroke-[1.75]'}`} />
               {isActive && (
-                <span className="text-[13px] whitespace-nowrap tracking-[-0.01em]">
+                <span className="anim-pop-in text-[13px] whitespace-nowrap tracking-[-0.01em]">
                   {label}
                 </span>
               )}

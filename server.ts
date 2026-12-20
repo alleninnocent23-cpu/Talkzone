@@ -65,6 +65,29 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '16mb' }));
 
+// CORS support so downloaded Capacitor Android APK (https://localhost) and web origins can call /api/*
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-File-Name'
+  );
+  res.setHeader('Access-Control-Expose-Headers', 'X-File-Name, Content-Type');
+  if (req.method === 'OPTIONS') {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
+
 // Simple sliding-window rate limiter per IP
 const rateBuckets = new Map<string, number[]>();
 const rateLimit = (maxPerMinute: number) => {
@@ -176,7 +199,85 @@ async function resolveDbUser(req: AuthRequest) {
 
 // Health check
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'talkzone' });
+  res.json({ ok: true, service: 'chathub' });
+});
+
+// Ephemeral single-use mobile Google OAuth handoff store for Android APK Chrome Custom Tabs sign-in
+interface MobileAuthSession {
+  idToken?: string;
+  accessToken?: string;
+  createdAt: number;
+}
+const mobileAuthSessions = new Map<string, MobileAuthSession>();
+const MOBILE_SESSION_TTL_MS = 3 * 60 * 1000;
+
+const pruneMobileAuthSessions = () => {
+  const now = Date.now();
+  for (const [key, entry] of mobileAuthSessions.entries()) {
+    if (now - entry.createdAt > MOBILE_SESSION_TTL_MS) {
+      mobileAuthSessions.delete(key);
+    }
+  }
+};
+
+app.post('/api/auth/mobile-session', rateLimit(30), async (req, res) => {
+  try {
+    pruneMobileAuthSessions();
+    const body = req.body as {
+      sessionId?: string;
+      firebaseIdToken?: string;
+      googleIdToken?: string;
+      googleAccessToken?: string;
+    };
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const firebaseIdToken =
+      typeof body.firebaseIdToken === 'string' ? body.firebaseIdToken.trim() : '';
+    const googleIdToken =
+      typeof body.googleIdToken === 'string' ? body.googleIdToken.trim() : '';
+    const googleAccessToken =
+      typeof body.googleAccessToken === 'string' ? body.googleAccessToken.trim() : '';
+
+    if (!/^[a-zA-Z0-9_-]{12,80}$/.test(sessionId)) {
+      res.status(400).json({ error: 'Invalid mobile auth session ID' });
+      return;
+    }
+    if (!firebaseIdToken || (!googleIdToken && !googleAccessToken)) {
+      res.status(400).json({ error: 'Missing Google sign-in credential' });
+      return;
+    }
+
+    await adminAuth.verifyIdToken(firebaseIdToken);
+
+    mobileAuthSessions.set(sessionId, {
+      idToken: googleIdToken || undefined,
+      accessToken: googleAccessToken || undefined,
+      createdAt: Date.now(),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Mobile auth handoff store error:', err);
+    res.status(401).json({ error: 'Could not verify Google sign-in session' });
+  }
+});
+
+app.get('/api/auth/mobile-session/:sessionId', rateLimit(120), (req, res) => {
+  pruneMobileAuthSessions();
+  const sessionId = String(req.params.sessionId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{12,80}$/.test(sessionId)) {
+    res.status(400).json({ error: 'Invalid session ID' });
+    return;
+  }
+  const entry = mobileAuthSessions.get(sessionId);
+  if (!entry) {
+    res.json({ ready: false });
+    return;
+  }
+  mobileAuthSessions.delete(sessionId);
+  res.json({
+    ready: true,
+    idToken: entry.idToken || null,
+    accessToken: entry.accessToken || null,
+  });
 });
 
 // ------------------------------------------------------------
@@ -455,6 +556,8 @@ const MIME_EXT: Record<string, string> = {
   'audio/ogg': 'ogg',
   'audio/mpeg': 'mp3',
   'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
   'video/mp4': 'mp4',
   'video/webm': 'webm',
   'video/quicktime': 'mov',
@@ -473,12 +576,12 @@ app.post('/api/upload', requireAuth, rateLimit(30), async (req: AuthRequest, res
     res.status(400).json({ error: 'Invalid upload payload' });
     return;
   }
-  const match = parsed.data.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  const match = parsed.data.dataUrl.match(/^data:([^;,]+)(?:;[^,]+)*;base64,(.+)$/i);
   if (!match) {
     res.status(400).json({ error: 'Expected base64 data URL' });
     return;
   }
-  const mime = match[1].toLowerCase();
+  const mime = match[1].toLowerCase().trim();
   const ext = MIME_EXT[mime];
   if (!ext) {
     res.status(400).json({ error: 'Unsupported file type' });
@@ -1745,7 +1848,7 @@ app.get('/api/conversations/:id/export', requireAuth, async (req: AuthRequest, r
       res.status(403).json({ error: 'Not authorized' });
       return;
     }
-    res.setHeader('Content-Disposition', `attachment; filename="talkzone-chat-${convId}.json"`);
+    res.setHeader('Content-Disposition', `attachment; filename="chathub-chat-${convId}.json"`);
     res.json({ exportedAt: new Date().toISOString(), conversationId: convId, messages: list });
   } catch (err) {
     console.error('GET export error:', err);
@@ -2013,7 +2116,7 @@ app.post('/api/ai/assistant', requireAuth, rateLimit(25), async (req: AuthReques
       model: 'gemini-helium',
       input: fullInput,
       system_instruction:
-        'You are the helpful, concise in-app AI Assistant inside TalkZone, a modern messaging app. Respond clearly and helpfully in plain text.',
+        'You are the helpful, concise in-app AI Assistant inside ChatHub, a modern messaging app. Respond clearly and helpfully in plain text.',
       store: false,
     });
     res.json({ reply: interaction.output_text ?? 'Sorry, I could not generate a reply.' });
@@ -2058,7 +2161,7 @@ const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
 
 wss.on('connection', async (ws, req) => {
   let authedUserId: number | null = null;
-  let authedName = 'TalkZone User';
+  let authedName = 'ChatHub User';
 
   try {
     const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost:3000'}`);
@@ -2180,11 +2283,11 @@ async function start() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`TalkZone server listening on http://0.0.0.0:${PORT}`);
+    console.log(`ChatHub server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
 start().catch((err) => {
-  console.error('Failed to start TalkZone server:', err);
+  console.error('Failed to start ChatHub server:', err);
   process.exit(1);
 });

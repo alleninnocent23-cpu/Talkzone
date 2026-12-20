@@ -85,7 +85,7 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
   };
 
   return (
-    <div className="relative z-10 flex flex-col h-full bg-transparent text-[#f4f5f4] overflow-hidden">
+    <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-transparent text-[#f4f5f4] overflow-hidden">
       <FadeHeaderScrim height={104} />
       <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 px-4 pt-5 pb-3 flex items-end justify-between">
         <div>

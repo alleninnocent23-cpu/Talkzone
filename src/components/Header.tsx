@@ -48,39 +48,46 @@ export const HeroBackdrop: React.FC<HeroBackdropProps> = ({
   }, [profileAvatar]);
 
   const p = Math.min(1, Math.max(0, scrollProgress));
+  // Snappy ease-out curve so swiping up immediately shrinks the pic header fast
+  const fastP = 1 - Math.pow(1 - p, 2.35);
   const safeWidth = Math.max(300, containerWidth);
 
-  const clipTop = ICON_TOP * p * 0.85;
-  const clipLeft = COLLAPSED_AVATAR_LEFT * Math.pow(p, 1.35);
-  const clipRight = Math.max(0, safeWidth - (COLLAPSED_AVATAR_LEFT + ICON_SIZE)) * Math.pow(p, 1.35);
-  const clipBottom = Math.max(0, HERO_HEIGHT - (ICON_TOP + ICON_SIZE)) * Math.pow(p, 1.05);
-  const clipRadius = 48 * p;
+  const clipTop = ICON_TOP * fastP * 0.85;
+  const clipLeft = COLLAPSED_AVATAR_LEFT * Math.pow(fastP, 1.15);
+  const clipRight = Math.max(0, safeWidth - (COLLAPSED_AVATAR_LEFT + ICON_SIZE)) * Math.pow(fastP, 1.15);
+  const clipBottom = Math.max(0, HERO_HEIGHT - (ICON_TOP + ICON_SIZE)) * Math.pow(fastP, 0.92);
+  const clipRadius = 48 * fastP;
 
-  const imgScale = 1 - 0.14 * p;
-  const imgTranslateY = -28 * p;
-  const layerOpacity = Math.max(0, 1 - Math.max(0, (p - 0.42) / 0.48));
+  const imgScale = 1 - 0.22 * fastP;
+  const imgTranslateY = -36 * fastP;
+  const layerOpacity = Math.max(0, 1 - Math.max(0, (fastP - 0.32) / 0.44));
 
   return (
     <div
-      className="pointer-events-none absolute top-0 left-0 right-0 z-10 overflow-hidden"
+      className="pointer-events-none absolute top-0 left-0 right-0 z-10 overflow-hidden will-change-[clip-path,opacity]"
       style={{
         height: `${HERO_HEIGHT}px`,
         opacity: layerOpacity,
         clipPath:
-          p > 0.005
+          fastP > 0.004
             ? `inset(${clipTop}px ${clipRight}px ${clipBottom}px ${clipLeft}px round ${clipRadius}px)`
             : 'none',
         WebkitClipPath:
-          p > 0.005
+          fastP > 0.004
             ? `inset(${clipTop}px ${clipRight}px ${clipBottom}px ${clipLeft}px round ${clipRadius}px)`
             : 'none',
       }}
     >
+      {/* Pic header media with downward transparent fade */}
       <div
         className="w-full h-full will-change-transform"
         style={{
-          transformOrigin: '50% 24%',
+          transformOrigin: '50% 22%',
           transform: `translate3d(0, ${imgTranslateY}px, 0) scale(${imgScale})`,
+          maskImage:
+            'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.95) 36%, rgba(0,0,0,0.52) 68%, rgba(0,0,0,0.14) 88%, rgba(0,0,0,0) 100%)',
+          WebkitMaskImage:
+            'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.95) 36%, rgba(0,0,0,0.52) 68%, rgba(0,0,0,0.14) 88%, rgba(0,0,0,0) 100%)',
         }}
       >
         {imgFailed ? (
@@ -112,13 +119,13 @@ export const HeroBackdrop: React.FC<HeroBackdropProps> = ({
         )}
       </div>
 
-      {/* Measured gradient scrim fading portrait softly into dark obsidian or custom UI background */}
+      {/* Measured transparent fade scrim preserving crisp white headline contrast */}
       <div
         className="absolute inset-0"
         style={{
           background: hasCustomAppBg
-            ? 'linear-gradient(180deg, rgba(12,13,12,0.08) 0%, rgba(12,13,12,0.0) 35%, rgba(12,13,12,0.22) 65%, rgba(12,13,12,0.42) 88%, rgba(12,13,12,0.0) 100%)'
-            : 'linear-gradient(180deg, rgba(12,13,12,0.10) 0%, rgba(12,13,12,0.0) 30%, rgba(12,13,12,0.34) 58%, rgba(12,13,12,0.86) 84%, rgba(12,13,12,1) 100%)',
+            ? 'linear-gradient(180deg, rgba(12,13,12,0.06) 0%, rgba(12,13,12,0) 34%, rgba(12,13,12,0.28) 64%, rgba(12,13,12,0.12) 86%, rgba(12,13,12,0) 100%)'
+            : 'linear-gradient(180deg, rgba(12,13,12,0.08) 0%, rgba(12,13,12,0) 30%, rgba(12,13,12,0.34) 58%, rgba(12,13,12,0.44) 80%, rgba(12,13,12,0) 100%)',
         }}
       />
     </div>
@@ -183,33 +190,35 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
   }, [menuOpen]);
 
   const p = Math.min(1, Math.max(0, scrollProgress));
+  const fastP = 1 - Math.pow(1 - p, 2.25);
 
-  // Progress for circular avatar settling right beside the ··· button
-  const avatarT = Math.min(1, Math.max(0, (p - 0.28) / 0.58));
+  // Fast-settling circular avatar gliding right beside the ··· button
+  const avatarT = Math.min(1, Math.max(0, (fastP - 0.14) / 0.54));
   const easedAvatar = 1 - Math.pow(1 - avatarT, 3);
-  const avatarScale = 2.05 - 1.05 * easedAvatar;
-  const avatarTranslateX = 48 * (1 - easedAvatar);
-  const avatarTranslateY = 34 * (1 - easedAvatar);
-  const avatarOpacity = Math.min(1, Math.max(0, (p - 0.28) / 0.34));
+  const avatarScale = 1.95 - 0.95 * easedAvatar;
+  const avatarTranslateX = 40 * (1 - easedAvatar);
+  const avatarTranslateY = 28 * (1 - easedAvatar);
+  const avatarOpacity = Math.min(1, Math.max(0, (fastP - 0.14) / 0.28));
 
-  const barBackdropOpacity = Math.min(1, Math.max(0, (p - 0.42) / 0.38));
-  const compactTitleOpacity = Math.min(1, Math.max(0, (p - 0.68) / 0.28));
+  // Fast background scrim appearance on swipe-up
+  const barBackdropOpacity = Math.min(1, Math.pow(p, 0.62) * 1.45);
+  const compactTitleOpacity = Math.min(1, Math.max(0, (fastP - 0.48) / 0.34));
 
   return (
     <div
       className="pointer-events-none absolute top-0 left-0 right-0 z-30"
       style={{ height: `${BAR_HEIGHT}px` }}
     >
-      {/* Soft light transparent fade (no solid background or hard border) */}
+      {/* Fast transparent fade backdrop on swipe-up */}
       <div
-        className="pointer-events-none absolute top-0 left-0 right-0"
+        className="pointer-events-none absolute top-0 left-0 right-0 transition-opacity duration-100 ease-out"
         style={{
           height: '96px',
           opacity: barBackdropOpacity,
           background:
-            'linear-gradient(180deg, rgba(12,13,12,0.46) 0%, rgba(12,13,12,0.2) 52%, rgba(12,13,12,0) 100%)',
-          backdropFilter: 'blur(8px)',
-          WebkitBackdropFilter: 'blur(8px)',
+            'linear-gradient(180deg, rgba(12,13,12,0.52) 0%, rgba(12,13,12,0.24) 52%, rgba(12,13,12,0) 100%)',
+          backdropFilter: 'blur(10px)',
+          WebkitBackdropFilter: 'blur(10px)',
           maskImage:
             'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.45) 55%, rgba(0,0,0,0) 100%)',
           WebkitMaskImage:
@@ -222,14 +231,14 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
         type="button"
         onClick={onOpenProfile}
         aria-label="Open profile settings"
-        className="absolute rounded-full overflow-visible will-change-[transform,opacity] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
+        className="absolute rounded-full overflow-visible will-change-[transform,opacity] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
         style={{
           top: `${ICON_TOP}px`,
           left: `${COLLAPSED_AVATAR_LEFT}px`,
           width: `${ICON_SIZE}px`,
           height: `${ICON_SIZE}px`,
           opacity: avatarOpacity,
-          pointerEvents: p > 0.5 ? 'auto' : 'none',
+          pointerEvents: fastP > 0.38 ? 'auto' : 'none',
           transform: `translate3d(${avatarTranslateX}px, ${avatarTranslateY}px, 0) scale(${avatarScale})`,
         }}
       >
@@ -308,7 +317,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             type="button"
             onClick={() => setMenuOpen((prev) => !prev)}
             aria-label="More options"
-            className="w-10 h-10 rounded-full flex items-center justify-center transition-colors duration-200 backdrop-blur-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
+            className="w-10 h-10 rounded-full flex items-center justify-center transition-all duration-150 active:scale-90 backdrop-blur-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
             style={{
               backgroundColor:
                 p < 0.5
@@ -321,16 +330,16 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
           </button>
 
           {menuOpen && (
-            <div className="absolute left-0 top-12 w-60 rounded-2xl bg-[#191a19]/96 border border-white/[0.1] shadow-2xl backdrop-blur-2xl overflow-hidden py-1.5 z-50">
+            <div className="anim-pop-in origin-top-left absolute left-0 top-12 w-60 rounded-2xl bg-[#191a19]/96 border border-white/[0.1] shadow-2xl backdrop-blur-2xl overflow-hidden py-1.5 z-50">
               <div className="flex items-center gap-2.5 px-3.5 py-2.5 border-b border-white/[0.06]">
                 <img
                   src={TALKZONE_LOGO_URL}
-                  alt="TalkZone logo"
+                  alt="ChatHub logo"
                   className="w-8 h-8 rounded-lg object-cover bg-black shrink-0"
                 />
                 <div className="min-w-0">
                   <p className="text-[13px] font-semibold text-white truncate">
-                    TalkZone
+                    ChatHub
                   </p>
                   <p className="text-[11px] text-zinc-400 truncate">
                     {pushEnabled ? 'Push alerts on' : 'Push alerts off'}
@@ -389,7 +398,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
                 className="w-full flex items-center gap-3 px-3.5 py-2.5 text-[13px] text-zinc-100 hover:bg-white/[0.06] transition-colors text-left"
               >
                 <Info className="w-4 h-4 text-zinc-300 shrink-0" />
-                <span>About TalkZone & logo</span>
+                <span>About ChatHub & logo</span>
               </button>
             </div>
           )}
@@ -400,7 +409,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             type="button"
             onClick={onOpenCamera}
             aria-label="Open camera"
-            className="w-10 h-10 rounded-full flex items-center justify-center transition-colors duration-200 backdrop-blur-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
+            className="w-10 h-10 rounded-full flex items-center justify-center transition-all duration-150 active:scale-90 backdrop-blur-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
             style={{
               backgroundColor:
                 p < 0.5
@@ -416,7 +425,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             type="button"
             onClick={onNewChat}
             aria-label="New chat"
-            className="w-10 h-10 rounded-full bg-white hover:bg-zinc-100 active:scale-95 text-[#0e0f0e] flex items-center justify-center shadow-[0_6px_20px_rgba(0,0,0,0.3)] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
+            className="w-10 h-10 rounded-full bg-white hover:bg-zinc-100 active:scale-90 text-[#0e0f0e] flex items-center justify-center shadow-[0_6px_20px_rgba(0,0,0,0.3)] transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
           >
             <Plus className="w-5 h-5 stroke-[2.2]" />
           </button>

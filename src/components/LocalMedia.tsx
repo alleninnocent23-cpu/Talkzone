@@ -61,7 +61,7 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
           mediaId,
           fetched.blob,
           fetched.mime || mime || (mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
-          fetched.fileName || fileName || 'talkzone-media'
+          fetched.fileName || fileName || 'chathub-media'
         );
         // Tell server this phone has saved its copy so relay can wipe it immediately
         api.ackRelayMedia(mediaId).catch(() => {});
@@ -126,11 +126,11 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
             type="button"
             onClick={() => {
               if (localRef) {
-                downloadDeviceMedia(mediaId, fileName || 'talkzone-video.mp4');
+                downloadDeviceMedia(mediaId, fileName || 'chathub-video.mp4');
               } else {
                 const a = document.createElement('a');
                 a.href = resolvedUrl;
-                a.download = fileName || 'talkzone-video.mp4';
+                a.download = fileName || 'chathub-video.mp4';
                 a.click();
               }
             }}
@@ -163,7 +163,7 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => downloadDeviceMedia(mediaId, fileName || 'talkzone-photo.jpg')}
+            onClick={() => downloadDeviceMedia(mediaId, fileName || 'chathub-photo.jpg')}
             className="inline-flex items-center gap-1 hover:text-white"
           >
             <Download className="w-2.5 h-2.5" /> Save

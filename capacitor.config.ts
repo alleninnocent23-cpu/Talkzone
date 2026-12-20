@@ -1,8 +1,8 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
-  appId: 'com.talkzone.app',
-  appName: 'TalkZone',
+  appId: 'com.chathub.app',
+  appName: 'ChatHub',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

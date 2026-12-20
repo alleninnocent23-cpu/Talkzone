@@ -1,4 +1,4 @@
-// Shared static brand & fallback portrait assets for TalkZone.
+// Shared static brand & fallback portrait assets for ChatHub.
 // No mock chats, users, or call logs live here.
 
 export const TALKZONE_LOGO_URL = '/assets/aistudio/IMG-20261219-WA7237_0c015d03.jpg';

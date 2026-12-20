@@ -51,7 +51,7 @@ export const ChatList: React.FC<ChatListProps> = ({
   onAvatarClick,
   onAction,
   emptyTitle = 'No chats yet',
-  emptyHint = 'Tap + above to find someone on TalkZone or start a group.',
+  emptyHint = 'Tap + above to find someone on ChatHub or start a group.',
 }) => {
   const [menuId, setMenuId] = useState<number | null>(null);
 
@@ -102,7 +102,8 @@ export const ChatList: React.FC<ChatListProps> = ({
         return (
           <div
             key={conv.id}
-            className={`relative group flex items-center gap-3.5 px-4 py-3.5 hover:bg-white/[0.045] active:bg-white/[0.07] transition-colors ${
+            style={idx < 10 ? { animationDelay: `${idx * 24}ms` } : undefined}
+            className={`anim-row-in relative group flex items-center gap-3.5 px-4 py-3.5 hover:bg-white/[0.045] active:bg-white/[0.07] active:scale-[0.99] transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] ${
               idx !== conversations.length - 1 ? 'border-b border-white/[0.045]' : ''
             } ${idx === 0 ? 'rounded-t-[28px]' : ''} ${
               idx === conversations.length - 1 ? 'rounded-b-[28px]' : ''
@@ -201,7 +202,7 @@ export const ChatList: React.FC<ChatListProps> = ({
               </button>
 
               {menuId === conv.id && (
-                <div className="absolute right-0 top-9 z-40 w-44 rounded-2xl bg-[#1f201f] border border-white/[0.1] shadow-2xl py-1 overflow-hidden">
+                <div className="anim-pop-in origin-top-right absolute right-0 top-9 z-40 w-44 rounded-2xl bg-[#1f201f] border border-white/[0.1] shadow-2xl py-1 overflow-hidden">
                   <button
                     type="button"
                     onClick={() => {

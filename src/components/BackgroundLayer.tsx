@@ -69,7 +69,8 @@ export const BackgroundLayer: React.FC<BackgroundLayerProps> = ({
 
   return (
     <div
-      className={`pointer-events-none absolute inset-0 overflow-hidden z-0 ${className}`}
+      key={`${config.mediaId}-${config.mediaType}`}
+      className={`anim-bg-fast pointer-events-none absolute inset-0 overflow-hidden z-0 transform-gpu ${className}`}
       aria-hidden="true"
     >
       {config.mediaType === 'video' ? (
@@ -91,12 +92,13 @@ export const BackgroundLayer: React.FC<BackgroundLayerProps> = ({
           key={url}
           src={url}
           alt=""
+          decoding="async"
           onError={() => setFailed(true)}
           className="w-full h-full object-cover"
         />
       )}
       <div
-        className="absolute inset-0"
+        className="absolute inset-0 transition-colors duration-200"
         style={{ backgroundColor: `rgba(12, 13, 12, ${config.dim})` }}
       />
     </div>

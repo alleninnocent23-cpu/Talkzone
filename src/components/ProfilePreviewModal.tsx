@@ -26,16 +26,16 @@ export const ProfilePreviewModal: React.FC<ProfilePreviewModalProps> = ({
   const subtitle =
     conversation.otherUser?.bio ||
     conversation.description ||
-    (isOnline ? 'Online now' : conversation.type === 'group' ? `${conversation.memberCount} members` : 'TalkZone contact');
+    (isOnline ? 'Online now' : conversation.type === 'group' ? `${conversation.memberCount} members` : 'ChatHub contact');
 
   return (
     <div
-      className="fixed inset-0 z-[80] bg-black/55 backdrop-blur-sm flex items-center justify-center p-6"
+      className="anim-backdrop-fade fixed inset-0 z-[80] bg-black/55 backdrop-blur-sm flex items-center justify-center p-6"
       onClick={onClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[270px] rounded-[28px] bg-[#161816]/95 border border-white/[0.12] backdrop-blur-2xl shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden"
+        className="anim-modal-pop w-full max-w-[270px] rounded-[28px] bg-[#161816]/95 border border-white/[0.12] backdrop-blur-2xl shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden"
       >
         <div className="relative flex flex-col items-center pt-5 pb-4 px-4 text-center">
           <button

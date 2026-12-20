@@ -149,10 +149,10 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   };
 
   const handleShare = async () => {
-    const text = `Connect with ${me.displayName} on TalkZone${me.username ? ` (@${me.username})` : ''}`;
+    const text = `Connect with ${me.displayName} on ChatHub${me.username ? ` (@${me.username})` : ''}`;
     if (navigator.share) {
       try {
-        await navigator.share({ title: 'TalkZone Profile', text });
+        await navigator.share({ title: 'ChatHub Profile', text });
         return;
       } catch {
         // User cancelled share
@@ -167,7 +167,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   };
 
   return (
-    <div className="relative z-10 flex flex-col h-full bg-transparent text-white overflow-hidden">
+    <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-transparent text-white overflow-hidden">
       <FadeHeaderScrim height={84} />
       <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 pt-4 pb-3">
         <div className="flex items-center gap-3">
@@ -407,7 +407,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 onChange={(e) => setBio(e.target.value)}
                 maxLength={200}
                 rows={3}
-                placeholder="Hey there! I am using TalkZone."
+                placeholder="Hey there! I am using ChatHub."
                 className="w-full p-3.5 rounded-2xl bg-white/[0.05] border border-white/[0.08] text-[14px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]/60 resize-none"
               />
             </div>

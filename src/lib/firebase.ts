@@ -1,21 +1,285 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
+  createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   RecaptchaVerifier,
+  reauthenticateWithPopup,
+  signInWithCredential,
+  signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
+  updateProfile,
   type ConfirmationResult,
+  type UserCredential,
 } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
+import { Browser } from '@capacitor/browser';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { resolveApiUrl } from './endpoints';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
+googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+export const GOOGLE_OAUTH_CLIENT_ID = firebaseConfig.oAuthClientId || '';
 
-export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
+export function getFriendlyAuthError(err: unknown): string {
+  const code = (err as { code?: string } | null)?.code || '';
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Sign-in window closed before finishing. Try again or use Email below.';
+    case 'auth/popup-blocked':
+      return 'Pop-up was blocked by the browser. Trying redirect or use Email below.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized for Google OAuth yet. Use Email or Phone sign-in below.';
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method is not enabled in Firebase Console yet.';
+    case 'auth/user-not-found':
+    case 'auth/invalid-credential':
+      return 'No matching account or wrong password. Try creating a new account or check your password.';
+    case 'auth/email-already-in-use':
+      return 'An account already exists for that email. Switch to Sign in instead.';
+    case 'auth/network-request-failed':
+      return 'Network error while signing in. Check your connection and try again.';
+    default:
+      return err instanceof Error ? err.message : 'Sign-in failed. Please try again.';
+  }
+}
+
+export function isNativeMobileApp(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+function createMobileSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/[^a-zA-Z0-9_-]/g, '');
+  }
+  return `mob_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+async function signInWithGoogleNative(): Promise<UserCredential> {
+  const sessionId = createMobileSessionId();
+  const handoffPageUrl = resolveApiUrl(`/?mobileAuth=${encodeURIComponent(sessionId)}`);
+  if (!/^https?:\/\//i.test(handoffPageUrl)) {
+    throw new Error(
+      'Mobile Google sign-in requires a configured HTTPS backend URL (VITE_API_BASE_URL).'
+    );
+  }
+
+  const pollUrl = resolveApiUrl(`/api/auth/mobile-session/${encodeURIComponent(sessionId)}`);
+
+  return new Promise<UserCredential>((resolve, reject) => {
+    let settled = false;
+    let pollTimer: number | null = null;
+    let timeoutTimer: number | null = null;
+    let urlHandle: { remove: () => Promise<void> } | null = null;
+    let finishedHandle: { remove: () => Promise<void> } | null = null;
+
+    const cleanup = () => {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      urlHandle?.remove().catch(() => {});
+      finishedHandle?.remove().catch(() => {});
+      Browser.close().catch(() => {});
+    };
+
+    const checkSession = async (): Promise<boolean> => {
+      if (settled) return true;
+      try {
+        const res = await fetch(pollUrl);
+        if (!res.ok) return false;
+        const data = (await res.json()) as {
+          ready?: boolean;
+          idToken?: string | null;
+          accessToken?: string | null;
+        };
+        if (data.ready && (data.idToken || data.accessToken)) {
+          settled = true;
+          cleanup();
+          const cred = GoogleAuthProvider.credential(
+            data.idToken || null,
+            data.accessToken || null
+          );
+          const userCred = await signInWithCredential(auth, cred);
+          resolve(userCred);
+          return true;
+        }
+      } catch {
+        // Keep polling on transient network hiccups while Chrome tab is open
+      }
+      return false;
+    };
+
+    timeoutTimer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Google sign-in timed out. Please try again.'));
+    }, 3 * 60 * 1000);
+
+    CapApp.addListener('appUrlOpen', async (event) => {
+      if (settled) return;
+      if (event.url && event.url.startsWith('com.chathub.app://auth')) {
+        await checkSession();
+      }
+    })
+      .then((h) => {
+        urlHandle = h;
+      })
+      .catch(() => {});
+
+    Browser.addListener('browserFinished', async () => {
+      if (settled) return;
+      // Retry twice with generous grace delay in case network handoff is finishing
+      for (const waitMs of [0, 900, 1400]) {
+        if (waitMs > 0) {
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+        if (settled) return;
+        const ok = await checkSession();
+        if (ok || settled) return;
+      }
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error('Google sign-in was cancelled. You can retry or use Email below.'));
+      }
+    })
+      .then((h) => {
+        finishedHandle = h;
+      })
+      .catch(() => {});
+
+    pollTimer = window.setInterval(() => {
+      checkSession();
+    }, 1000);
+
+    Browser.open({ url: handoffPageUrl }).catch((err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error('Could not open browser for Google sign-in.'));
+    });
+  });
+}
+
+export async function completeMobileGoogleHandoff(
+  sessionId: string,
+  result: UserCredential
+): Promise<void> {
+  let activeResult = result;
+  let credential = GoogleAuthProvider.credentialFromResult(activeResult);
+  if (!credential?.idToken && !credential?.accessToken && activeResult.user) {
+    try {
+      activeResult = await reauthenticateWithPopup(activeResult.user, googleAuthProvider);
+      credential = GoogleAuthProvider.credentialFromResult(activeResult);
+    } catch {
+      // ignore fallback error
+    }
+  }
+  const firebaseIdToken = await activeResult.user.getIdToken();
+  const res = await fetch(resolveApiUrl('/api/auth/mobile-session'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId,
+      firebaseIdToken,
+      googleIdToken: credential?.idToken || '',
+      googleAccessToken: credential?.accessToken || '',
+    }),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || 'Could not hand off Google sign-in to ChatHub app.');
+  }
+}
+
+export async function completeMobileGoogleIdTokenHandoff(
+  sessionId: string,
+  googleIdToken: string
+): Promise<void> {
+  const cred = GoogleAuthProvider.credential(googleIdToken);
+  const userCred = await signInWithCredential(auth, cred);
+  const firebaseIdToken = await userCred.user.getIdToken();
+  const res = await fetch(resolveApiUrl('/api/auth/mobile-session'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId,
+      firebaseIdToken,
+      googleIdToken,
+      googleAccessToken: '',
+    }),
+  });
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(data.error || 'Could not hand off Google sign-in to ChatHub app.');
+  }
+}
+
+export const signInWithGoogle = async (): Promise<UserCredential | null> => {
+  if (isNativeMobileApp()) {
+    return signInWithGoogleNative();
+  }
+  try {
+    return await signInWithPopup(auth, googleAuthProvider);
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code || '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleAuthProvider);
+      return null;
+    }
+    throw err;
+  }
+};
+
+export async function checkRedirectSignInResult(): Promise<UserCredential | null> {
+  try {
+    return await getRedirectResult(auth);
+  } catch {
+    return null;
+  }
+}
+
+export async function signInWithEmail(
+  email: string,
+  password: string
+): Promise<UserCredential> {
+  return signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function registerWithEmail(
+  displayName: string,
+  email: string,
+  password: string
+): Promise<UserCredential> {
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const cleanName = displayName.trim();
+  if (cleanName) {
+    await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+  }
+  return cred;
+}
+
 export const logOut = () => signOut(auth);
 
 export function createPhoneRecaptcha(containerId: string): RecaptchaVerifier {

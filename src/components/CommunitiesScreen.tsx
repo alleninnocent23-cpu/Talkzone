@@ -83,7 +83,7 @@ export const CommunitiesScreen: React.FC<CommunitiesScreenProps> = ({
   };
 
   return (
-    <div className="relative z-10 flex flex-col h-full bg-transparent text-white overflow-hidden">
+    <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-transparent text-white overflow-hidden">
       <FadeHeaderScrim height={100} />
       <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 pt-5 pb-3">
         <div>

@@ -1,6 +1,6 @@
 {
-  "name": "TalkZone",
-  "short_name": "TalkZone",
+  "name": "ChatHub",
+  "short_name": "ChatHub",
   "description": "Real-time messaging, groups, communities, status updates, and live calling.",
   "start_url": "/",
   "display": "standalone",

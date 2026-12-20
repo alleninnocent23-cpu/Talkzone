@@ -73,7 +73,7 @@ export async function saveDeviceMedia(
     mediaId,
     blob,
     mime: mime || blob.type || 'application/octet-stream',
-    fileName: fileName || 'talkzone-media',
+    fileName: fileName || 'chathub-media',
     size: blob.size,
     savedAt: Date.now(),
   };
@@ -120,7 +120,7 @@ export async function getDeviceMediaUrl(mediaId: string): Promise<string | null>
 
 export async function downloadDeviceMedia(
   mediaId: string,
-  fallbackName = 'talkzone-media'
+  fallbackName = 'chathub-media'
 ): Promise<boolean> {
   const record = await getDeviceMedia(mediaId);
   if (!record) return false;

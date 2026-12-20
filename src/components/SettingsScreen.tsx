@@ -18,6 +18,8 @@ import {
   Lock,
   Info,
   HardDrive,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { DbUser, PublicUser, SessionEntry, PrivacyLevel } from '../types';
 import { api, compressImageFile } from '../lib/api';
@@ -33,6 +35,7 @@ import {
 import {
   loadAppBackground,
   saveAppBackground,
+  saveGlobalChatBackground,
   type CustomBackgroundConfig,
 } from '../lib/appearance';
 import { logOut } from '../lib/firebase';
@@ -40,6 +43,11 @@ import {
   getOrCreateIdentityKeyPair,
   regenerateIdentityKeyPair,
 } from '../lib/crypto';
+import {
+  isChatSoundsEnabled,
+  playChatSound,
+  setChatSoundsEnabled,
+} from '../lib/chatSounds';
 import { TALKZONE_LOGO_URL } from '../data';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
@@ -73,6 +81,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [deviceUsage, setDeviceUsage] = useState({ count: 0, totalBytes: 0 });
+  const [chatSoundsOn, setChatSoundsOn] = useState(() => isChatSoundsEnabled());
   const [appBg, setAppBg] = useState<CustomBackgroundConfig | null>(() => loadAppBackground());
   const appBgFileRef = useRef<HTMLInputElement>(null);
 
@@ -166,7 +175,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const privacyChoices: PrivacyLevel[] = ['everyone', 'contacts', 'nobody'];
 
   return (
-    <div className="relative z-10 flex flex-col h-full bg-transparent text-white overflow-hidden">
+    <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-transparent text-white overflow-hidden">
       <FadeHeaderScrim height={88} />
       <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 px-4 pt-5 pb-3">
         <h1 className="text-[28px] font-semibold tracking-tight leading-none drop-shadow-[0_2px_10px_rgba(0,0,0,0.45)]">
@@ -238,6 +247,41 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <ChevronRight className="w-4 h-4 text-zinc-500" />
           </button>
 
+          <div className="flex items-center justify-between px-4 py-3.5">
+            <div className="flex items-center gap-3">
+              {chatSoundsOn ? (
+                <Volume2 className="w-4.5 h-4.5 text-[#25d366]" />
+              ) : (
+                <VolumeX className="w-4.5 h-4.5 text-zinc-400" />
+              )}
+              <div>
+                <p className="text-[14px] font-medium">Chat sounds</p>
+                <p className="text-[11.5px] text-zinc-400">
+                  Bubble sent, typing & emoji popup sounds
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !chatSoundsOn;
+                setChatSoundsOn(next);
+                setChatSoundsEnabled(next);
+                if (next) playChatSound('send', true);
+                onNotify(next ? 'Chat sounds enabled' : 'Chat sounds muted');
+              }}
+              className={`w-11 h-6 rounded-full transition-colors relative ${
+                chatSoundsOn ? 'bg-[#25d366]' : 'bg-zinc-700'
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${
+                  chatSoundsOn ? 'left-5.5' : 'left-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={handleToggleTheme}
@@ -294,6 +338,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     dim: appBg?.dim ?? 0.4,
                   };
                   saveAppBackground(cfg);
+                  saveGlobalChatBackground(cfg);
                   setAppBg(cfg);
                   getDeviceStorageUsage().then(setDeviceUsage).catch(() => {});
                   onNotify(isVid ? 'Video UI background applied' : 'Photo UI background applied');
@@ -318,8 +363,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   type="button"
                   onClick={() => {
                     saveAppBackground(null);
+                    saveGlobalChatBackground(null);
                     setAppBg(null);
-                    onNotify('UI background reset');
+                    onNotify('Background reset for app and all chats');
                   }}
                   className="text-[12px] text-rose-400 shrink-0"
                 >
@@ -335,6 +381,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             >
               Choose photo or video
             </button>
+            <p className="text-[11px] text-zinc-500">
+              Applies to the app backdrop and as default background for all chats.
+            </p>
 
             {appBg && (
               <label className="block text-[11.5px] text-zinc-400">
@@ -593,11 +642,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           >
             <img
               src={TALKZONE_LOGO_URL}
-              alt="TalkZone"
+              alt="ChatHub"
               className="w-9 h-9 rounded-xl object-cover bg-black shrink-0"
             />
             <div className="flex-1 min-w-0">
-              <p className="text-[14px] font-medium">TalkZone logo & design</p>
+              <p className="text-[14px] font-medium">ChatHub logo & design</p>
               <p className="text-[11.5px] text-zinc-400">View app identity & brand assets</p>
             </div>
             <ChevronRight className="w-4 h-4 text-zinc-500" />
@@ -631,7 +680,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           ) : (
             <div className="rounded-2xl bg-red-500/10 border border-red-500/25 p-3.5 text-center space-y-2.5">
               <p className="text-[12.5px] text-red-200">
-                Permanently delete your TalkZone account and messages?
+                Permanently delete your ChatHub account and messages?
               </p>
               <div className="flex gap-2">
                 <button

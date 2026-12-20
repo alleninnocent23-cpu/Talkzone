@@ -60,6 +60,7 @@ import {
   type CustomBackgroundConfig,
 } from '../lib/appearance';
 import { stickerHasSound, type StickerItem } from '../lib/stickers';
+import { playChatSound } from '../lib/chatSounds';
 import { getDemoAutoReply, DEMO_PEER_ID } from '../lib/demoChat';
 import { Avatar } from './Avatar';
 import { LocalMedia } from './LocalMedia';
@@ -69,6 +70,46 @@ import { StickerPicker } from './StickerPicker';
 import { StickerCreatorModal } from './StickerCreatorModal';
 import { StickerMessage } from './StickerMessage';
 import { MessageGestureWrapper } from './MessageGestureWrapper';
+import {
+  VoiceMessagePlayer,
+  buildWordTimings,
+  normalizeWaveform,
+  type VoiceWordTiming,
+} from './VoiceMessagePlayer';
+
+interface BrowserSpeechRecognitionAlternative {
+  transcript?: string;
+}
+
+interface BrowserSpeechRecognitionResult {
+  isFinal: boolean;
+  0?: BrowserSpeechRecognitionAlternative;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  resultIndex: number;
+  results: ArrayLike<BrowserSpeechRecognitionResult>;
+}
+
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+interface PendingVoiceDraft {
+  blob: Blob;
+  url: string;
+  mime: string;
+  durationSec: number;
+  waveform: number[];
+  transcript: string;
+  wordTimings: VoiceWordTiming[];
+}
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '🎉'];
 const WALLPAPERS: Array<{ id: string; label: string; className: string }> = [
@@ -197,6 +238,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [translatingId, setTranslatingId] = useState<number | null>(null);
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
+  const [liveVoiceBars, setLiveVoiceBars] = useState<number[]>(() => Array(24).fill(0.18));
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [slideCancelDx, setSlideCancelDx] = useState(0);
+  const [pendingVoice, setPendingVoice] = useState<PendingVoiceDraft | null>(null);
   const [wallpaper, setWallpaper] = useState(() => {
     try {
       return localStorage.getItem(`tz_wp_${conversation.id}`) || 'obsidian';
@@ -214,6 +259,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const prevScrollHeightRef = useRef<number | null>(null);
   const prevFirstMsgIdRef = useRef<number | null>(null);
   const prevLastMsgIdRef = useRef<number | null>(null);
@@ -224,9 +270,89 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<BlobPart[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const micHoldTimerRef = useRef<number | null>(null);
+  const micHoldingRef = useRef(false);
+  const micStartXRef = useRef(0);
+  const recordCancelledRef = useRef(false);
+  const recordStartMsRef = useRef(0);
+  const recAudioCtxRef = useRef<AudioContext | null>(null);
+  const recRafRef = useRef<number | null>(null);
+  const recordedPeaksRef = useRef<number[]>([]);
+  const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
+  const liveTranscriptRef = useRef('');
+  const wordTimingsRef = useRef<VoiceWordTiming[]>([]);
+  const pendingVoiceUrlRef = useRef<string | null>(null);
   const typingTimerRef = useRef<number | null>(null);
   const demoReplyTimerRef = useRef<number | null>(null);
   const isTypingRef = useRef(false);
+  const seenMsgIdsRef = useRef<Set<number> | null>(null);
+  const prevTypingCountRef = useRef(0);
+
+  const setBodyText = (val: string) => {
+    setText(val);
+    if (!val && textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+    }
+  };
+
+  // Dismiss any open popup / tray immediately when tapping anything outside it
+  useEffect(() => {
+    if (
+      activeEmojiMsg === null &&
+      activeMsgMenu === null &&
+      !showAttach &&
+      !showEmoji &&
+      !showStickers
+    ) {
+      return;
+    }
+    const onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-chat-popup="true"]')) return;
+      setActiveEmojiMsg(null);
+      setActiveMsgMenu(null);
+      setShowAttach(false);
+      setShowEmoji(false);
+      setShowStickers(false);
+    };
+    document.addEventListener('pointerdown', onDocPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onDocPointerDown, true);
+  }, [activeEmojiMsg, activeMsgMenu, showAttach, showEmoji, showStickers]);
+
+  // Reset message-sound tracking when switching chats
+  useEffect(() => {
+    seenMsgIdsRef.current = null;
+    prevTypingCountRef.current = 0;
+  }, [conversation.id]);
+
+  // Play incoming bubble sound when a new peer message arrives in the active chat
+  useEffect(() => {
+    if (seenMsgIdsRef.current === null) {
+      seenMsgIdsRef.current = new Set(messages.map((m) => m.id));
+      return;
+    }
+    let receivedNewPeerMsg = false;
+    for (const m of messages) {
+      if (!seenMsgIdsRef.current.has(m.id)) {
+        seenMsgIdsRef.current.add(m.id);
+        if (m.senderId !== me.id && m.type !== 'system') {
+          receivedNewPeerMsg = true;
+        }
+      }
+    }
+    if (receivedNewPeerMsg && !conversation.isMuted) {
+      playChatSound('receive');
+    }
+  }, [messages, me.id, conversation.isMuted]);
+
+  // Play gentle peer typing blip when the contact starts typing
+  useEffect(() => {
+    const count = typingUsers.length;
+    if (prevTypingCountRef.current === 0 && count > 0 && !conversation.isMuted) {
+      playChatSound('peerTyping');
+    }
+    prevTypingCountRef.current = count;
+  }, [typingUsers.length, conversation.isMuted]);
 
   const isGroupLike =
     conversation.type === 'group' ||
@@ -258,9 +384,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     return () => {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (micHoldTimerRef.current) clearTimeout(micHoldTimerRef.current);
+      if (recRafRef.current) cancelAnimationFrame(recRafRef.current);
       if (demoReplyTimerRef.current) clearTimeout(demoReplyTimerRef.current);
       onDemoTyping?.(false);
       mediaRecRef.current?.stream.getTracks().forEach((t) => t.stop());
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      try {
+        recAudioCtxRef.current?.close();
+      } catch {
+        // ignore
+      }
+      if (pendingVoiceUrlRef.current) {
+        URL.revokeObjectURL(pendingVoiceUrlRef.current);
+        pendingVoiceUrlRef.current = null;
+      }
     };
   }, [draftKey, onDemoTyping]);
 
@@ -405,7 +547,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           )
         );
         setEditingMsg(null);
-        setText('');
+        setBodyText('');
+        playChatSound('send');
         onNotify('Message edited');
         return;
       }
@@ -418,7 +561,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           )
         );
         setEditingMsg(null);
-        setText('');
+        setBodyText('');
+        playChatSound('send');
         onNotify('Message edited');
       } catch (err) {
         onNotify(err instanceof Error ? err.message : 'Could not edit message');
@@ -456,9 +600,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       status: 'pending',
     };
 
-    setText('');
+    setBodyText('');
     setReplyTo(null);
     setShowEmoji(false);
+    playChatSound('send');
     isTypingRef.current = false;
     if (!isDemo) {
       wsSend({ type: 'typing:stop', conversationId: conversation.id });
@@ -593,6 +738,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         },
       ]);
       setReplyTo(null);
+      playChatSound('send');
       return;
     }
 
@@ -624,6 +770,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         metadata,
       });
       setReplyTo(null);
+      playChatSound('send');
       onMessagesChange((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not send sticker');
@@ -673,6 +820,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             status: 'read',
           },
         ]);
+        playChatSound('send');
         return;
       }
       const relayed = await api.uploadRelayMedia({
@@ -689,6 +837,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         mediaMime: relayed.mime,
         metadata: { localMedia: true, mediaId, size: relayed.size },
       });
+      playChatSound('send');
       onMessagesChange((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Image send failed');
@@ -744,6 +893,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               status: 'read',
             },
           ]);
+          playChatSound('send');
           return;
         }
         const relayed = await api.uploadRelayMedia({
@@ -760,6 +910,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           mediaMime: relayed.mime,
           metadata: { localMedia: true, mediaId, size: relayed.size },
         });
+        playChatSound('send');
         onMessagesChange((prev) =>
           prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
         );
@@ -794,6 +945,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             status: 'read',
           },
         ]);
+        playChatSound('send');
       } else {
         const uploaded = await api.uploadDataUrl(dataUrl, file.name);
         const msgType = file.type.startsWith('audio/') ? 'audio' : 'file';
@@ -804,6 +956,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           mediaName: uploaded.fileName,
           mediaMime: uploaded.mime,
         });
+        playChatSound('send');
         onMessagesChange((prev) =>
           prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
         );
@@ -816,6 +969,53 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
+  const cleanupRecordingTools = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (recRafRef.current) {
+      cancelAnimationFrame(recRafRef.current);
+      recRafRef.current = null;
+    }
+    try {
+      speechRecRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    speechRecRef.current = null;
+    try {
+      recAudioCtxRef.current?.close();
+    } catch {
+      // ignore
+    }
+    recAudioCtxRef.current = null;
+    setLiveVoiceBars(Array(24).fill(0.18));
+  };
+
+  const stopVoiceNote = (cancel = false) => {
+    recordCancelledRef.current = cancel;
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    const rec = mediaRecRef.current;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        cleanupRecordingTools();
+      }
+    } else {
+      cleanupRecordingTools();
+    }
+    if (!cancel) {
+      playChatSound('recordStop');
+    }
+    setRecording(false);
+    setSlideCancelDx(0);
+  };
+
   const startVoiceNote = async () => {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       onNotify('Voice recording is not supported in this browser.');
@@ -823,90 +1023,319 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const rec = new MediaRecorder(stream);
+      if (!micHoldingRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      // Play signature Ding chime right before recording begins
+      playChatSound('recordDing', true);
+      await new Promise((r) => setTimeout(r, 190));
+
+      if (!micHoldingRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+      const chosenMime = preferredMimes.find(
+        (m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m)
+      );
+      const rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+
       audioChunksRef.current = [];
+      recordedPeaksRef.current = [];
+      liveTranscriptRef.current = '';
+      wordTimingsRef.current = [];
+      setLiveTranscript('');
+      recordCancelledRef.current = false;
+      recordStartMsRef.current = Date.now();
+
       rec.ondataavailable = (ev) => {
         if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
       };
-      rec.onstop = async () => {
+
+      rec.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
+        cleanupRecordingTools();
+
+        const elapsedMs = Math.max(0, Date.now() - recordStartMsRef.current);
+        const durationSec = Math.max(1, Math.round(elapsedMs / 1000));
         const blob = new Blob(audioChunksRef.current, { type: rec.mimeType || 'audio/webm' });
-        if (blob.size < 500) return;
-        const file = new File([blob], `voice-${Date.now()}.webm`, {
-          type: blob.type || 'audio/webm',
-        });
-        setSending(true);
-        try {
-          const dataUrl = await fileToDataUrl(file);
-          if (isDemo) {
-            const nowIso = new Date().toISOString();
-            onMessagesChange((prev) => [
-              ...prev,
-              {
-                id: -Date.now(),
-                clientMsgId: `demo-voice-${Date.now()}`,
-                conversationId: conversation.id,
-                senderId: me.id,
-                senderName: me.displayName,
-                senderAvatar: me.avatarUrl,
-                type: 'audio',
-                body: `Voice note (${recordSeconds || 1}s)`,
-                mediaUrl: dataUrl,
-                mediaName: file.name,
-                mediaMime: file.type,
-                replyToId: null,
-                forwardedFromId: null,
-                metadata: null,
-                isEdited: false,
-                isDeletedEveryone: false,
-                isPinned: false,
-                isStarred: false,
-                reactions: [],
-                expiresAt: null,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-                status: 'read',
-              },
-            ]);
-            return;
+
+        if (recordCancelledRef.current || elapsedMs < 350 || blob.size < 400) {
+          if (recordCancelledRef.current) {
+            onNotify('Voice recording cancelled');
           }
-          const uploaded = await api.uploadDataUrl(dataUrl, file.name);
-          const saved = await api.sendMessage(conversation.id, {
-            type: 'audio',
-            body: `Voice note (${recordSeconds || 1}s)`,
-            mediaUrl: uploaded.url,
-            mediaName: uploaded.fileName,
-            mediaMime: uploaded.mime,
-          });
-          onMessagesChange((prev) =>
-            prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
-          );
-        } catch (err) {
-          onNotify(err instanceof Error ? err.message : 'Voice note upload failed');
-        } finally {
-          setSending(false);
           setRecordSeconds(0);
+          return;
         }
+
+        const waveform = normalizeWaveform(recordedPeaksRef.current, 28);
+        const finalTranscript = liveTranscriptRef.current.trim();
+        const finalTimings = buildWordTimings(finalTranscript, durationSec, wordTimingsRef.current);
+
+        if (pendingVoiceUrlRef.current) {
+          URL.revokeObjectURL(pendingVoiceUrlRef.current);
+        }
+        const previewUrl = URL.createObjectURL(blob);
+        pendingVoiceUrlRef.current = previewUrl;
+
+        setPendingVoice({
+          blob,
+          url: previewUrl,
+          mime: blob.type || 'audio/webm',
+          durationSec,
+          waveform,
+          transcript: finalTranscript,
+          wordTimings: finalTimings,
+        });
+        setRecordSeconds(0);
       };
+
+      // Live Web Audio Analyser for responsive recording animation bars
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 64;
+          source.connect(analyser);
+          recAudioCtxRef.current = ctx;
+          const freq = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+          let lastSample = 0;
+
+          const pumpBars = () => {
+            analyser.getByteFrequencyData(freq);
+            const nextBars: number[] = [];
+            let peak = 0;
+            for (let i = 0; i < 24; i++) {
+              const idx = Math.min(freq.length - 1, Math.floor((i / 24) * (freq.length * 0.75)));
+              const amp = Math.min(1, Math.max(0.14, freq[idx] / 190));
+              if (amp > peak) peak = amp;
+              nextBars.push(amp);
+            }
+            setLiveVoiceBars(nextBars);
+            const now = performance.now();
+            if (now - lastSample > 65) {
+              recordedPeaksRef.current.push(peak);
+              lastSample = now;
+            }
+            recRafRef.current = requestAnimationFrame(pumpBars);
+          };
+          recRafRef.current = requestAnimationFrame(pumpBars);
+        }
+      } catch {
+        // Fallback when AudioContext is restricted
+      }
+
+      // Live SpeechRecognition for automatic word-timed spoken text animation
+      try {
+        const win = window as unknown as {
+          SpeechRecognition?: new () => BrowserSpeechRecognition;
+          webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+        };
+        const SpeechCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+        if (SpeechCtor) {
+          const sr = new SpeechCtor();
+          sr.continuous = true;
+          sr.interimResults = true;
+          sr.lang = navigator.language || 'en-US';
+          const committedWords: VoiceWordTiming[] = [];
+          let committedText = '';
+          let lastWordMarkSec = 0;
+
+          sr.onresult = (ev: BrowserSpeechRecognitionEvent) => {
+            let interim = '';
+            const elapsedSec = Math.max(0.05, (Date.now() - recordStartMsRef.current) / 1000);
+            for (let i = ev.resultIndex; i < ev.results.length; i++) {
+              const seg = (ev.results[i][0]?.transcript || '').trim();
+              if (!seg) continue;
+              if (ev.results[i].isFinal) {
+                const words = seg.split(/\s+/).filter(Boolean);
+                const startBase = Math.max(lastWordMarkSec, Math.max(0, elapsedSec - words.length * 0.28));
+                const step = Math.max(0.18, (elapsedSec - startBase) / Math.max(1, words.length));
+                words.forEach((word, wIdx) => {
+                  const startSec = Number((startBase + wIdx * step).toFixed(2));
+                  const endSec = Number((startSec + step).toFixed(2));
+                  committedWords.push({ word, startSec, endSec });
+                });
+                lastWordMarkSec = elapsedSec;
+                committedText = committedText ? `${committedText} ${seg}` : seg;
+              } else {
+                interim = interim ? `${interim} ${seg}` : seg;
+              }
+            }
+            const combined = [committedText, interim].filter(Boolean).join(' ').trim();
+            liveTranscriptRef.current = combined;
+            setLiveTranscript(combined);
+
+            const interimWords = interim ? interim.split(/\s+/).filter(Boolean) : [];
+            const interimTimings: VoiceWordTiming[] = interimWords.map((word, idx) => {
+              const startSec = Number((lastWordMarkSec + idx * 0.26).toFixed(2));
+              return { word, startSec, endSec: Number((startSec + 0.26).toFixed(2)) };
+            });
+            wordTimingsRef.current = [...committedWords, ...interimTimings];
+          };
+          sr.onerror = () => {
+            // Ignore speech recognition errors silently so recording keeps working
+          };
+          sr.start();
+          speechRecRef.current = sr;
+        }
+      } catch {
+        // SpeechRecognition unavailable in this webview
+      }
+
       mediaRecRef.current = rec;
-      rec.start();
+      rec.start(250);
       setRecording(true);
       setRecordSeconds(0);
       recordTimerRef.current = window.setInterval(() => {
         setRecordSeconds((s) => s + 1);
       }, 1000);
     } catch {
+      micHoldingRef.current = false;
       onNotify('Microphone access denied.');
     }
   };
 
-  const stopVoiceNote = () => {
-    if (recordTimerRef.current) {
-      clearInterval(recordTimerRef.current);
-      recordTimerRef.current = null;
+  const beginMicHold = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (recording || sending || pendingVoice) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
     }
-    mediaRecRef.current?.stop();
-    setRecording(false);
+    micHoldingRef.current = true;
+    recordCancelledRef.current = false;
+    micStartXRef.current = e.clientX;
+    setSlideCancelDx(0);
+    if (micHoldTimerRef.current) clearTimeout(micHoldTimerRef.current);
+    micHoldTimerRef.current = window.setTimeout(() => {
+      micHoldTimerRef.current = null;
+      if (micHoldingRef.current) {
+        void startVoiceNote();
+      }
+    }, 160);
+  };
+
+  const moveMicHold = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!micHoldingRef.current) return;
+    const dx = Math.min(0, e.clientX - micStartXRef.current);
+    setSlideCancelDx(dx);
+    if (dx < -95 && mediaRecRef.current?.state === 'recording' && !recordCancelledRef.current) {
+      micHoldingRef.current = false;
+      stopVoiceNote(true);
+    }
+  };
+
+  const endMicHold = (e?: React.PointerEvent<HTMLButtonElement>) => {
+    if (!micHoldingRef.current) return;
+    micHoldingRef.current = false;
+    if (e) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+    if (micHoldTimerRef.current) {
+      clearTimeout(micHoldTimerRef.current);
+      micHoldTimerRef.current = null;
+      setSlideCancelDx(0);
+      onNotify('Hold the mic button to record a voice note');
+      return;
+    }
+    if (mediaRecRef.current?.state === 'recording' || recording) {
+      stopVoiceNote(slideCancelDx < -70);
+    }
+    setSlideCancelDx(0);
+  };
+
+  const discardPendingVoice = () => {
+    if (pendingVoiceUrlRef.current) {
+      URL.revokeObjectURL(pendingVoiceUrlRef.current);
+      pendingVoiceUrlRef.current = null;
+    }
+    setPendingVoice(null);
+  };
+
+  const sendPendingVoiceNote = async () => {
+    if (!pendingVoice || sending) return;
+    const draft = pendingVoice;
+    const ext = draft.mime.includes('mp4') ? 'm4a' : 'webm';
+    const file = new File([draft.blob], `voice-${Date.now()}.${ext}`, {
+      type: draft.mime || 'audio/webm',
+    });
+    const cleanTranscript = draft.transcript.trim();
+    const finalTimings = buildWordTimings(cleanTranscript, draft.durationSec, draft.wordTimings);
+    const metaPayload = {
+      durationSec: draft.durationSec,
+      waveform: draft.waveform,
+      transcript: cleanTranscript,
+      wordTimings: finalTimings,
+    };
+
+    setSending(true);
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      if (isDemo) {
+        const nowIso = new Date().toISOString();
+        onMessagesChange((prev) => [
+          ...prev,
+          {
+            id: -Date.now(),
+            clientMsgId: `demo-voice-${Date.now()}`,
+            conversationId: conversation.id,
+            senderId: me.id,
+            senderName: me.displayName,
+            senderAvatar: me.avatarUrl,
+            type: 'audio',
+            body: cleanTranscript || `Voice note (${draft.durationSec}s)`,
+            mediaUrl: dataUrl,
+            mediaName: file.name,
+            mediaMime: file.type,
+            replyToId: null,
+            forwardedFromId: null,
+            metadata: metaPayload,
+            isEdited: false,
+            isDeletedEveryone: false,
+            isPinned: false,
+            isStarred: false,
+            reactions: [],
+            expiresAt: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            status: 'read',
+          },
+        ]);
+        playChatSound('send');
+        discardPendingVoice();
+        return;
+      }
+
+      const uploaded = await api.uploadDataUrl(dataUrl, file.name);
+      const saved = await api.sendMessage(conversation.id, {
+        type: 'audio',
+        body: cleanTranscript || `Voice note (${draft.durationSec}s)`,
+        mediaUrl: uploaded.url,
+        mediaName: uploaded.fileName,
+        mediaMime: uploaded.mime,
+        metadata: metaPayload,
+      });
+      playChatSound('send');
+      onMessagesChange((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
+      discardPendingVoice();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Voice note upload failed');
+    } finally {
+      setSending(false);
+    }
   };
 
   const handleShareLocation = () => {
@@ -950,6 +1379,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 status: 'read',
               },
             ]);
+            playChatSound('send');
             return;
           }
           const saved = await api.sendMessage(conversation.id, {
@@ -957,6 +1387,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             body: `Shared location (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
             metadata: { lat, lng },
           });
+          playChatSound('send');
           onMessagesChange((prev) =>
             prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
           );
@@ -1013,6 +1444,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             status: 'read',
           },
         ]);
+        playChatSound('send');
         setShowPollForm(false);
         setPollQuestion('');
         setPollOptions(['', '']);
@@ -1023,6 +1455,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         body: q,
         metadata: { options },
       });
+      playChatSound('send');
       onMessagesChange((prev) =>
         prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
       );
@@ -1095,7 +1528,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `talkzone-${conversation.name.replace(/[^a-z0-9]/gi, '_').toLowerCase()}.json`;
+      a.download = `chathub-${conversation.name.replace(/[^a-z0-9]/gi, '_').toLowerCase()}.json`;
       a.click();
       URL.revokeObjectURL(url);
       onNotify('Chat exported as JSON');
@@ -1136,6 +1569,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const handleReact = async (msgId: number, emoji: string) => {
     setActiveMsgMenu(null);
+    playChatSound('react');
     if (isDemo) {
       onMessagesChange((prev) =>
         prev.map((m) => {
@@ -1285,7 +1719,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       : 'Offline';
 
   return (
-    <div className={`flex flex-col h-full ${wpClass} text-white relative overflow-hidden`}>
+    <div className={`anim-screen-enter flex flex-col h-full ${wpClass} text-white relative overflow-hidden`}>
       <BackgroundLayer config={customBg} />
       {/* Floating transparent fade header (no solid background or hard border) */}
       <FadeHeaderScrim height={92} className="z-20" />
@@ -1294,7 +1728,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           type="button"
           onClick={onBack}
           aria-label="Back to chats"
-          className="w-9 h-9 rounded-full bg-white/[0.12] hover:bg-white/[0.2] border border-white/[0.12] backdrop-blur-xl flex items-center justify-center transition-colors shrink-0"
+          className="w-9 h-9 rounded-full bg-white/[0.12] hover:bg-white/[0.2] active:scale-90 border border-white/[0.12] backdrop-blur-xl flex items-center justify-center transition-all shrink-0"
         >
           <ArrowLeft className="w-5 h-5" />
         </button>
@@ -1529,32 +1963,50 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </div>
               )}
               <div
-                className={`flex flex-col ${mine ? 'items-end' : 'items-start'} relative`}
+                className={`flex flex-col ${mine ? 'items-end' : 'items-start'} relative ${
+                  activeEmojiMsg === msg.id || activeMsgMenu === msg.id ? 'z-40' : ''
+                }`}
               >
               <MessageGestureWrapper
                 mine={mine}
                 disabled={msg.isDeletedEveryone}
+                suppressTap={
+                  activeEmojiMsg !== null ||
+                  activeMsgMenu !== null ||
+                  showAttach ||
+                  showEmoji ||
+                  showStickers
+                }
                 onTapMenu={() => {
                   setActiveEmojiMsg(null);
-                  setActiveMsgMenu((cur) => (cur === msg.id ? null : msg.id));
+                  setActiveMsgMenu((cur) => {
+                    const next = cur === msg.id ? null : msg.id;
+                    if (next !== null) playChatSound('menuOpen');
+                    return next;
+                  });
                 }}
                 onLongPressEmoji={() => {
                   setActiveMsgMenu(null);
-                  setActiveEmojiMsg((cur) => (cur === msg.id ? null : msg.id));
+                  setActiveEmojiMsg((cur) => {
+                    if (cur !== msg.id) playChatSound('emojiPopup');
+                    return msg.id;
+                  });
                 }}
                 onSwipeReply={() => {
+                  playChatSound('swipeReply');
                   setReplyTo(msg);
                   setActiveMsgMenu(null);
                   setActiveEmojiMsg(null);
                 }}
               >
-                {/* Long-press emoji reaction popup */}
+                {/* Floating hold emoji reaction popup (positioned absolutely so bubble never shifts) */}
                 {activeEmojiMsg === msg.id && (
                   <div
+                    data-chat-popup="true"
                     onClick={(e) => e.stopPropagation()}
-                    className={`mb-1.5 z-40 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#1b1c1b]/95 border border-white/[0.14] backdrop-blur-2xl shadow-2xl ${
-                      mine ? 'self-end' : 'self-start'
-                    }`}
+                    className={`anim-pop-in absolute z-50 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#1b1c1b]/95 border border-white/[0.16] backdrop-blur-2xl shadow-2xl ${
+                      idx === 0 ? 'top-full mt-2 origin-top' : 'bottom-full mb-2 origin-bottom'
+                    } ${mine ? 'right-0' : 'left-0'}`}
                   >
                     {QUICK_EMOJIS.slice(0, 7).map((em) => (
                       <button
@@ -1573,7 +2025,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 )}
 
                 <div
-                  className={`group relative cursor-pointer ${
+                  className={`anim-msg-in group relative cursor-pointer transition-transform duration-150 ${
                     isSticker && !msg.isDeletedEveryone
                       ? 'bg-transparent p-0'
                       : `rounded-[20px] px-3.5 py-2 shadow-sm ${
@@ -1624,10 +2076,27 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       onOpenViewer={onOpenMedia}
                     />
                   ) : msg.type === 'audio' && msg.mediaUrl ? (
-                    <div className="flex flex-col gap-1 min-w-[200px]">
-                      <audio src={msg.mediaUrl} controls className="w-full h-9" />
-                      <span className="text-[11px] text-zinc-300">{msg.body}</span>
-                    </div>
+                    (() => {
+                      const voiceMeta = (msg.metadata || {}) as {
+                        durationSec?: number;
+                        waveform?: number[];
+                        transcript?: string;
+                        wordTimings?: VoiceWordTiming[];
+                      };
+                      const spokenText =
+                        voiceMeta.transcript ||
+                        (msg.body && !/^Voice note \(\d+s\)$/i.test(msg.body.trim()) ? msg.body : '');
+                      return (
+                        <VoiceMessagePlayer
+                          src={msg.mediaUrl}
+                          durationSec={voiceMeta.durationSec}
+                          waveform={voiceMeta.waveform}
+                          transcript={spokenText}
+                          wordTimings={voiceMeta.wordTimings}
+                          mine={mine}
+                        />
+                      );
+                    })()
                   ) : msg.type === 'file' && msg.mediaUrl ? (
                     <a
                       href={msg.mediaUrl}
@@ -1775,9 +2244,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 {/* Mini menu popover (opened by tapping anywhere on message) */}
                 {activeMsgMenu === msg.id && (
                   <div
+                    data-chat-popup="true"
                     onClick={(e) => e.stopPropagation()}
-                    className={`mt-1 z-30 w-52 rounded-2xl bg-[#191a19]/98 border border-white/[0.1] shadow-2xl overflow-hidden py-1 ${
-                      mine ? 'self-end' : 'self-start'
+                    className={`anim-pop-in mt-1 z-50 w-52 rounded-2xl bg-[#191a19]/98 border border-white/[0.1] shadow-2xl overflow-hidden py-1 ${
+                      mine ? 'self-end origin-top-right' : 'self-start origin-top-left'
                     }`}
                   >
                     <button
@@ -1909,7 +2379,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       <div className="pointer-events-auto absolute bottom-0 left-0 right-0 z-30">
         {/* Reply / Edit indicator */}
         {(replyTo || editingMsg) && (
-          <div className="mx-3 mb-1.5 flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-[#181a18]/85 border border-white/[0.1] backdrop-blur-2xl text-[12px]">
+          <div className="anim-sheet-up mx-3 mb-1.5 flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-[#181a18]/85 border border-white/[0.1] backdrop-blur-2xl text-[12px]">
             <div className="min-w-0">
               <span className="font-semibold text-[#25d366]">
                 {editingMsg ? 'Editing message' : `Replying to ${replyTo?.senderName}`}
@@ -1925,7 +2395,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 setEditingMsg(null);
                 if (editingMsg) setText('');
               }}
-              className="text-zinc-400 hover:text-white"
+              className="text-zinc-400 hover:text-white active:scale-90 transition-all"
             >
               <X className="w-4 h-4" />
             </button>
@@ -1934,20 +2404,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
         {/* Sticker picker organized in sections + create '+' button */}
         {showStickers && (
-          <StickerPicker
-            onSelect={handleSendSticker}
-            onOpenCreator={(sections) => {
-              setStickerSections(sections);
-              setShowStickerCreator(true);
-            }}
-            onClose={() => setShowStickers(false)}
-            refreshToken={stickerRefresh}
-          />
+          <div className="anim-sheet-up">
+            <StickerPicker
+              onSelect={handleSendSticker}
+              onOpenCreator={(sections) => {
+                setStickerSections(sections);
+                setShowStickerCreator(true);
+              }}
+              onClose={() => setShowStickers(false)}
+              refreshToken={stickerRefresh}
+            />
+          </div>
         )}
 
         {/* Attach popup */}
         {showAttach && (
-          <div className="px-3 pb-2">
+          <div data-chat-popup="true" className="anim-sheet-up px-3 pb-2">
             <div className="rounded-2xl bg-[#181918]/92 backdrop-blur-2xl border border-white/[0.12] p-2.5 grid grid-cols-3 gap-1.5 shadow-xl">
               <button
                 type="button"
@@ -1971,6 +2443,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setShowAttach(false);
                   setShowEmoji(false);
                   setShowStickers(true);
+                  playChatSound('trayOpen');
                 }}
                 className="flex flex-col items-center gap-1 py-2.5 rounded-xl hover:bg-white/[0.08] text-[11.5px] text-zinc-200"
               >
@@ -2010,12 +2483,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
         {/* Quick Emoji bar */}
         {showEmoji && (
-          <div className="mx-3 mb-1.5 rounded-2xl flex items-center justify-around bg-[#181918]/85 backdrop-blur-2xl border border-white/[0.1] py-2">
+          <div
+            data-chat-popup="true"
+            className="anim-sheet-up mx-3 mb-1.5 rounded-2xl flex items-center justify-around bg-[#181918]/85 backdrop-blur-2xl border border-white/[0.1] py-2"
+          >
             {QUICK_EMOJIS.map((em) => (
               <button
                 key={em}
                 type="button"
-                onClick={() => setText((prev) => prev + em)}
+                onClick={() => {
+                  setText((prev) => prev + em);
+                  playChatSound('typing');
+                }}
                 className="text-[20px] hover:scale-125 transition-transform"
               >
                 {em}
@@ -2027,7 +2506,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         {/* Transparent frosted input bar */}
         <form
           onSubmit={handleSendText}
-          className="flex items-center gap-2 px-3 pb-3 pt-1"
+          className="flex items-end gap-2 px-3 pb-3 pt-1"
         >
           <input
             ref={imgRef}
@@ -2055,47 +2534,159 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             <p className="flex-1 text-center text-[12.5px] text-zinc-300 py-2.5 rounded-full bg-white/[0.08] border border-white/[0.12] backdrop-blur-2xl">
               Only admins can post announcements here.
             </p>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAttach((s) => !s);
-                  setShowEmoji(false);
-                  setShowStickers(false);
-                }}
-                aria-label="Attach"
-                className="w-10 h-10 rounded-full bg-white/[0.14] hover:bg-white/[0.22] border border-white/[0.18] backdrop-blur-2xl flex items-center justify-center text-white shrink-0 transition-colors"
-              >
-                <Paperclip className="w-4.5 h-4.5" />
-              </button>
-
-              <div className="flex-1 flex items-center bg-white/[0.12] border border-white/[0.18] backdrop-blur-2xl rounded-full px-3.5 h-11 shadow-[0_6px_24px_rgba(0,0,0,0.28)]">
+          ) : pendingVoice ? (
+            <div className="anim-sheet-up flex-1 flex flex-col gap-2 rounded-3xl bg-[#111914]/90 border border-[#25d366]/35 backdrop-blur-2xl p-3 shadow-[0_10px_30px_rgba(0,0,0,0.42)]">
+              <div className="flex items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowEmoji((s) => !s);
-                    setShowAttach(false);
-                    setShowStickers(false);
-                  }}
-                  aria-label="Emoji"
-                  className="text-zinc-200 hover:text-white mr-2 shrink-0"
+                  onClick={discardPendingVoice}
+                  aria-label="Discard voice note"
+                  className="w-9 h-9 rounded-full bg-red-500/15 hover:bg-red-500/25 text-red-400 flex items-center justify-center shrink-0 transition-colors"
                 >
-                  <Smile className="w-4.5 h-4.5" />
+                  <Trash2 className="w-4 h-4" />
                 </button>
-                <input
-                  type="text"
-                  value={text}
-                  onChange={(e) => {
-                    setText(e.target.value);
-                    emitTyping(e.target.value);
-                  }}
-                  placeholder={recording ? `Recording… ${recordSeconds}s` : 'Message'}
-                  className="flex-1 bg-transparent text-[14px] text-white placeholder:text-zinc-300/80 focus:outline-none min-w-0"
-                />
+                <div className="flex-1 min-w-0">
+                  <VoiceMessagePlayer
+                    src={pendingVoice.url}
+                    durationSec={pendingVoice.durationSec}
+                    waveform={pendingVoice.waveform}
+                    transcript={pendingVoice.transcript}
+                    wordTimings={pendingVoice.wordTimings}
+                    mine
+                    compact
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void sendPendingVoiceNote()}
+                  disabled={sending}
+                  aria-label="Send voice note"
+                  className="w-10 h-10 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] flex items-center justify-center shrink-0 shadow-[0_6px_20px_rgba(37,211,102,0.35)] transition-colors disabled:opacity-60"
+                >
+                  {sending ? (
+                    <Loader2 className="w-4.5 h-4.5 animate-spin" />
+                  ) : (
+                    <Send className="w-4.5 h-4.5" />
+                  )}
+                </button>
               </div>
+              <input
+                type="text"
+                value={pendingVoice.transcript}
+                onChange={(e) => {
+                  const nextText = e.target.value;
+                  setPendingVoice((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          transcript: nextText,
+                          wordTimings: buildWordTimings(nextText, prev.durationSec),
+                        }
+                      : null
+                  );
+                }}
+                placeholder="Speech text synced with your voice (tap play to preview animation)…"
+                className="w-full rounded-full bg-black/30 border border-white/[0.1] px-3.5 py-1.5 text-[12.5px] text-white placeholder:text-zinc-400 focus:outline-none focus:border-[#25d366]/60"
+              />
+            </div>
+          ) : (
+            <>
+              {recording ? (
+                <div className="flex-1 flex flex-col gap-1 rounded-3xl bg-[#191214]/90 border border-red-500/35 backdrop-blur-2xl px-3.5 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.4)] min-w-0">
+                  <div className="flex items-center gap-2.5">
+                    <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-ping shrink-0" />
+                    <span className="text-[13px] font-semibold text-white tabular-nums shrink-0">
+                      {Math.floor(recordSeconds / 60)}:{(recordSeconds % 60).toString().padStart(2, '0')}
+                    </span>
+                    <div className="flex-1 flex items-center gap-[2.5px] h-6 overflow-hidden">
+                      {liveVoiceBars.map((amp, i) => (
+                        <span
+                          key={i}
+                          className="flex-1 max-w-[4px] rounded-full bg-gradient-to-t from-[#25d366] to-[#86efac] transition-[height] duration-75"
+                          style={{ height: `${Math.max(18, Math.round(amp * 100))}%` }}
+                        />
+                      ))}
+                    </div>
+                    <span
+                      className="text-[11px] text-zinc-300 shrink-0 transition-transform"
+                      style={{ transform: `translateX(${Math.max(-45, slideCancelDx * 0.4)}px)` }}
+                    >
+                      {slideCancelDx < -35 ? 'Release to cancel' : '← Slide to cancel'}
+                    </span>
+                  </div>
+                  {liveTranscript && (
+                    <p className="text-[11.5px] text-[#bbf7d0] truncate px-1 animate-pulse">
+                      “{liveTranscript}”
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-chat-popup="true"
+                    onClick={() => {
+                      setShowAttach((s) => {
+                        const next = !s;
+                        if (next) playChatSound('trayOpen');
+                        return next;
+                      });
+                      setShowEmoji(false);
+                      setShowStickers(false);
+                    }}
+                    aria-label="Attach"
+                    className="w-10 h-10 rounded-full bg-white/[0.14] hover:bg-white/[0.22] border border-white/[0.18] backdrop-blur-2xl flex items-center justify-center text-white shrink-0 transition-colors mb-0.5"
+                  >
+                    <Paperclip className="w-4.5 h-4.5" />
+                  </button>
 
-              {text.trim() ? (
+                  <div className="flex-1 flex items-end bg-white/[0.12] border border-white/[0.18] backdrop-blur-2xl rounded-3xl px-3.5 py-2.5 shadow-[0_6px_24px_rgba(0,0,0,0.28)] min-h-[44px]">
+                    <button
+                      type="button"
+                      data-chat-popup="true"
+                      onClick={() => {
+                        setShowEmoji((s) => {
+                          const next = !s;
+                          if (next) playChatSound('trayOpen');
+                          return next;
+                        });
+                        setShowAttach(false);
+                        setShowStickers(false);
+                      }}
+                      aria-label="Emoji"
+                      className="text-zinc-200 hover:text-white mr-2.5 mb-0.5 shrink-0"
+                    >
+                      <Smile className="w-4.5 h-4.5" />
+                    </button>
+                    <textarea
+                      ref={textareaRef}
+                      rows={1}
+                      value={text}
+                      onChange={(e) => {
+                        setBodyText(e.target.value);
+                        emitTyping(e.target.value);
+                        if (e.target.value) playChatSound('typing');
+                        const target = e.target;
+                        target.style.height = 'auto';
+                        target.style.height = `${Math.min(130, target.scrollHeight)}px`;
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          if (text.trim() && !sending) {
+                            const fakeEvt = { preventDefault: () => {} } as React.FormEvent;
+                            handleSendText(fakeEvt);
+                          }
+                        }
+                      }}
+                      placeholder="Message"
+                      className="flex-1 bg-transparent text-[14px] text-white placeholder:text-zinc-300/80 focus:outline-none min-w-0 resize-none max-h-[130px] leading-relaxed py-0.5"
+                    />
+                  </div>
+                </>
+              )}
+
+              {text.trim() && !recording ? (
                 <button
                   type="submit"
                   disabled={sending}
@@ -2108,23 +2699,29 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     <Send className="w-4.5 h-4.5" />
                   )}
                 </button>
-              ) : recording ? (
-                <button
-                  type="button"
-                  onClick={stopVoiceNote}
-                  aria-label="Stop recording"
-                  className="w-11 h-11 rounded-full bg-red-500 hover:bg-red-600 text-white flex items-center justify-center shrink-0 animate-pulse"
-                >
-                  <Square className="w-4 h-4 fill-white" />
-                </button>
               ) : (
                 <button
+                  key="mic-hold-btn"
                   type="button"
-                  onClick={startVoiceNote}
-                  aria-label="Record voice note"
-                  className="w-11 h-11 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] flex items-center justify-center shrink-0 shadow-[0_6px_20px_rgba(37,211,102,0.3)] transition-colors"
+                  onPointerDown={beginMicHold}
+                  onPointerMove={moveMicHold}
+                  onPointerUp={endMicHold}
+                  onPointerCancel={endMicHold}
+                  onContextMenu={(e) => e.preventDefault()}
+                  style={{
+                    touchAction: 'none',
+                    transform: recording
+                      ? `translateX(${Math.max(-50, slideCancelDx * 0.5)}px) scale(1.16)`
+                      : undefined,
+                  }}
+                  aria-label={recording ? 'Release to preview voice note' : 'Hold to record voice note'}
+                  className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 select-none transition-all ${
+                    recording
+                      ? 'bg-red-500 text-white shadow-[0_0_24px_rgba(239,68,68,0.65)] ring-4 ring-red-500/30'
+                      : 'bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] shadow-[0_6px_20px_rgba(37,211,102,0.3)]'
+                  }`}
                 >
-                  <Mic className="w-5 h-5" />
+                  <Mic className={`w-5 h-5 ${recording ? 'animate-pulse' : ''}`} />
                 </button>
               )}
             </>
@@ -2144,8 +2741,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
       {/* Poll modal */}
       {showPollForm && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-[28px] bg-[#181918] border border-white/[0.1] p-5">
+        <div className="anim-backdrop-fade fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="anim-modal-pop w-full max-w-sm rounded-[28px] bg-[#181918] border border-white/[0.1] p-5">
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-[16px] font-semibold">Create poll</h3>
               <button
@@ -2201,7 +2798,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
       {/* Conversation Info Drawer */}
       {showInfo && (
-        <div className="absolute inset-0 z-40 bg-[#0c0d0c] flex flex-col overflow-hidden">
+        <div className="anim-screen-enter absolute inset-0 z-40 bg-[#0c0d0c] flex flex-col overflow-hidden">
           <FadeHeaderScrim height={84} className="z-10" />
           <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 flex items-center gap-3 px-4 py-3.5">
             <button

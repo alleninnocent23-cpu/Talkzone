@@ -9,7 +9,13 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { auth, signInWithGoogle } from './lib/firebase';
+import {
+  auth,
+  checkRedirectSignInResult,
+  getFriendlyAuthError,
+  logOut,
+  signInWithGoogle,
+} from './lib/firebase';
 import { api, playNotificationSound } from './lib/api';
 import { getOrCreateIdentityKeyPair } from './lib/crypto';
 import { useWebSocket, type WsEvent } from './hooks/useWebSocket';
@@ -23,6 +29,7 @@ import type {
 } from './types';
 import { HERO_PROFILE_IMAGE, TALKZONE_LOGO_URL } from './data';
 import { AuthGate } from './components/AuthGate';
+import { MobileGoogleAuthScreen } from './components/MobileGoogleAuthScreen';
 import { PinLockOverlay } from './components/PinLockOverlay';
 import { HeroBackdrop, HERO_HEIGHT, TopActionBar } from './components/Header';
 import { Avatar } from './components/Avatar';
@@ -63,7 +70,7 @@ import { StatusViewerModal } from './components/StatusViewerModal';
 
 const OFFLINE_QUEUE_KEY = 'talkzone_offline_queue';
 const CUSTOM_FILTERS_KEY = 'talkzone_custom_filters';
-const COLLAPSE_DISTANCE = 190;
+const COLLAPSE_DISTANCE = 92;
 
 interface ToastAlert {
   id: number;
@@ -72,6 +79,12 @@ interface ToastAlert {
 }
 
 export default function App() {
+  const mobileAuthSessionId = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('mobileAuth');
+    return raw && /^[a-zA-Z0-9_-]{12,80}$/.test(raw) ? raw : null;
+  }, []);
+
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -259,6 +272,8 @@ export default function App() {
 
   // Auth listener & initial bootstrap
   useEffect(() => {
+    if (mobileAuthSessionId) return;
+    checkRedirectSignInResult();
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFbUser(user);
       setAuthError(null);
@@ -280,30 +295,43 @@ export default function App() {
 
       setAuthLoading(false);
       setDataLoading(true);
-      try {
-        const profile = await api.getMe();
-        setMe(profile);
-        setPinUnlocked(!profile.hasAppLock);
-        await refreshAll();
+      let loaded = false;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          if (attempt > 0) {
+            await new Promise((r) => setTimeout(r, 900 * attempt));
+          }
+          const profile = await api.getMe();
+          setMe(profile);
+          setPinUnlocked(!profile.hasAppLock);
+          await refreshAll();
 
-        // Sync local Web Crypto public identity key once per session
-        if (!keySyncedRef.current) {
-          keySyncedRef.current = true;
-          const kp = await getOrCreateIdentityKeyPair();
-          if (kp) {
-            const jwkStr = JSON.stringify(kp.publicKeyJwk);
-            if (profile.publicKeyJwk !== jwkStr) {
-              api.updateMe({ publicKeyJwk: jwkStr }).catch(() => {});
+          // Sync local Web Crypto public identity key once per session
+          if (!keySyncedRef.current) {
+            keySyncedRef.current = true;
+            const kp = await getOrCreateIdentityKeyPair();
+            if (kp) {
+              const jwkStr = JSON.stringify(kp.publicKeyJwk);
+              if (profile.publicKeyJwk !== jwkStr) {
+                api.updateMe({ publicKeyJwk: jwkStr }).catch(() => {});
+              }
             }
           }
+          loaded = true;
+          break;
+        } catch (err) {
+          lastErr = err;
         }
-      } catch (err) {
-        setAuthError(
-          err instanceof Error ? err.message : 'Could not load your TalkZone profile.'
-        );
-      } finally {
-        setDataLoading(false);
       }
+      if (!loaded) {
+        setAuthError(
+          lastErr instanceof Error
+            ? lastErr.message
+            : 'Could not reach ChatHub server. Check your connection and retry.'
+        );
+      }
+      setDataLoading(false);
     });
     return () => unsub();
   }, [refreshAll]);
@@ -541,7 +569,7 @@ export default function App() {
         }
         case 'typing:start': {
           const convId = Number(evt.conversationId);
-          const userName = String(evt.displayName || 'Someone');
+          const userName = String(evt.displayName || evt.userName || 'Someone');
           const uid = Number(evt.userId);
           if (uid === myId) break;
           setTypingByConv((prev) => {
@@ -553,7 +581,7 @@ export default function App() {
         }
         case 'typing:stop': {
           const convId = Number(evt.conversationId);
-          const userName = String(evt.displayName || 'Someone');
+          const userName = String(evt.displayName || evt.userName || 'Someone');
           setTypingByConv((prev) => ({
             ...prev,
             [convId]: (prev[convId] || []).filter((n) => n !== userName),
@@ -675,7 +703,25 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign-in cancelled or failed.');
+      setAuthError(getFriendlyAuthError(err));
+    }
+  };
+
+  const retryProfileLoad = async () => {
+    if (!fbUser) return;
+    setAuthError(null);
+    setDataLoading(true);
+    try {
+      const profile = await api.getMe();
+      setMe(profile);
+      setPinUnlocked(!profile.hasAppLock);
+      await refreshAll();
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Could not connect to ChatHub server.'
+      );
+    } finally {
+      setDataLoading(false);
     }
   };
 
@@ -698,7 +744,7 @@ export default function App() {
   };
 
   const handleTestNotification = () => {
-    firePushNotification('TalkZone', 'Push notifications & sound chime are active!');
+    firePushNotification('ChatHub', 'Push notifications & sound chime are active!');
   };
 
   const dismissDemoChat = useCallback(() => {
@@ -862,7 +908,7 @@ export default function App() {
 
   const unreadSubtitle = useMemo(() => {
     const unreadConvs = allConversations.filter((c) => !c.isArchived && c.unreadCount > 0);
-    if (unreadConvs.length === 0) return 'All caught up on TalkZone';
+    if (unreadConvs.length === 0) return 'All caught up on ChatHub';
     if (unreadConvs.length === 1) {
       return `${unreadConvs[0].unreadCount} unread from ${unreadConvs[0].name}`;
     }
@@ -975,6 +1021,10 @@ export default function App() {
   const scrollProgress = Math.min(1, Math.max(0, scrollTop / COLLAPSE_DISTANCE));
   const heroAvatar = me?.avatarUrl || HERO_PROFILE_IMAGE;
 
+  if (mobileAuthSessionId) {
+    return <MobileGoogleAuthScreen sessionId={mobileAuthSessionId} />;
+  }
+
   // Render signed-out screen
   if (authLoading || (fbUser && dataLoading && !me)) {
     return (
@@ -982,10 +1032,44 @@ export default function App() {
         <div className="flex flex-col items-center gap-3">
           <img
             src={TALKZONE_LOGO_URL}
-            alt="TalkZone"
+            alt="ChatHub"
             className="w-16 h-16 rounded-2xl object-cover shadow-lg"
           />
           <Loader2 className="w-5 h-5 animate-spin text-[#25d366]" />
+        </div>
+      </div>
+    );
+  }
+
+  if (fbUser && !me) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center p-6 text-white">
+        <div className="w-full max-w-sm rounded-[32px] bg-[#141514] border border-white/[0.08] p-7 text-center space-y-4 shadow-2xl">
+          <img
+            src={TALKZONE_LOGO_URL}
+            alt="ChatHub"
+            className="w-16 h-16 rounded-2xl object-cover mx-auto"
+          />
+          <h2 className="text-[20px] font-semibold">Connecting your account</h2>
+          <p className="text-[13px] text-zinc-400">
+            {authError || 'Could not reach the ChatHub server yet. Tap retry to finish signing in.'}
+          </p>
+          <div className="space-y-2.5 pt-1">
+            <button
+              type="button"
+              onClick={retryProfileLoad}
+              className="w-full h-11 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[14px]"
+            >
+              Retry sign-in
+            </button>
+            <button
+              type="button"
+              onClick={() => logOut()}
+              className="w-full h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white text-[13.5px]"
+            >
+              Use a different account
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -1018,7 +1102,7 @@ export default function App() {
 
         {/* In-app glass push toast */}
         {toast && (
-          <div className="absolute top-14 left-3 right-3 z-[60] rounded-2xl bg-[#1a1c1a]/95 border border-white/[0.12] backdrop-blur-2xl px-3.5 py-2.5 shadow-2xl flex items-center gap-2.5">
+          <div className="anim-pop-in absolute top-14 left-3 right-3 z-[60] rounded-2xl bg-[#1a1c1a]/95 border border-white/[0.12] backdrop-blur-2xl px-3.5 py-2.5 shadow-2xl flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-[#25d366]/15 flex items-center justify-center shrink-0">
               <Bell className="w-4 h-4 text-[#25d366]" />
             </div>
@@ -1033,7 +1117,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setToast(null)}
-              className="text-zinc-400 hover:text-white"
+              className="text-zinc-400 hover:text-white transition-colors active:scale-90"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -1100,7 +1184,7 @@ export default function App() {
         ) : (
           <div className="relative flex-1 overflow-hidden">
             {activeTab === 'chats' && (
-              <div className="relative h-full w-full overflow-hidden">
+              <div key="tab-chats" className="anim-screen-enter relative h-full w-full overflow-hidden">
                 {/* Layer z-10: full-bleed collapsing portrait header */}
                 <HeroBackdrop
                   scrollProgress={scrollProgress}
@@ -1138,7 +1222,7 @@ export default function App() {
                   className="relative z-20 h-full overflow-y-auto no-scrollbar bg-transparent"
                 >
                   <div style={{ minHeight: `calc(100% + ${COLLAPSE_DISTANCE + 36}px)` }}>
-                  {/* Spacer positioned so "Chats" headline sits cleanly across lower portrait; tap portrait to open Profile Settings */}
+                  {/* Spacer positioned so "Chats" headline sits cleanly across lower portrait; fades smoothly as user swipes up */}
                   <div
                     role="button"
                     tabIndex={0}
@@ -1150,8 +1234,12 @@ export default function App() {
                         setShowProfileView(true);
                       }
                     }}
-                    className="px-4 flex flex-col justify-end pb-2 cursor-pointer focus-visible:outline-none"
-                    style={{ height: `${HERO_HEIGHT - 46}px` }}
+                    className="px-4 flex flex-col justify-end pb-2 cursor-pointer focus-visible:outline-none will-change-[transform,opacity]"
+                    style={{
+                      height: `${HERO_HEIGHT - 46}px`,
+                      opacity: Math.max(0, 1 - scrollProgress * 1.45),
+                      transform: `translate3d(0, ${-scrollProgress * 22}px, 0)`,
+                    }}
                   >
                     <h1 className="text-[40px] font-semibold tracking-[-0.03em] leading-[1.02] text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.45)]">
                       Chats
@@ -1197,7 +1285,7 @@ export default function App() {
                           setAssistantInitialPrompt(searchQuery.trim() || undefined);
                           setShowAssistant(true);
                         }}
-                        aria-label="Open TalkZone AI assistant"
+                        aria-label="Open ChatHub AI assistant"
                         className="w-7 h-7 rounded-full bg-[#25d366]/18 hover:bg-[#25d366]/30 text-[#25d366] flex items-center justify-center shrink-0 transition-colors"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
@@ -1235,7 +1323,7 @@ export default function App() {
                   {globalUserHits.length > 0 && (
                     <div className="mx-3 mb-2 rounded-[22px] bg-[#181918]/95 border border-white/[0.06] p-2">
                       <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 px-2 py-1">
-                        People on TalkZone
+                        People on ChatHub
                       </p>
                       {globalUserHits.map((u) => (
                         <button
@@ -1411,8 +1499,8 @@ export default function App() {
         )}
 
         {showAddCategory && (
-          <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="w-full max-w-xs rounded-[26px] bg-[#181918] border border-white/[0.1] p-5">
+          <div className="anim-backdrop-fade fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="anim-modal-pop w-full max-w-xs rounded-[26px] bg-[#181918] border border-white/[0.1] p-5">
               <h3 className="text-[16px] font-semibold mb-3">New chat folder</h3>
               <form onSubmit={handleAddCategory} className="space-y-3">
                 <input
@@ -1422,19 +1510,19 @@ export default function App() {
                   onChange={(e) => setNewCategoryName(e.target.value)}
                   maxLength={24}
                   placeholder="e.g. Work, Family"
-                  className="w-full h-10 px-3 rounded-xl bg-white/[0.06] border border-white/[0.08] text-[13.5px] text-white focus:outline-none focus:border-[#25d366]"
+                  className="w-full h-10 px-3 rounded-xl bg-white/[0.06] border border-white/[0.08] text-[13.5px] text-white focus:outline-none focus:border-[#25d366] transition-colors"
                 />
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={() => setShowAddCategory(false)}
-                    className="flex-1 h-9 rounded-full bg-white/[0.08] text-[13px]"
+                    className="flex-1 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] active:scale-95 text-[13px] transition-all"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    className="flex-1 h-9 rounded-full bg-[#25d366] text-[#09120b] font-semibold text-[13px]"
+                    className="flex-1 h-9 rounded-full bg-[#25d366] hover:bg-[#1fc35c] active:scale-95 text-[#09120b] font-semibold text-[13px] transition-all"
                   >
                     Add
                   </button>

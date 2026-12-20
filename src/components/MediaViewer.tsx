@@ -13,7 +13,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
 
   return (
     <div
-      className="fixed inset-0 z-[95] bg-black/95 flex flex-col items-center justify-between p-4"
+      className="anim-backdrop-fade fixed inset-0 z-[95] bg-black/95 flex flex-col items-center justify-between p-4"
       onClick={onClose}
     >
       <div
@@ -24,8 +24,8 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
         <div className="flex items-center gap-2">
           <a
             href={url}
-            download={name || 'talkzone-media'}
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
+            download={name || 'chathub-media'}
+            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-90 text-white flex items-center justify-center transition-all"
             aria-label="Download media"
           >
             <Download className="w-4 h-4" />
@@ -34,7 +34,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
             type="button"
             onClick={onClose}
             aria-label="Close viewer"
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
+            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-90 text-white flex items-center justify-center transition-all"
           >
             <X className="w-5 h-5" />
           </button>
@@ -42,7 +42,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
       </div>
 
       <div
-        className="flex-1 flex items-center justify-center w-full max-w-3xl"
+        className="anim-modal-pop flex-1 flex items-center justify-center w-full max-w-3xl"
         onClick={(e) => e.stopPropagation()}
       >
         {isVideo ? (

@@ -34,7 +34,7 @@ export function createDemoConversation(me: DbUser): ConversationSummary {
       id: DEMO_PEER_ID,
       username: 'maya_demo',
       displayName: 'Maya Lin (Demo)',
-      bio: 'Demo contact so you can preview the TalkZone chat UI.',
+      bio: 'Demo contact so you can preview the ChatHub chat UI.',
       avatarUrl: null,
       isOnline: true,
       lastSeenAt: new Date(now).toISOString(),
@@ -97,7 +97,7 @@ export function createDemoMessages(me: DbUser): ChatMessage[] {
       senderName: 'Maya Lin (Demo)',
       senderAvatar: null,
       type: 'text',
-      body: 'Hey! Welcome to TalkZone 👋 This demo chat lets you explore the message bubbles, reactions, polls, and frosted composer bar.',
+      body: 'Hey! Welcome to ChatHub 👋 This demo chat lets you explore the message bubbles, reactions, polls, and frosted composer bar.',
       mediaUrl: null,
       mediaName: null,
       mediaMime: null,
@@ -310,7 +310,7 @@ export function getDemoAutoReply(userText: string): string {
     return 'Tap the info icon in the top-right corner, then choose "Use custom photo or video" to test a live background.';
   }
   if (lower.includes('hi') || lower.includes('hello') || lower.includes('hey')) {
-    return 'Hey there! Welcome to the TalkZone chat preview. Feel free to test replies, reactions, polls, and custom backgrounds.';
+    return 'Hey there! Welcome to the ChatHub chat preview. Feel free to test replies, reactions, polls, and custom backgrounds.';
   }
   if (lower.includes('poll')) {
     return 'You can tap any option on the poll card above to toggle your vote, or open the paperclip menu to create a new poll!';

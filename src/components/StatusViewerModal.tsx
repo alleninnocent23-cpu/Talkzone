@@ -118,7 +118,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
           mediaId,
           fetched.blob,
           fetched.mime || activeSlide.mime || (activeSlide.type === 'video' ? 'video/mp4' : 'image/jpeg'),
-          fetched.fileName || 'talkzone-status'
+          fetched.fileName || 'chathub-status'
         );
         const saved = await getDeviceMediaUrl(mediaId);
         if (!alive) return;

@@ -1,7 +1,7 @@
 import type React from 'react';
 
 // Local appearance settings for custom UI backgrounds, per-chat backgrounds,
-// and user-adjustable profile image/video framing (pan + zoom).
+// global chat backgrounds for all chats, and user-adjustable profile image/video framing (pan + zoom).
 // Media files themselves live in IndexedDB via deviceMedia.ts.
 
 export interface AvatarFrame {
@@ -24,6 +24,7 @@ export const DEFAULT_AVATAR_FRAME: AvatarFrame = {
 
 const AVATAR_FRAME_KEY = 'tz_avatar_frame_v1';
 const APP_BG_KEY = 'tz_app_bg_v1';
+const GLOBAL_CHAT_BG_KEY = 'tz_global_chat_bg_v1';
 const APPEARANCE_EVENT = 'tz-appearance-changed';
 
 export function emitAppearanceChange() {
@@ -72,15 +73,41 @@ export function saveAppBackground(config: CustomBackgroundConfig | null) {
   saveBgKey(APP_BG_KEY, config);
 }
 
+export function loadGlobalChatBackground(): CustomBackgroundConfig | null {
+  return loadBgKey(GLOBAL_CHAT_BG_KEY);
+}
+
+export function saveGlobalChatBackground(config: CustomBackgroundConfig | null) {
+  saveBgKey(GLOBAL_CHAT_BG_KEY, config);
+}
+
 export function loadChatBackground(conversationId: number): CustomBackgroundConfig | null {
-  return loadBgKey(`tz_chat_bg_v1_${conversationId}`);
+  const explicitRaw = localStorage.getItem(`tz_chat_bg_v1_${conversationId}`);
+  if (explicitRaw === 'none') {
+    return null;
+  }
+  const perChat = loadBgKey(`tz_chat_bg_v1_${conversationId}`);
+  if (perChat) {
+    return perChat;
+  }
+  return loadGlobalChatBackground();
 }
 
 export function saveChatBackground(
   conversationId: number,
-  config: CustomBackgroundConfig | null
+  config: CustomBackgroundConfig | null,
+  forAllChats = false
 ) {
-  saveBgKey(`tz_chat_bg_v1_${conversationId}`, config);
+  if (forAllChats) {
+    saveBgKey(GLOBAL_CHAT_BG_KEY, config);
+    // Clear any per-chat override so it inherits global
+    localStorage.removeItem(`tz_chat_bg_v1_${conversationId}`);
+  } else {
+    saveBgKey(`tz_chat_bg_v1_${conversationId}`, config);
+    if (!config) {
+      localStorage.setItem(`tz_chat_bg_v1_${conversationId}`, 'none');
+    }
+  }
 }
 
 function loadBgKey(key: string): CustomBackgroundConfig | null {
@@ -94,7 +121,7 @@ function loadBgKey(key: string): CustomBackgroundConfig | null {
     return {
       mediaId: parsed.mediaId,
       mediaType: parsed.mediaType,
-      dim: clamp(Number(parsed.dim ?? 0.45), 0.1, 0.88),
+      dim: clamp(Number(parsed.dim ?? 0.4), 0.1, 0.88),
     };
   } catch {
     return null;
