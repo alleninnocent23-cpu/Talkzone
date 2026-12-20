@@ -16,6 +16,11 @@ import {
   logOut,
   signInWithGoogle,
 } from './lib/firebase';
+import {
+  checkServerHealth,
+  getApiBaseUrl,
+  setCustomApiBaseUrl,
+} from './lib/endpoints';
 import { api, playNotificationSound } from './lib/api';
 import { getOrCreateIdentityKeyPair } from './lib/crypto';
 import { useWebSocket, type WsEvent } from './hooks/useWebSocket';
@@ -88,6 +93,9 @@ export default function App() {
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [showFallbackServerBox, setShowFallbackServerBox] = useState(false);
+  const [fallbackServerInput, setFallbackServerInput] = useState(() => getApiBaseUrl());
+  const [fallbackServerSaving, setFallbackServerSaving] = useState(false);
 
   const [me, setMe] = useState<DbUser | null>(null);
   const [dataLoading, setDataLoading] = useState(false);
@@ -1042,6 +1050,33 @@ export default function App() {
   }
 
   if (fbUser && !me) {
+    const handleFallbackServerSave = async (e: React.FormEvent) => {
+      e.preventDefault();
+      const trimmed = fallbackServerInput.trim();
+      if (!/^https?:\/\//i.test(trimmed)) {
+        setAuthError('Enter a valid https:// server URL.');
+        return;
+      }
+      setFallbackServerSaving(true);
+      try {
+        const health = await checkServerHealth(trimmed);
+        if (!health.ok) {
+          setAuthError(
+            health.status === 404
+              ? 'That URL returned HTTP 404. Make sure the app is published and live first.'
+              : 'Could not reach ChatHub at that URL. Check the link and try again.'
+          );
+          return;
+        }
+        const saved = setCustomApiBaseUrl(trimmed);
+        setFallbackServerInput(saved);
+        setShowFallbackServerBox(false);
+        await retryProfileLoad();
+      } finally {
+        setFallbackServerSaving(false);
+      }
+    };
+
     return (
       <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center p-6 text-white">
         <div className="w-full max-w-sm rounded-[32px] bg-[#141514] border border-white/[0.08] p-7 text-center space-y-4 shadow-2xl">
@@ -1064,6 +1099,31 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setShowFallbackServerBox((s) => !s)}
+              className="w-full h-10 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 text-[13px]"
+            >
+              {showFallbackServerBox ? 'Hide server URL' : 'Change server URL'}
+            </button>
+            {showFallbackServerBox && (
+              <form onSubmit={handleFallbackServerSave} className="space-y-2 pt-1 text-left">
+                <input
+                  type="url"
+                  value={fallbackServerInput}
+                  onChange={(e) => setFallbackServerInput(e.target.value)}
+                  placeholder="https://your-live-chathub-url.run.app"
+                  className="w-full h-10 px-3.5 rounded-2xl bg-white/[0.06] border border-white/[0.12] text-[12.5px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
+                />
+                <button
+                  type="submit"
+                  disabled={fallbackServerSaving}
+                  className="w-full h-9 rounded-full bg-white text-[#0c0d0c] font-semibold text-[12.5px] disabled:opacity-60"
+                >
+                  {fallbackServerSaving ? 'Checking server…' : 'Verify, save & connect'}
+                </button>
+              </form>
+            )}
+            <button
+              type="button"
               onClick={() => logOut()}
               className="w-full h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white text-[13.5px]"
             >
@@ -1076,7 +1136,14 @@ export default function App() {
   }
 
   if (!fbUser || !me) {
-    return <AuthGate loading={authLoading} error={authError} onSignIn={handleSignIn} />;
+    return (
+      <AuthGate
+        loading={authLoading}
+        error={authError}
+        onSignIn={handleSignIn}
+        onClearError={() => setAuthError(null)}
+      />
+    );
   }
 
   if (me.hasAppLock && !pinUnlocked) {

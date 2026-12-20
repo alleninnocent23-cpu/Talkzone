@@ -19,14 +19,25 @@ import {
   type ConfirmationResult,
   type RecaptchaVerifier,
 } from '../lib/firebase';
+import {
+  checkServerHealth,
+  getApiBaseUrl,
+  setCustomApiBaseUrl,
+} from '../lib/endpoints';
 
 interface AuthGateProps {
   loading: boolean;
   error: string | null;
-  onSignIn: () => void;
+  onSignIn: () => Promise<void> | void;
+  onClearError?: () => void;
 }
 
-export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) => {
+export const AuthGate: React.FC<AuthGateProps> = ({
+  loading,
+  error,
+  onSignIn,
+  onClearError,
+}) => {
   const [signingIn, setSigningIn] = useState(false);
   const [mode, setMode] = useState<'main' | 'email' | 'phone' | 'otp'>('main');
   const [emailSignUp, setEmailSignUp] = useState(false);
@@ -37,6 +48,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
   const [otpInput, setOtpInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showServerConfig, setShowServerConfig] = useState(false);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
+  const [serverSaving, setServerSaving] = useState(false);
 
   const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
   const confirmationRef = useRef<ConfirmationResult | null>(null);
@@ -55,6 +69,35 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
       await onSignIn();
     } finally {
       setSigningIn(false);
+    }
+  };
+
+  const handleSaveServerUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    const trimmed = serverUrlInput.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      setFormError('Enter a valid https:// server URL.');
+      return;
+    }
+    setServerSaving(true);
+    try {
+      const check = await checkServerHealth(trimmed);
+      if (!check.ok) {
+        setFormError(
+          check.status === 404
+            ? 'That URL returned HTTP 404. Make sure the app is published and live first.'
+            : 'Could not reach ChatHub at that URL. Check the link and try again.'
+        );
+        return;
+      }
+      const saved = setCustomApiBaseUrl(trimmed);
+      setServerUrlInput(saved);
+      setShowServerConfig(false);
+      setFormError(null);
+      onClearError?.();
+    } finally {
+      setServerSaving(false);
     }
   };
 
@@ -189,18 +232,46 @@ export const AuthGate: React.FC<AuthGateProps> = ({ loading, error, onSignIn }) 
               </div>
 
               {displayError && (
-                <div className="rounded-2xl bg-rose-500/10 border border-rose-500/25 px-4 py-2.5 text-[12.5px] text-rose-300 text-center space-y-2">
+                <div className="rounded-2xl bg-rose-500/10 border border-rose-500/25 px-4 py-3 text-[12.5px] text-rose-300 text-center space-y-2.5">
                   <p>{displayError}</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFormError(null);
-                      setMode('email');
-                    }}
-                    className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-white/[0.1] hover:bg-white/[0.16] text-white text-[11.5px] font-medium"
-                  >
-                    Sign in with Email instead
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFormError(null);
+                        setMode('email');
+                      }}
+                      className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-white/[0.1] hover:bg-white/[0.16] text-white text-[11.5px] font-medium"
+                    >
+                      Sign in with Email instead
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowServerConfig((s) => !s)}
+                      className="inline-flex items-center justify-center px-3 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 text-[11.5px] font-medium"
+                    >
+                      {showServerConfig ? 'Hide server URL' : 'Change server URL'}
+                    </button>
+                  </div>
+                  {showServerConfig && (
+                    <form onSubmit={handleSaveServerUrl} className="pt-1 space-y-2 text-left">
+                      <input
+                        type="url"
+                        value={serverUrlInput}
+                        onChange={(e) => setServerUrlInput(e.target.value)}
+                        placeholder="https://your-live-chathub-url.run.app"
+                        className="w-full h-9 px-3 rounded-xl bg-black/40 border border-white/[0.14] text-[12px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={serverSaving}
+                        className="w-full h-8 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[12px] flex items-center justify-center gap-1.5 disabled:opacity-60"
+                      >
+                        {serverSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {serverSaving ? 'Checking server…' : 'Verify & save URL'}
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
 

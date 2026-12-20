@@ -1,23 +1,110 @@
 // Resolves API and WebSocket URLs for both the web app and the Capacitor Android APK.
 // In the browser, requests use the current origin.
-// In an Android APK build, set VITE_API_BASE_URL to your deployed ChatHub server URL.
+// In an Android APK build, VITE_API_BASE_URL provides the default server URL,
+// and users can override it at runtime if they publish to a different live URL.
 
-const configuredBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const SERVER_URL_STORAGE_KEY = 'chathub_server_url';
+const buildTimeBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+function normalizeServerUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function getDefaultApiBaseUrl(): string {
+  return buildTimeBase;
+}
+
+export function getApiBaseUrl(): string {
+  try {
+    const stored = localStorage.getItem(SERVER_URL_STORAGE_KEY);
+    if (stored) {
+      const normalized = normalizeServerUrl(stored);
+      if (normalized) return normalized;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return buildTimeBase;
+}
+
+export function setCustomApiBaseUrl(rawUrl: string): string {
+  const normalized = normalizeServerUrl(rawUrl);
+  if (!normalized) {
+    throw new Error('Enter a valid URL starting with https:// or http://');
+  }
+  try {
+    localStorage.setItem(SERVER_URL_STORAGE_KEY, normalized);
+  } catch {
+    // ignore storage failures
+  }
+  return normalized;
+}
+
+export function clearCustomApiBaseUrl(): void {
+  try {
+    localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 export function resolveApiUrl(input: string): string {
   if (/^https?:\/\//i.test(input)) return input;
   const path = input.startsWith('/') ? input : `/${input}`;
-  if (configuredBase) {
-    return `${configuredBase}${path}`;
+  const base = getApiBaseUrl();
+  if (base) {
+    return `${base}${path}`;
   }
   return path;
 }
 
 export function resolveWsUrl(token: string): string {
-  if (configuredBase) {
-    const wsBase = configuredBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  const base = getApiBaseUrl();
+  if (base) {
+    const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
     return `${wsBase}/ws?token=${encodeURIComponent(token)}`;
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+}
+
+export async function checkServerHealth(overrideBaseUrl?: string): Promise<{
+  ok: boolean;
+  status: number;
+  url: string;
+}> {
+  const base = overrideBaseUrl ? normalizeServerUrl(overrideBaseUrl) : getApiBaseUrl();
+  if (!base) {
+    return { ok: false, status: 0, url: '' };
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${base}/api/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, url: base };
+    }
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, status: res.status, url: base };
+    }
+    const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    return { ok: Boolean(data?.ok), status: res.status, url: base };
+  } catch {
+    return { ok: false, status: 0, url: base };
+  } finally {
+    window.clearTimeout(timer);
+  }
 }

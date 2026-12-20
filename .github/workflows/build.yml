@@ -50,7 +50,7 @@ jobs:
       - name: Verify & configure Firebase Auth for APK build
         env:
           FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
-          CHATHUB_SERVER_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
+          CHATHUB_SERVER_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubl.ai.studio' }}
         run: |
           if [ -n "$FIREBASE_CONFIG_JSON" ]; then
             echo "$FIREBASE_CONFIG_JSON" > firebase-applet-config.json
@@ -73,7 +73,7 @@ jobs:
 
       - name: Build ChatHub web bundle with all features
         env:
-          VITE_API_BASE_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
+          VITE_API_BASE_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubl.ai.studio' }}
         run: |
           npm run build
           test -f dist/index.html
@@ -365,7 +365,7 @@ jobs:
 
       - name: Verify APK output & write build summary
         env:
-          CHATHUB_SERVER_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
+          CHATHUB_SERVER_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubl.ai.studio' }}
         run: |
           DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "$DEBUG_APK"
@@ -375,12 +375,12 @@ jobs:
             echo "## ChatHub Android APK Build Ready"
             echo ""
             echo "- **Debug APK**: \`app-debug.apk\` ($SIZE)"
-            echo "- **Auth / API Server URL**: \`$CHATHUB_SERVER_URL\`"
+            echo "- **Auth / API Server URL**: \`$CHATHUB_SERVER_URL\` (must be published/live and listed in Firebase Auth Authorized domains — can also be updated in-app if Google Sign-In reports 404)"
             echo "- **Deep Link Callback**: \`com.chathub.app://auth\` (\`singleTask\`)"
             echo "- **APK Signing SHA-1**: \`$APK_SHA1\`"
             echo "- **Artifact**: Download \`ChatHub-APK\` below to install on Android"
             echo "- **Included Features**:"
-            echo "  - Resilient authentication: Chrome Custom Tabs + Google Identity Services fallback, Email sign-in/sign-up, Phone OTP, and backend cold-start auto-retries"
+            echo "  - Resilient authentication: Chrome Custom Tabs + Google Identity Services fallback, Email sign-in/sign-up, Phone OTP, pre-flight 404 protection & in-app live Server URL switcher"
             echo "  - Hold-to-record voice notes with signature Ding chime, live animated waveform bars, slide-left cancel, listen-before-send preview, and speech-synced text animation"
             echo "  - Real-time chats, groups, communities, channels & live typing bubbles"
             echo "  - Voice & video calling (email & phone accounts supported)"

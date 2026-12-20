@@ -20,7 +20,7 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { resolveApiUrl } from './endpoints';
+import { checkServerHealth, resolveApiUrl } from './endpoints';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -72,8 +72,42 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
   const handoffPageUrl = resolveApiUrl(`/?mobileAuth=${encodeURIComponent(sessionId)}`);
   if (!/^https?:\/\//i.test(handoffPageUrl)) {
     throw new Error(
-      'Mobile Google sign-in requires a configured HTTPS backend URL (VITE_API_BASE_URL).'
+      'Mobile Google sign-in requires a configured HTTPS server URL. Set your live server URL below.'
     );
+  }
+
+  // Verify the backend server & web handoff page are actually live before opening Chrome Custom Tabs
+  const health = await checkServerHealth();
+  if (!health.ok) {
+    if (health.status === 404) {
+      throw new Error(
+        'ChatHub server URL returned 404 (not published yet). Publish your app to make it live, or enter your live server URL below.'
+      );
+    }
+    throw new Error(
+      'Cannot reach the ChatHub server right now. Make sure the app is published or update your server URL below.'
+    );
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4000);
+    const pageCheck = await fetch(handoffPageUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    window.clearTimeout(timer);
+    if (pageCheck.status === 404) {
+      throw new Error(
+        'ChatHub sign-in page returned 404 (not published yet). Publish your app or enter your live server URL below.'
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('404')) {
+      throw err;
+    }
+    // Non-404 pre-flight issues (e.g. redirect/auth header) still allow Custom Tabs attempt
   }
 
   const pollUrl = resolveApiUrl(`/api/auth/mobile-session/${encodeURIComponent(sessionId)}`);
