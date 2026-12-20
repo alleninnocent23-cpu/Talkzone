@@ -1,5 +1,6 @@
 import React from 'react';
 import { X, Download } from 'lucide-react';
+import { useResolvedMedia } from '../lib/useResolvedMedia';
 
 interface MediaViewerProps {
   url: string;
@@ -9,11 +10,12 @@ interface MediaViewerProps {
 }
 
 export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClose }) => {
-  const isVideo = mime?.startsWith('video/') || /\.(mp4|webm)$/i.test(url);
+  const { url: resolvedUrl, isVideo: resolvedVideo } = useResolvedMedia(url);
+  const isVideo = Boolean(mime?.startsWith('video/') || resolvedVideo);
 
   return (
     <div
-      className="anim-backdrop-fade fixed inset-0 z-[95] bg-black/95 flex flex-col items-center justify-between p-4"
+      className="anim-backdrop-fade fixed inset-0 z-[125] bg-black/95 flex flex-col items-center justify-between p-4"
       onClick={onClose}
     >
       <div
@@ -23,7 +25,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
         <p className="text-[13px] text-zinc-200 truncate max-w-[70%]">{name || 'Media'}</p>
         <div className="flex items-center gap-2">
           <a
-            href={url}
+            href={resolvedUrl}
             download={name || 'chathub-media'}
             className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-90 text-white flex items-center justify-center transition-all"
             aria-label="Download media"
@@ -46,10 +48,17 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({ url, mime, name, onClo
         onClick={(e) => e.stopPropagation()}
       >
         {isVideo ? (
-          <video src={url} controls autoPlay playsInline className="max-h-[82vh] max-w-full rounded-2xl" />
+          <video
+            key={resolvedUrl}
+            src={resolvedUrl}
+            controls
+            autoPlay
+            playsInline
+            className="max-h-[82vh] max-w-full rounded-2xl"
+          />
         ) : (
           <img
-            src={url}
+            src={resolvedUrl}
             alt={name || 'Shared media'}
             referrerPolicy="no-referrer"
             className="max-h-[82vh] max-w-full rounded-2xl object-contain"

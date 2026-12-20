@@ -2,9 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Volume2, X } from 'lucide-react';
 import { getDeviceMediaUrl } from '../lib/deviceMedia';
 import {
-  deleteCustomSticker,
+  deleteCustomStickerAsync,
   getAllStickers,
   getStickerSections,
+  loadCustomStickersAsync,
+  onStickersChange,
   stickerHasSound,
   type StickerItem,
 } from '../lib/stickers';
@@ -85,7 +87,7 @@ const StickerTile: React.FC<StickerTileProps> = ({ sticker, onSelect, onDelete }
             onDelete(sticker.id);
           }}
           aria-label={`Delete ${sticker.label}`}
-          className="absolute -top-1 -left-1 w-5 h-5 rounded-full bg-rose-500/90 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity"
+          className="absolute -top-1 -left-1 w-5 h-5 rounded-full bg-rose-500/90 text-white flex items-center justify-center opacity-90 md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 transition-opacity shadow"
         >
           <Trash2 className="w-2.5 h-2.5" />
         </button>
@@ -99,6 +101,7 @@ interface StickerPickerProps {
   onOpenCreator: (sections: string[]) => void;
   onClose: () => void;
   refreshToken: number;
+  preferredSection?: string | null;
 }
 
 export const StickerPicker: React.FC<StickerPickerProps> = ({
@@ -106,19 +109,35 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
   onOpenCreator,
   onClose,
   refreshToken,
+  preferredSection,
 }) => {
   const [stickers, setStickers] = useState<StickerItem[]>(() => getAllStickers());
   const sections = getStickerSections(stickers);
   const [activeSection, setActiveSection] = useState<string>('Sound');
 
   useEffect(() => {
-    const next = getAllStickers();
-    setStickers(next);
-    const secs = getStickerSections(next);
-    if (!secs.includes(activeSection)) {
-      setActiveSection(secs[0] || 'My Stickers');
-    }
-  }, [refreshToken, activeSection]);
+    let alive = true;
+    const sync = async () => {
+      const custom = await loadCustomStickersAsync();
+      if (!alive) return;
+      const next = getAllStickers(custom);
+      setStickers(next);
+      const secs = getStickerSections(next);
+      if (preferredSection && secs.includes(preferredSection)) {
+        setActiveSection(preferredSection);
+      } else if (!secs.includes(activeSection)) {
+        setActiveSection(secs[0] || 'My Stickers');
+      }
+    };
+    sync();
+    const unsub = onStickersChange(() => {
+      sync();
+    });
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, [refreshToken, preferredSection]);
 
   const itemsInSection = stickers.filter((s) =>
     activeSection === 'My Stickers'
@@ -126,9 +145,9 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
       : s.section === activeSection
   );
 
-  const handleDelete = (id: string) => {
-    deleteCustomSticker(id);
-    setStickers(getAllStickers());
+  const handleDelete = async (id: string) => {
+    const nextCustom = await deleteCustomStickerAsync(id);
+    setStickers(getAllStickers(nextCustom));
   };
 
   return (
@@ -201,7 +220,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
 
       {activeSection === 'My Stickers' && itemsInSection.length === 0 && (
         <p className="text-[11px] text-zinc-400 text-center pb-1">
-          Tap + to create a custom sticker with optional sound. Saved on this phone.
+          Tap + to create a custom sticker with optional sound. Saved on your device.
         </p>
       )}
     </div>

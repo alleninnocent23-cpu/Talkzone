@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Film,
   Image as ImageIcon,
@@ -211,9 +212,9 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
     }
   };
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[92] flex flex-col justify-between overflow-hidden text-white"
+      className="fixed inset-0 z-[120] flex flex-col justify-between overflow-hidden text-white"
       style={{
         backgroundColor: current.type === 'text' ? current.backgroundColor : '#000000',
       }}
@@ -305,7 +306,7 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
       {/* Transparent caption input & bottom multi-slide strip */}
       <form
         onSubmit={handlePost}
-        className="relative z-20 flex-1 flex flex-col justify-between px-4 pb-5 pt-4"
+        className="relative z-20 flex-1 flex flex-col justify-between px-4 pt-4 pb-[max(1.75rem,calc(env(safe-area-inset-bottom)+1.25rem))]"
       >
         {/* Center caption only for text slides */}
         <div className="flex-1 flex items-center justify-center">
@@ -338,14 +339,16 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
           )}
 
           {/* Slide strip allowing multiple images & videos in one post + add button */}
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+          <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar pt-2 pb-1">
             {slides.map((s, idx) => (
               <div key={s.id} className="relative shrink-0">
                 <button
                   type="button"
                   onClick={() => setActiveIdx(idx)}
                   className={`relative w-12 h-14 rounded-xl overflow-hidden border-2 transition ${
-                    idx === activeIdx ? 'border-[#25d366] scale-105' : 'border-white/25 opacity-80'
+                    idx === activeIdx
+                      ? 'border-[#25d366] ring-2 ring-[#25d366]/35 opacity-100'
+                      : 'border-white/25 opacity-80'
                   }`}
                   style={{
                     backgroundColor: s.type === 'text' ? s.backgroundColor : '#111',
@@ -381,16 +384,18 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
               </div>
             ))}
 
-            <button
-              type="button"
-              onClick={() => mediaInputRef.current?.click()}
-              disabled={addingMedia}
-              aria-label="Add another photo or video to this post"
-              className="w-12 h-14 rounded-xl border border-dashed border-white/40 bg-white/10 hover:bg-white/20 backdrop-blur-md flex flex-col items-center justify-center gap-0.5 shrink-0 text-white"
-            >
-              <Plus className="w-4 h-4" />
-              <span className="text-[8.5px] font-medium">Add</span>
-            </button>
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => mediaInputRef.current?.click()}
+                disabled={addingMedia}
+                aria-label="Add another photo or video to this post"
+                className="w-12 h-14 rounded-xl border-2 border-dashed border-white/40 bg-white/10 hover:bg-white/20 backdrop-blur-md flex flex-col items-center justify-center gap-0.5 text-white"
+              >
+                <Plus className="w-4 h-4" />
+                <span className="text-[8.5px] font-medium">Add</span>
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-3">
@@ -407,6 +412,7 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
           </div>
         </div>
       </form>
-    </div>
+    </div>,
+    document.body
   );
 };

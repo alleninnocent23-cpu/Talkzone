@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Image as ImageIcon,
   Mic,
@@ -19,7 +20,7 @@ import {
 import {
   STICKER_SOUND_PRESETS,
   playStickerSoundPreset,
-  saveCustomSticker,
+  saveCustomStickerAsync,
   type StickerItem,
   type StickerSoundPreset,
 } from '../lib/stickers';
@@ -196,10 +197,19 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
           await saveDeviceMedia(mediaId, mediaFile, mediaMime, mediaFile.name);
         } else {
           kind = 'image';
-          const compressed = await compressImageFile(mediaFile, 512, 0.86);
-          const blob = dataUrlToBlob(compressed);
-          mediaMime = blob.type || 'image/jpeg';
-          await saveDeviceMedia(mediaId, blob, mediaMime, mediaFile.name);
+          let savedBlob: Blob = mediaFile;
+          let resolvedMime = mediaFile.type || 'image/jpeg';
+          try {
+            const compressed = await compressImageFile(mediaFile, 512, 0.86);
+            if (compressed.startsWith('data:')) {
+              savedBlob = dataUrlToBlob(compressed);
+              resolvedMime = savedBlob.type || resolvedMime;
+            }
+          } catch {
+            savedBlob = mediaFile;
+          }
+          mediaMime = resolvedMime;
+          await saveDeviceMedia(mediaId, savedBlob, mediaMime, mediaFile.name);
         }
       }
 
@@ -227,12 +237,12 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
         createdAt: Date.now(),
       };
 
-      saveCustomSticker(item);
+      await saveCustomStickerAsync(item);
       onCreated(item);
-      onNotify(`Saved sticker to "${targetSection}" on this device`);
+      onNotify(`Saved sticker to "${targetSection}" on your device`);
       onClose();
-    } catch {
-      onNotify('Could not save sticker');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not save sticker to device');
     } finally {
       setSaving(false);
     }
@@ -243,8 +253,8 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
     ((soundMode === 'file' || soundMode === 'record') && Boolean(soundBlob)) ||
     (mode === 'media' && mediaIsVideo);
 
-  return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+  return createPortal(
+    <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
       <div className="w-full max-w-sm rounded-[28px] bg-[#181918] border border-white/[0.1] p-5 shadow-2xl max-h-[90vh] overflow-y-auto no-scrollbar">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-[17px] font-semibold text-white">Create sticker</h3>
@@ -535,6 +545,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
           </button>
         </form>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

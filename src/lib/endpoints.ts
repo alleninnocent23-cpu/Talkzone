@@ -66,6 +66,24 @@ export function resolveApiUrl(input: string): string {
   return path;
 }
 
+export function resolveMediaUrl(url?: string | null): string {
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('local:') ||
+    /^https?:\/\//i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('/uploads/')) {
+    return resolveApiUrl(trimmed);
+  }
+  return trimmed;
+}
+
 export function resolveWsUrl(token: string): string {
   const base = getApiBaseUrl();
   if (base) {

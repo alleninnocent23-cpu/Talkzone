@@ -12,6 +12,9 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 concurrency:
   group: chathub-apk-${{ github.ref }}
   cancel-in-progress: true
@@ -25,10 +28,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 24
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '22'
 
       - name: Set up Java 21 (Temurin)
         uses: actions/setup-java@v4
@@ -78,7 +81,24 @@ jobs:
           npm run build
           test -f dist/index.html
           test -f dist/manifest.json
+          test -f dist/sw.js
           echo "Built dist/ bundle targeting $VITE_API_BASE_URL"
+
+      - name: Smoke-test backend server startup & health endpoint
+        run: |
+          NODE_ENV=production PORT=3456 npx tsx server.ts > /tmp/chathub-server.log 2>&1 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3456/api/health 2>/dev/null | grep -q '"ok":true'; then
+              echo "Backend server ESM startup & /api/health passed."
+              exit 0
+            fi
+            sleep 0.5
+          done
+          cat /tmp/chathub-server.log
+          echo "ERROR: Backend server failed to start or pass /api/health." >&2
+          exit 1
 
       - name: Prepare & sync Capacitor Android project
         env:
@@ -337,6 +357,15 @@ jobs:
           print(f"Configured {path} for auth cookies, IndexedDB, autoplay video backgrounds, and dark system bars.")
           PYEOF
 
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT/licenses"
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            set +o pipefail
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          fi
+
       - name: Build Android debug APK
         working-directory: android
         run: |
@@ -381,16 +410,16 @@ jobs:
             echo "- **Artifact**: Download \`ChatHub-APK\` below to install on Android"
             echo "- **Included Features**:"
             echo "  - Resilient authentication: Chrome Custom Tabs + Google Identity Services fallback, Email sign-in/sign-up, Phone OTP, pre-flight 404 protection & in-app live Server URL switcher"
-            echo "  - Hold-to-record voice notes with signature Ding chime, live animated waveform bars, slide-left cancel, listen-before-send preview, and speech-synced text animation"
+            echo "  - End-to-end encrypted direct text messages (ECDH P-256 + HKDF + AES-256-GCM)"
+            echo "  - Disappearing messages, Clear Chat, Message Forwarding, Starred Messages & Shared Media/Files/Links browser"
+            echo "  - Custom chat folder organization & full offline IndexedDB caching for accounts, messages, statuses, stickers & backgrounds"
+            echo "  - Background Web Push (VAPID + Service Worker) & native Android local notifications"
+            echo "  - Multi-peer WebRTC group & 1-on-1 voice/video calling (email & phone accounts supported)"
+            echo "  - Hold-to-record voice notes with signature Ding chime, live animated waveform bars, slide-left cancel, listen-before-send preview & speech-synced text"
             echo "  - Real-time chats, groups, communities, channels & live typing bubbles"
-            echo "  - Voice & video calling (email & phone accounts supported)"
-            echo "  - Downward transparent-fade pic header with fast swipe-up shrink, fast custom photo/video backgrounds & smooth app-wide animations"
-            echo "  - Profile preview popup on avatar tap & Profile Settings on own portrait tap"
-            echo "  - Multi-slide photo, video & text statuses with duration progress lines, hold-to-pause & transparent captions"
-            echo "  - Device-local IndexedDB storage for photos, videos, custom chat/UI video backgrounds & sound stickers"
-            echo "  - Custom sticker creator, sticker-style chat sounds (bubble sent, typing, emoji popup) & non-flickering hold-to-react popups"
-            echo "  - Add contacts with Invite flow, chat date dividers, started-date badges & Load earlier messages pagination"
-            echo "  - Interactive Maya Lin demo chat and ChatHub launcher/notification icons"
+            echo "  - Downward transparent-fade pic header with fast swipe-up shrink, custom photo/video backgrounds & smooth app-wide animations"
+            echo "  - Multi-slide photo, video & text statuses with duration progress bars, hold-to-pause & transparent captions"
+            echo "  - Custom sticker creator, sound stickers, reactions & ChatHub launcher/notification system icons"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload ChatHub Debug APK

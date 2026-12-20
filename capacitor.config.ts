@@ -11,6 +11,12 @@ const config: CapacitorConfig = {
     allowMixedContent: false,
     backgroundColor: '#0c0d0c',
   },
+  plugins: {
+    LocalNotifications: {
+      smallIcon: 'ic_stat_chathub',
+      iconColor: '#25d366',
+    },
+  },
 };
 
 export default config;

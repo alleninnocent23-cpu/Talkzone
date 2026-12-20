@@ -106,7 +106,7 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3 pt-24 pb-28 space-y-4 no-scrollbar">
+      <div className="flex-1 overflow-y-auto px-3 pt-24 pb-32 space-y-4 no-scrollbar">
         {/* Status row */}
         <div className="rounded-[28px] bg-[#181918]/95 border border-white/[0.06] p-4">
           <div className="flex items-center justify-between mb-3">
@@ -125,8 +125,8 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
               onClick={() => setShowEditor(true)}
               className="flex flex-col items-center gap-1.5 shrink-0"
             >
-              <div className="relative">
-                <Avatar src={me.avatarUrl || undefined} name={me.displayName} size="lg" zoomGeneratedCircle={false} />
+              <div className="relative p-[2px] rounded-full border-2 border-transparent">
+                <Avatar src={me.avatarUrl || undefined} name={me.displayName} size="md" zoomGeneratedCircle={false} />
                 <span className="absolute bottom-0 right-0 w-5 h-5 rounded-full bg-[#22c55e] text-[#09120b] flex items-center justify-center border-2 border-[#181918]">
                   <Plus className="w-3 h-3 stroke-[3]" />
                 </span>

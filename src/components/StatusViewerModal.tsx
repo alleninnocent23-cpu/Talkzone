@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Eye, HardDrive, Loader2, Trash2, Volume2, VolumeX, X } from 'lucide-react';
 import type { DbUser, StatusItem } from '../types';
 import { api } from '../lib/api';
+import { resolveMediaUrl } from '../lib/endpoints';
 import {
   extractLocalMediaId,
   getDeviceMediaUrl,
@@ -93,7 +95,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
     }
 
     if (!isLocalMediaRef(url)) {
-      setResolvedUrl(url);
+      setResolvedUrl(resolveMediaUrl(url));
       setMediaState('ready');
       return;
     }
@@ -244,9 +246,9 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
 
   const isTextOnly = activeSlide.type === 'text';
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-[95] flex flex-col justify-between overflow-hidden select-none touch-none text-white"
+      className="fixed inset-0 z-[120] flex flex-col justify-between overflow-hidden select-none touch-none text-white"
       style={{
         backgroundColor: isTextOnly ? activeSlide.backgroundColor || '#14532d' : '#000000',
       }}
@@ -457,6 +459,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

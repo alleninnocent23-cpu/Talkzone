@@ -1,8 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { ConversationSummary } from '../types';
 import {
   Archive,
   BellOff,
+  Eraser,
+  Folder,
+  Lock,
   MessageSquare,
   MoreHorizontal,
   Pin,
@@ -10,18 +13,22 @@ import {
   Trash2,
   Users,
   Megaphone,
+  Check,
 } from 'lucide-react';
+import { decryptDirectText, isE2eeMetadata } from '../lib/crypto';
 import { Avatar } from './Avatar';
 
 interface ChatListProps {
   conversations: ConversationSummary[];
   onlineUserIds?: Set<number>;
   statusUserIds?: Set<number>;
+  customFilters?: string[];
   onSelect: (conv: ConversationSummary) => void;
   onAvatarClick?: (conv: ConversationSummary) => void;
   onAction: (
     conv: ConversationSummary,
-    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'delete'
+    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'folder' | 'clear' | 'delete',
+    folderName?: string | null
   ) => void;
   emptyTitle?: string;
   emptyHint?: string;
@@ -47,6 +54,7 @@ export const ChatList: React.FC<ChatListProps> = ({
   conversations,
   onlineUserIds,
   statusUserIds,
+  customFilters = [],
   onSelect,
   onAvatarClick,
   onAction,
@@ -54,6 +62,47 @@ export const ChatList: React.FC<ChatListProps> = ({
   emptyHint = 'Tap + above to find someone on ChatHub or start a group.',
 }) => {
   const [menuId, setMenuId] = useState<number | null>(null);
+  const [folderMenuId, setFolderMenuId] = useState<number | null>(null);
+  const [decryptedPreviews, setDecryptedPreviews] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let alive = true;
+    const encryptedConvs = conversations.filter(
+      (c) =>
+        c.lastMessage &&
+        !c.lastMessage.isDeletedEveryone &&
+        c.lastMessage.type === 'text' &&
+        isE2eeMetadata(c.lastMessage.metadata)
+    );
+    if (encryptedConvs.length === 0) return;
+
+    Promise.all(
+      encryptedConvs.map(async (c) => {
+        const msg = c.lastMessage!;
+        const key = `${c.id}:${msg.id}`;
+        const res = await decryptDirectText({
+          metadata: msg.metadata,
+          body: msg.body,
+          peerPublicKeyJwk: c.otherUser?.publicKeyJwk,
+          cacheKey: `msg:${msg.id}`,
+        });
+        return [key, res.text] as const;
+      })
+    ).then((entries) => {
+      if (!alive) return;
+      setDecryptedPreviews((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of entries) {
+          next[k] = v;
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      alive = false;
+    };
+  }, [conversations]);
 
   if (conversations.length === 0) {
     return (
@@ -70,6 +119,16 @@ export const ChatList: React.FC<ChatListProps> = ({
   return (
     <div className="mx-3 mt-1 mb-28 rounded-[28px] bg-[#181918]/95 border border-white/[0.06] overflow-visible shadow-[0_12px_40px_rgba(0,0,0,0.45)]">
       {conversations.map((conv, idx) => {
+        const isLastE2ee = Boolean(
+          conv.lastMessage &&
+            !conv.lastMessage.isDeletedEveryone &&
+            isE2eeMetadata(conv.lastMessage.metadata)
+        );
+        const decryptedText =
+          conv.lastMessage && isLastE2ee
+            ? decryptedPreviews[`${conv.id}:${conv.lastMessage.id}`] || '🔒 Encrypted message'
+            : conv.lastMessage?.body || '';
+
         const preview = conv.lastMessage
           ? conv.lastMessage.isDeletedEveryone
             ? 'This message was deleted'
@@ -85,7 +144,7 @@ export const ChatList: React.FC<ChatListProps> = ({
             ? 'Location'
             : conv.lastMessage.type === 'poll'
             ? `Poll: ${conv.lastMessage.body}`
-            : conv.lastMessage.body
+            : decryptedText
           : conv.description || 'No messages yet';
 
         const timeStr = conv.lastMessage
@@ -153,6 +212,11 @@ export const ChatList: React.FC<ChatListProps> = ({
                     <h3 className="text-[15px] font-semibold text-[#f4f5f4] truncate tracking-[-0.01em]">
                       {conv.name}
                     </h3>
+                    {conv.folder && (
+                      <span className="text-[10.5px] text-[#25d366]/90 font-medium truncate max-w-[70px]">
+                        · {conv.folder}
+                      </span>
+                    )}
                   </div>
                   <span
                     className={`text-[12px] whitespace-nowrap shrink-0 tabular-nums ${
@@ -165,11 +229,12 @@ export const ChatList: React.FC<ChatListProps> = ({
 
                 <div className="flex items-center justify-between gap-2">
                   <p
-                    className={`text-[13.5px] truncate leading-snug ${
+                    className={`text-[13.5px] truncate leading-snug flex items-center gap-1 ${
                       conv.unreadCount > 0 ? 'text-zinc-200 font-medium' : 'text-[#8e908e]'
                     }`}
                   >
-                    {preview}
+                    {isLastE2ee && <Lock className="w-3 h-3 text-[#25d366] shrink-0 inline" />}
+                    <span className="truncate">{preview}</span>
                   </p>
 
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -194,6 +259,7 @@ export const ChatList: React.FC<ChatListProps> = ({
                 aria-label={`Options for ${conv.name}`}
                 onClick={(e) => {
                   e.stopPropagation();
+                  setFolderMenuId(null);
                   setMenuId((curr) => (curr === conv.id ? null : conv.id));
                 }}
                 className="w-8 h-8 rounded-full flex items-center justify-center text-zinc-500 hover:text-white hover:bg-white/[0.08] opacity-60 group-hover:opacity-100 transition"
@@ -202,73 +268,140 @@ export const ChatList: React.FC<ChatListProps> = ({
               </button>
 
               {menuId === conv.id && (
-                <div className="anim-pop-in origin-top-right absolute right-0 top-9 z-40 w-44 rounded-2xl bg-[#1f201f] border border-white/[0.1] shadow-2xl py-1 overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onAction(conv, 'pin');
-                      setMenuId(null);
-                    }}
-                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
-                  >
-                    <Pin className="w-3.5 h-3.5 text-zinc-400" />
-                    <span>{conv.isPinned ? 'Unpin' : 'Pin chat'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onAction(conv, 'favorite');
-                      setMenuId(null);
-                    }}
-                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
-                  >
-                    <Star className="w-3.5 h-3.5 text-amber-400" />
-                    <span>{conv.isFavorite ? 'Unfavorite' : 'Favorite'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onAction(conv, 'mute');
-                      setMenuId(null);
-                    }}
-                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
-                  >
-                    <BellOff className="w-3.5 h-3.5 text-zinc-400" />
-                    <span>{conv.isMuted ? 'Unmute' : 'Mute'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onAction(conv, 'archive');
-                      setMenuId(null);
-                    }}
-                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
-                  >
-                    <Archive className="w-3.5 h-3.5 text-zinc-400" />
-                    <span>{conv.isArchived ? 'Unarchive' : 'Archive'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onAction(conv, 'unread');
-                      setMenuId(null);
-                    }}
-                    className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5 text-zinc-400" />
-                    <span>Mark unread</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onAction(conv, 'delete');
-                      setMenuId(null);
-                    }}
-                    className="w-full px-3.5 py-2 text-[12.5px] text-rose-400 hover:bg-rose-500/10 flex items-center gap-2.5 text-left"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete chat</span>
-                  </button>
+                <div className="anim-pop-in origin-top-right absolute right-0 top-9 z-40 w-48 rounded-2xl bg-[#1f201f] border border-white/[0.1] shadow-2xl py-1 overflow-hidden">
+                  {folderMenuId === conv.id ? (
+                    <>
+                      <div className="px-3.5 py-1.5 text-[11px] font-semibold text-zinc-400 border-b border-white/[0.06] flex items-center justify-between">
+                        <span>Assign folder</span>
+                        <button
+                          type="button"
+                          onClick={() => setFolderMenuId(null)}
+                          className="text-[#25d366]"
+                        >
+                          Back
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'folder', null);
+                          setFolderMenuId(null);
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-zinc-200 hover:bg-white/[0.06] flex items-center justify-between text-left"
+                      >
+                        <span>None</span>
+                        {!conv.folder && <Check className="w-3.5 h-3.5 text-[#25d366]" />}
+                      </button>
+                      {customFilters.map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => {
+                            onAction(conv, 'folder', f);
+                            setFolderMenuId(null);
+                            setMenuId(null);
+                          }}
+                          className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center justify-between text-left"
+                        >
+                          <span className="truncate">{f}</span>
+                          {conv.folder === f && <Check className="w-3.5 h-3.5 text-[#25d366]" />}
+                        </button>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'pin');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                      >
+                        <Pin className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>{conv.isPinned ? 'Unpin' : 'Pin chat'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'favorite');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                      >
+                        <Star className="w-3.5 h-3.5 text-amber-400" />
+                        <span>{conv.isFavorite ? 'Unfavorite' : 'Favorite'}</span>
+                      </button>
+                      {customFilters.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFolderMenuId(conv.id)}
+                          className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                        >
+                          <Folder className="w-3.5 h-3.5 text-[#25d366]" />
+                          <span className="truncate">
+                            {conv.folder ? `Folder: ${conv.folder}` : 'Move to folder'}
+                          </span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'mute');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                      >
+                        <BellOff className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>{conv.isMuted ? 'Unmute' : 'Mute'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'archive');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                      >
+                        <Archive className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>{conv.isArchived ? 'Unarchive' : 'Archive'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'unread');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>Mark unread</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'clear');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-amber-300 hover:bg-amber-500/10 flex items-center gap-2.5 text-left"
+                      >
+                        <Eraser className="w-3.5 h-3.5" />
+                        <span>Clear chat</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'delete');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-rose-400 hover:bg-rose-500/10 flex items-center gap-2.5 text-left"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete chat</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>

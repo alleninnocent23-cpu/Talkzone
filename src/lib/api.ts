@@ -7,6 +7,7 @@ import type {
   DbUser,
   PublicUser,
   SessionEntry,
+  StarredMessageEntry,
   StatusItem,
 } from '../types';
 
@@ -292,10 +293,14 @@ export const api = {
     const res = await authFetch(`/api/conversations/${convId}/read`, { method: 'POST' });
     await jsonOrThrow(res);
   },
-  async editMessage(id: number, body: string): Promise<void> {
+  async editMessage(
+    id: number,
+    body: string,
+    metadata?: Record<string, unknown> | null
+  ): Promise<void> {
     const res = await authFetch(`/api/messages/${id}`, {
       method: 'PATCH',
-      body: JSON.stringify({ body }),
+      body: JSON.stringify(metadata !== undefined ? { body, metadata } : { body }),
     });
     await jsonOrThrow(res);
   },
@@ -314,6 +319,11 @@ export const api = {
     const res = await authFetch(`/api/messages/${id}/star`, { method: 'POST' });
     return jsonOrThrow(res);
   },
+  async getStarredMessages(): Promise<StarredMessageEntry[]> {
+    const res = await authFetch('/api/messages/starred');
+    const data = await jsonOrThrow<{ starred: StarredMessageEntry[] }>(res);
+    return data.starred;
+  },
   async pinMessage(id: number): Promise<{ isPinned: boolean }> {
     const res = await authFetch(`/api/messages/${id}/pin`, { method: 'POST' });
     return jsonOrThrow(res);
@@ -325,10 +335,27 @@ export const api = {
     });
     await jsonOrThrow(res);
   },
-  async exportChat(convId: number): Promise<Blob> {
-    const res = await authFetch(`/api/conversations/${convId}/export`);
-    if (!res.ok) throw new Error('Export failed');
-    return res.blob();
+  async getVapidPublicKey(): Promise<string> {
+    const res = await authFetch('/api/push/vapid-public-key');
+    const data = await jsonOrThrow<{ publicKey: string }>(res);
+    return data.publicKey;
+  },
+  async subscribeWebPush(sub: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+  }): Promise<void> {
+    const res = await authFetch('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(sub),
+    });
+    await jsonOrThrow(res);
+  },
+  async unsubscribeWebPush(endpoint?: string): Promise<void> {
+    const res = await authFetch('/api/push/subscribe', {
+      method: 'DELETE',
+      body: JSON.stringify(endpoint ? { endpoint } : {}),
+    });
+    await jsonOrThrow(res);
   },
   async globalSearch(q: string): Promise<{
     messages: Array<{ id: number; conversationId: number; body: string; senderName: string; createdAt: string }>;
@@ -432,7 +459,13 @@ export function compressImageFile(file: File, maxDim = 1280, quality = 0.82): Pr
           return;
         }
         ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', quality));
+        const keepPng = file.type === 'image/png' || file.type === 'image/webp';
+        resolve(
+          canvas.toDataURL(
+            keepPng ? (file.type as 'image/png' | 'image/webp') : 'image/jpeg',
+            quality
+          )
+        );
       };
       img.src = String(reader.result);
     };

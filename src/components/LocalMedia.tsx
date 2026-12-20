@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Download, HardDrive, Loader2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { resolveMediaUrl } from '../lib/endpoints';
 import {
   downloadDeviceMedia,
   extractLocalMediaId,
@@ -26,17 +27,16 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
 }) => {
   const localRef = isLocalMediaRef(mediaUrl);
   const mediaId = localRef ? extractLocalMediaId(mediaUrl) : '';
+  const directRemoteUrl = localRef ? null : resolveMediaUrl(mediaUrl);
 
-  const [resolvedUrl, setResolvedUrl] = useState<string | null>(
-    localRef ? null : mediaUrl
-  );
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(directRemoteUrl);
   const [status, setStatus] = useState<'loading' | 'ready' | 'missing'>(
     localRef ? 'loading' : 'ready'
   );
 
   useEffect(() => {
     if (!localRef) {
-      setResolvedUrl(mediaUrl);
+      setResolvedUrl(resolveMediaUrl(mediaUrl));
       setStatus('ready');
       return;
     }

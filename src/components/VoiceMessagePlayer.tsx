@@ -1,5 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Mic, Pause, Play } from 'lucide-react';
+import { api } from '../lib/api';
+import {
+  extractLocalMediaId,
+  getDeviceMediaUrl,
+  isLocalMediaRef,
+  saveDeviceMedia,
+} from '../lib/deviceMedia';
 import { resolveApiUrl } from '../lib/endpoints';
 
 export interface VoiceWordTiming {
@@ -89,10 +96,50 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   mine = false,
   compact = false,
 }) => {
-  const resolvedSrc = useMemo(() => {
+  const isLocal = isLocalMediaRef(src);
+  const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
+    if (isLocal) return '';
     if (src.startsWith('blob:') || src.startsWith('data:')) return src;
     return resolveApiUrl(src);
-  }, [src]);
+  });
+
+  useEffect(() => {
+    if (!isLocal) {
+      setResolvedSrc(
+        src.startsWith('blob:') || src.startsWith('data:') ? src : resolveApiUrl(src)
+      );
+      return;
+    }
+    let alive = true;
+    const mediaId = extractLocalMediaId(src);
+    const load = async () => {
+      const cached = await getDeviceMediaUrl(mediaId);
+      if (!alive) return;
+      if (cached) {
+        setResolvedSrc(cached);
+        return;
+      }
+      try {
+        const fetched = await api.fetchRelayMedia(mediaId);
+        if (!alive) return;
+        await saveDeviceMedia(
+          mediaId,
+          fetched.blob,
+          fetched.mime || 'audio/webm',
+          fetched.fileName || 'voice-note.webm'
+        );
+        api.ackRelayMedia(mediaId).catch(() => {});
+        const savedUrl = await getDeviceMediaUrl(mediaId);
+        if (alive && savedUrl) setResolvedSrc(savedUrl);
+      } catch {
+        // leave empty if unavailable
+      }
+    };
+    load();
+    return () => {
+      alive = false;
+    };
+  }, [src, isLocal]);
 
   const bars = useMemo(() => normalizeWaveform(waveform, BAR_COUNT), [waveform]);
 

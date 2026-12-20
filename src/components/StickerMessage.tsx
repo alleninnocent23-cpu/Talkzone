@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
+import { api } from '../lib/api';
 import {
   extractLocalMediaId,
   getDeviceMediaUrl,
   isLocalMediaRef,
+  saveDeviceMedia,
 } from '../lib/deviceMedia';
 import {
   playStickerSoundPreset,
@@ -58,20 +60,63 @@ export const StickerMessage: React.FC<StickerMessageProps> = ({
     }
     let alive = true;
     const id = extractLocalMediaId(mediaUrl);
-    getDeviceMediaUrl(id).then((res) => {
-      if (alive) setResolvedUrl(res);
-    });
+    const load = async () => {
+      const cached = await getDeviceMediaUrl(id);
+      if (!alive) return;
+      if (cached) {
+        setResolvedUrl(cached);
+        return;
+      }
+      try {
+        const fetched = await api.fetchRelayMedia(id);
+        if (!alive) return;
+        await saveDeviceMedia(
+          id,
+          fetched.blob,
+          fetched.mime || (kind === 'video' ? 'video/mp4' : 'image/webp'),
+          fetched.fileName || metadata.label || 'sticker'
+        );
+        api.ackRelayMedia(id).catch(() => {});
+        const savedUrl = await getDeviceMediaUrl(id);
+        if (alive && savedUrl) setResolvedUrl(savedUrl);
+      } catch {
+        // Fallback label renders cleanly if expired
+      }
+    };
+    load();
     return () => {
       alive = false;
     };
-  }, [mediaUrl]);
+  }, [mediaUrl, kind, metadata.label]);
 
   useEffect(() => {
     if (!metadata.soundMediaId) return;
     let alive = true;
-    getDeviceMediaUrl(metadata.soundMediaId).then((res) => {
-      if (alive) setSoundUrl(res);
-    });
+    const soundId = metadata.soundMediaId;
+    const loadSound = async () => {
+      const cached = await getDeviceMediaUrl(soundId);
+      if (!alive) return;
+      if (cached) {
+        setSoundUrl(cached);
+        return;
+      }
+      try {
+        const fetched = await api.fetchRelayMedia(soundId);
+        if (!alive) return;
+        await saveDeviceMedia(
+          soundId,
+          fetched.blob,
+          fetched.mime || 'audio/webm',
+          fetched.fileName || 'sticker-sound'
+        );
+        api.ackRelayMedia(soundId).catch(() => {});
+        const savedUrl = await getDeviceMediaUrl(soundId);
+        if (alive && savedUrl) setSoundUrl(savedUrl);
+      } catch {
+        // ignore if relay expired
+      }
+    };
+    loadSound();
     return () => {
       alive = false;
     };

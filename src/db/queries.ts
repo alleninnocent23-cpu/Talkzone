@@ -326,6 +326,8 @@ export async function listConversationsForUser(userId: number) {
               senderName: last.senderName,
               type: last.msg.type,
               body: last.msg.isDeletedEveryone ? 'This message was deleted' : last.msg.body,
+              metadata: last.msg.isDeletedEveryone ? null : last.msg.metadata,
+              forwardedFromId: last.msg.forwardedFromId,
               createdAt: last.msg.createdAt.toISOString(),
               isDeletedEveryone: last.msg.isDeletedEveryone,
             }
@@ -592,6 +594,97 @@ export async function searchUsersQuery(q: string, currentUserId: number) {
         .limit(30);
 
   return rows.map((u) => serializePublicUser(u));
+}
+
+export async function listStarredMessagesForUser(userId: number) {
+  const now = new Date();
+  const rows = await db
+    .select({
+      starredAt: starredMessages.createdAt,
+      msg: messages,
+      senderName: users.displayName,
+      conv: conversations,
+      clearedAt: conversationMembers.clearedAt,
+    })
+    .from(starredMessages)
+    .innerJoin(messages, eq(starredMessages.messageId, messages.id))
+    .innerJoin(users, eq(messages.senderId, users.id))
+    .innerJoin(conversations, eq(messages.conversationId, conversations.id))
+    .innerJoin(
+      conversationMembers,
+      and(
+        eq(conversationMembers.conversationId, conversations.id),
+        eq(conversationMembers.userId, userId),
+        eq(conversationMembers.status, 'active')
+      )
+    )
+    .where(
+      and(
+        eq(starredMessages.userId, userId),
+        eq(messages.isDeletedEveryone, false),
+        or(isNull(messages.expiresAt), gt(messages.expiresAt, now))!
+      )
+    )
+    .orderBy(desc(starredMessages.createdAt))
+    .limit(100);
+
+  if (rows.length === 0) return [];
+
+  const deletedRows = await db
+    .select({ messageId: messageDeletions.messageId })
+    .from(messageDeletions)
+    .where(eq(messageDeletions.userId, userId));
+  const hiddenIds = new Set(deletedRows.map((d) => d.messageId));
+
+  const directConvIds = rows.filter((r) => r.conv.type === 'direct').map((r) => r.conv.id);
+  const directPeerMap = new Map<number, { displayName: string; publicKeyJwk: string | null }>();
+  if (directConvIds.length > 0) {
+    const peers = await db
+      .select({
+        conversationId: conversationMembers.conversationId,
+        userId: users.id,
+        displayName: users.displayName,
+        publicKeyJwk: users.publicKeyJwk,
+      })
+      .from(conversationMembers)
+      .innerJoin(users, eq(conversationMembers.userId, users.id))
+      .where(
+        and(
+          inArray(conversationMembers.conversationId, directConvIds),
+          ne(conversationMembers.userId, userId)
+        )
+      );
+    for (const p of peers) {
+      directPeerMap.set(p.conversationId, {
+        displayName: p.displayName,
+        publicKeyJwk: p.publicKeyJwk,
+      });
+    }
+  }
+
+  return rows
+    .filter((r) => !hiddenIds.has(r.msg.id))
+    .filter((r) => !r.clearedAt || r.msg.createdAt.getTime() > r.clearedAt.getTime())
+    .map((r) => {
+      const peer = r.conv.type === 'direct' ? directPeerMap.get(r.conv.id) : undefined;
+      return {
+        id: r.msg.id,
+        conversationId: r.msg.conversationId,
+        conversationName:
+          r.conv.type === 'direct' && peer ? peer.displayName : r.conv.name || 'Conversation',
+        conversationType: r.conv.type,
+        otherPublicKeyJwk: peer?.publicKeyJwk ?? null,
+        senderId: r.msg.senderId,
+        senderName: r.senderName,
+        type: r.msg.type,
+        body: r.msg.body,
+        mediaUrl: r.msg.mediaUrl,
+        mediaName: r.msg.mediaName,
+        metadata: r.msg.metadata,
+        createdAt: r.msg.createdAt.toISOString(),
+        starredAt: r.starredAt.toISOString(),
+      };
+    });
 }
 
 export const generateInviteCode = () => crypto.randomBytes(6).toString('base64url');

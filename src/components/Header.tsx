@@ -10,7 +10,7 @@ import {
   Info,
 } from 'lucide-react';
 import { TALKZONE_LOGO_URL } from '../data';
-import { isVideoMedia } from '../lib/media';
+import { useResolvedMedia } from '../lib/useResolvedMedia';
 import { frameStyle, type AvatarFrame } from '../lib/appearance';
 
 export const HERO_HEIGHT = 304;
@@ -42,10 +42,11 @@ export const HeroBackdrop: React.FC<HeroBackdropProps> = ({
   hasCustomAppBg = false,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
+  const { url: resolvedAvatar, isVideo } = useResolvedMedia(profileAvatar);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [profileAvatar]);
+  }, [profileAvatar, resolvedAvatar]);
 
   const p = Math.min(1, Math.max(0, scrollProgress));
   // Snappy ease-out curve so swiping up immediately shrinks the pic header fast
@@ -90,26 +91,29 @@ export const HeroBackdrop: React.FC<HeroBackdropProps> = ({
             'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.95) 36%, rgba(0,0,0,0.52) 68%, rgba(0,0,0,0.14) 88%, rgba(0,0,0,0) 100%)',
         }}
       >
-        {imgFailed ? (
+        {imgFailed || !resolvedAvatar ? (
           <div className="w-full h-full bg-gradient-to-br from-zinc-400 via-zinc-500 to-zinc-800 flex items-center justify-center">
             <span className="text-6xl font-semibold text-white/90">
               {profileName.slice(0, 1).toUpperCase()}
             </span>
           </div>
-        ) : isVideoMedia(profileAvatar) ? (
+        ) : isVideo ? (
           <video
-            src={profileAvatar}
+            key={resolvedAvatar}
+            src={resolvedAvatar}
             autoPlay
             muted
             loop
             playsInline
+            preload="auto"
+            disablePictureInPicture
             style={profileFrame ? frameStyle(profileFrame) : undefined}
             onError={() => setImgFailed(true)}
             className="w-full h-full object-cover object-[50%_20%] select-none"
           />
         ) : (
           <img
-            src={profileAvatar}
+            src={resolvedAvatar}
             alt={`${profileName} profile picture`}
             referrerPolicy="no-referrer"
             style={profileFrame ? frameStyle(profileFrame) : undefined}
@@ -173,10 +177,11 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const { url: resolvedAvatar, isVideo } = useResolvedMedia(profileAvatar);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [profileAvatar]);
+  }, [profileAvatar, resolvedAvatar]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -249,24 +254,27 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             boxShadow: '0 4px 18px rgba(0,0,0,0.45)',
           }}
         >
-          {imgFailed ? (
+          {imgFailed || !resolvedAvatar ? (
             <div className="w-full h-full bg-zinc-600 flex items-center justify-center text-white text-sm font-semibold">
               {profileName.slice(0, 1).toUpperCase()}
             </div>
-          ) : isVideoMedia(profileAvatar) ? (
+          ) : isVideo ? (
             <video
-              src={profileAvatar}
+              key={resolvedAvatar}
+              src={resolvedAvatar}
               autoPlay
               muted
               loop
               playsInline
+              preload="auto"
+              disablePictureInPicture
               style={profileFrame ? frameStyle(profileFrame) : undefined}
               onError={() => setImgFailed(true)}
               className="w-full h-full object-cover object-center"
             />
           ) : (
             <img
-              src={profileAvatar}
+              src={resolvedAvatar}
               alt={profileName}
               referrerPolicy="no-referrer"
               style={profileFrame ? frameStyle(profileFrame) : undefined}

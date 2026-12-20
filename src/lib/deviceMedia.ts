@@ -1,10 +1,11 @@
-// Real device-local media storage backed by browser/phone IndexedDB.
-// Images and videos shared in chats are saved directly on each user's device,
-// never stored as blobs in PostgreSQL.
+// Real device-local user storage backed by browser/phone IndexedDB.
+// All photos, videos, voice notes, files, custom stickers, custom backgrounds,
+// and offline message caches are persisted directly on the user's device storage.
 
 const DB_NAME = 'talkzone_device_media_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'media';
+const KV_STORE_NAME = 'kv';
 
 export interface StoredDeviceMedia {
   mediaId: string;
@@ -17,9 +18,23 @@ export interface StoredDeviceMedia {
 
 const objectUrlCache = new Map<string, string>();
 let dbPromise: Promise<IDBDatabase> | null = null;
+let persistRequested = false;
+
+function ensurePersistentStorage(): void {
+  if (persistRequested) return;
+  persistRequested = true;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
 
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
+  ensurePersistentStorage();
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
@@ -27,11 +42,71 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'mediaId' });
       }
+      if (!db.objectStoreNames.contains(KV_STORE_NAME)) {
+        db.createObjectStore(KV_STORE_NAME, { keyPath: 'key' });
+      }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('Could not open device storage'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('Could not open device storage'));
+    };
+    req.onblocked = () => {
+      dbPromise = null;
+    };
   });
   return dbPromise;
+}
+
+export async function getUserKv<T>(key: string): Promise<T | null> {
+  try {
+    const db = await openDb();
+    return await new Promise<T | null>((resolve, reject) => {
+      const tx = db.transaction(KV_STORE_NAME, 'readonly');
+      const req = tx.objectStore(KV_STORE_NAME).get(key);
+      req.onsuccess = () => {
+        const res = req.result as { key: string; value: T } | undefined;
+        resolve(res ? res.value : null);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function setUserKv<T>(key: string, value: T): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(KV_STORE_NAME, 'readwrite');
+    tx.objectStore(KV_STORE_NAME).put({ key, value, updatedAt: Date.now() });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to write user storage'));
+  });
+}
+
+export async function deleteUserKv(key: string): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(KV_STORE_NAME, 'readwrite');
+      tx.objectStore(KV_STORE_NAME).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
 }
 
 export function isLocalMediaRef(url?: string | null): boolean {
@@ -50,11 +125,11 @@ export function createLocalMediaId(): string {
 }
 
 export function dataUrlToBlob(dataUrl: string): Blob {
-  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  const match = dataUrl.match(/^data:([^;,]*)?(?:;[^,]+)*;base64,(.+)$/i);
   if (!match) {
     throw new Error('Invalid media data');
   }
-  const mime = match[1];
+  const mime = match[1] || 'application/octet-stream';
   const binary = atob(match[2]);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -69,12 +144,23 @@ export async function saveDeviceMedia(
   mime: string,
   fileName: string
 ): Promise<StoredDeviceMedia> {
+  const normalizedMime = mime || blob.type || 'application/octet-stream';
+  // Materialize File/content-URI Blobs into an in-memory Blob so Android WebView
+  // IndexedDB structured cloning never fails with DataCloneError or NotReadableError.
+  let stableBlob = blob;
+  try {
+    const buf = await blob.arrayBuffer();
+    stableBlob = new Blob([buf], { type: normalizedMime });
+  } catch {
+    stableBlob = blob;
+  }
+
   const record: StoredDeviceMedia = {
     mediaId,
-    blob,
-    mime: mime || blob.type || 'application/octet-stream',
+    blob: stableBlob,
+    mime: normalizedMime,
     fileName: fileName || 'chathub-media',
-    size: blob.size,
+    size: stableBlob.size,
     savedAt: Date.now(),
   };
 
@@ -90,7 +176,7 @@ export async function saveDeviceMedia(
   if (objectUrlCache.has(mediaId)) {
     URL.revokeObjectURL(objectUrlCache.get(mediaId)!);
   }
-  objectUrlCache.set(mediaId, URL.createObjectURL(blob));
+  objectUrlCache.set(mediaId, URL.createObjectURL(stableBlob));
   return record;
 }
 
@@ -116,6 +202,26 @@ export async function getDeviceMediaUrl(mediaId: string): Promise<string | null>
   const url = URL.createObjectURL(record.blob);
   objectUrlCache.set(mediaId, url);
   return url;
+}
+
+export async function deleteDeviceMedia(mediaId: string): Promise<void> {
+  if (!mediaId) return;
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(mediaId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
+  const url = objectUrlCache.get(mediaId);
+  if (url) {
+    URL.revokeObjectURL(url);
+    objectUrlCache.delete(mediaId);
+  }
 }
 
 export async function downloadDeviceMedia(
@@ -154,18 +260,42 @@ export async function getDeviceStorageUsage(): Promise<{
   }
 }
 
-export async function clearDeviceMedia(): Promise<void> {
+export async function clearDeviceMedia(includeStickers = false): Promise<void> {
   try {
     const db = await openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).clear();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    if (includeStickers) {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } else {
+      const keys = await new Promise<string[]>((resolve) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).getAllKeys();
+        req.onsuccess = () => resolve((req.result as string[]) || []);
+        req.onerror = () => resolve([]);
+      });
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const k of keys) {
+          if (!String(k).startsWith('stk-')) {
+            store.delete(k);
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
   } finally {
-    objectUrlCache.forEach((url) => URL.revokeObjectURL(url));
-    objectUrlCache.clear();
+    objectUrlCache.forEach((url, key) => {
+      if (includeStickers || !key.startsWith('stk-')) {
+        URL.revokeObjectURL(url);
+        objectUrlCache.delete(key);
+      }
+    });
   }
 }
 
@@ -173,4 +303,45 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const LOCAL_ALIAS_KEY = 'chathub_local_media_aliases_v1';
+
+interface LocalAliasEntry {
+  mediaId: string;
+  isVideo: boolean;
+}
+
+function readAliasMap(): Record<string, LocalAliasEntry> {
+  try {
+    const raw = localStorage.getItem(LOCAL_ALIAS_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, LocalAliasEntry>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function registerRemoteLocalMediaAlias(
+  remoteUrl: string,
+  mediaId: string,
+  isVideo: boolean
+): void {
+  if (!remoteUrl || !mediaId) return;
+  try {
+    const map = readAliasMap();
+    const keys = Object.keys(map);
+    if (keys.length > 40) {
+      delete map[keys[0]];
+    }
+    map[remoteUrl] = { mediaId, isVideo };
+    localStorage.setItem(LOCAL_ALIAS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage limits
+  }
+}
+
+export function getRemoteLocalMediaAlias(remoteUrl?: string | null): LocalAliasEntry | null {
+  if (!remoteUrl) return null;
+  const map = readAliasMap();
+  return map[remoteUrl] || null;
 }

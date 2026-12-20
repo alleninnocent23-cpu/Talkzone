@@ -120,11 +120,30 @@ export interface ConversationSummary {
     senderName: string;
     type: MessageType;
     body: string;
+    metadata?: Record<string, unknown> | null;
+    forwardedFromId?: number | null;
     createdAt: string;
     isDeletedEveryone: boolean;
   } | null;
   updatedAt: string;
   createdAt?: string;
+}
+
+export interface StarredMessageEntry {
+  id: number;
+  conversationId: number;
+  conversationName: string;
+  conversationType: ConversationType;
+  otherPublicKeyJwk: string | null;
+  senderId: number;
+  senderName: string;
+  type: MessageType;
+  body: string;
+  mediaUrl: string | null;
+  mediaName: string | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+  starredAt: string;
 }
 
 export interface StatusItem {

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { isVideoMedia } from '../lib/media';
+import { useResolvedMedia } from '../lib/useResolvedMedia';
 import { frameStyle, type AvatarFrame } from '../lib/appearance';
 
 interface AvatarProps {
@@ -59,15 +59,15 @@ export const Avatar: React.FC<AvatarProps> = ({
   frame,
 }) => {
   const [failed, setFailed] = useState(false);
+  const { url: resolvedSrc, isVideo } = useResolvedMedia(src);
 
   useEffect(() => {
     setFailed(false);
-  }, [src]);
+  }, [src, resolvedSrc]);
 
-  const showFallback = !src || failed;
-  const isVideo = isVideoMedia(src);
+  const showFallback = !resolvedSrc || failed;
   const shouldZoom =
-    !isVideo && zoomGeneratedCircle && !!src && src.includes('/avatar_');
+    !isVideo && zoomGeneratedCircle && !!resolvedSrc && resolvedSrc.includes('/avatar_');
 
   return (
     <div className="relative inline-flex shrink-0">
@@ -82,18 +82,21 @@ export const Avatar: React.FC<AvatarProps> = ({
           </span>
         ) : isVideo ? (
           <video
-            src={src}
+            key={resolvedSrc}
+            src={resolvedSrc}
             autoPlay
             muted
             loop
             playsInline
+            preload="auto"
+            disablePictureInPicture
             style={frame ? frameStyle(frame) : undefined}
             onError={() => setFailed(true)}
             className="w-full h-full object-cover object-center"
           />
         ) : (
           <img
-            src={src}
+            src={resolvedSrc}
             alt={name}
             referrerPolicy="no-referrer"
             style={frame ? frameStyle(frame) : undefined}

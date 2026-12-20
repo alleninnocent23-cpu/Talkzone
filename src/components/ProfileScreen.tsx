@@ -20,7 +20,14 @@ import {
   saveAvatarFrame,
   type AvatarFrame,
 } from '../lib/appearance';
-import { isVideoFile, isVideoMedia } from '../lib/media';
+import { isVideoFile } from '../lib/media';
+import { useResolvedMedia } from '../lib/useResolvedMedia';
+import {
+  createLocalMediaId,
+  dataUrlToBlob,
+  registerRemoteLocalMediaAlias,
+  saveDeviceMedia,
+} from '../lib/deviceMedia';
 import { HERO_PROFILE_IMAGE } from '../data';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
@@ -51,8 +58,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const fileRef = useRef<HTMLInputElement>(null);
   const dragStartRef = useRef<{ x: number; y: number; posX: number; posY: number } | null>(null);
 
-  const previewSrc = me.avatarUrl || HERO_PROFILE_IMAGE;
-  const isVideo = isVideoMedia(previewSrc);
+  const { url: previewSrc, isVideo } = useResolvedMedia(me.avatarUrl || HERO_PROFILE_IMAGE);
 
   const updateFrame = (next: AvatarFrame) => {
     setFrame(next);
@@ -90,18 +96,42 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     setError(null);
     try {
       const isVid = isVideoFile(file);
-      if (isVid && file.size > 9.5 * 1024 * 1024) {
-        setError('Profile video must be under 9.5 MB.');
+      if (isVid && file.size > 11.5 * 1024 * 1024) {
+        setError('Profile video must be under 11.5 MB.');
         return;
       }
+      const mediaId = createLocalMediaId();
       const payload = isVid
         ? await fileToDataUrl(file)
-        : await compressImageFile(file, 720, 0.86);
-      const uploaded = await api.uploadDataUrl(payload, file.name);
-      const updated = await api.updateMe({ avatarUrl: uploaded.url });
-      onUpdated(updated);
-      setShowAdjuster(true);
-      onNotify(isVid ? 'Profile video updated — adjust framing below' : 'Profile photo updated — adjust framing below');
+        : await compressImageFile(file, 960, 0.86);
+
+      const localBlob = isVid ? file : dataUrlToBlob(payload);
+      const localMime = isVid
+        ? file.type || 'video/mp4'
+        : localBlob.type || 'image/jpeg';
+      await saveDeviceMedia(mediaId, localBlob, localMime, file.name || 'profile-media');
+
+      try {
+        const uploaded = await api.uploadDataUrl(payload, file.name);
+        registerRemoteLocalMediaAlias(uploaded.url, mediaId, isVid);
+        const updated = await api.updateMe({ avatarUrl: uploaded.url });
+        onUpdated(updated);
+        setShowAdjuster(true);
+        onNotify(
+          isVid
+            ? 'Profile video updated — adjust framing below'
+            : 'Profile photo updated — adjust framing below'
+        );
+      } catch (uploadErr) {
+        if (!navigator.onLine) {
+          const localRef = `local:${mediaId}`;
+          onUpdated({ ...me, avatarUrl: localRef });
+          setShowAdjuster(true);
+          onNotify('Saved on device — will sync when online');
+          return;
+        }
+        throw uploadErr;
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload profile media');
     } finally {
@@ -229,7 +259,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             <input
               ref={fileRef}
               type="file"
-              accept="image/*,video/mp4,video/webm,video/quicktime,video/x-m4v"
+              accept="image/*,video/*"
               className="hidden"
               onChange={handlePhotoChange}
             />
@@ -245,7 +275,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           </button>
 
           <p className="mt-1.5 text-[11px] text-zinc-500">
-            Supports photos or looping videos (up to 9.5 MB)
+            Supports photos or looping videos (up to 11.5 MB)
           </p>
 
           <h2 className="mt-3 text-[18px] font-semibold">{me.displayName}</h2>
@@ -289,11 +319,14 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             >
               {isVideo ? (
                 <video
+                  key={previewSrc}
                   src={previewSrc}
                   autoPlay
                   muted
                   loop
                   playsInline
+                  preload="auto"
+                  disablePictureInPicture
                   style={frameStyle(frame)}
                   className="w-full h-full object-cover pointer-events-none"
                 />
@@ -301,6 +334,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 <img
                   src={previewSrc}
                   alt="Framing preview"
+                  referrerPolicy="no-referrer"
                   draggable={false}
                   style={frameStyle(frame)}
                   className="w-full h-full object-cover pointer-events-none"

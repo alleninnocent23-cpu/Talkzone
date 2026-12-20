@@ -1,6 +1,8 @@
 // Device-local sticker catalog & Web Audio sound effects.
-// Custom sticker images, videos, and sound clips are stored in IndexedDB via deviceMedia.ts;
-// sticker metadata and sections are stored in localStorage.
+// Custom sticker metadata, images, videos, and sound clips are stored in the user's
+// IndexedDB storage (deviceMedia.ts) with a localStorage fast mirror.
+
+import { deleteDeviceMedia, getUserKv, setUserKv } from './deviceMedia';
 
 export type StickerSoundPreset =
   | 'pop'
@@ -27,6 +29,17 @@ export interface StickerItem {
 }
 
 const CUSTOM_STICKERS_KEY = 'tz_custom_stickers_v1';
+const STICKERS_KV_KEY = 'chathub_custom_stickers_v1';
+const STICKERS_EVENT = 'tz-stickers-changed';
+
+export function onStickersChange(listener: () => void): () => void {
+  window.addEventListener(STICKERS_EVENT, listener);
+  return () => window.removeEventListener(STICKERS_EVENT, listener);
+}
+
+function emitStickersChange() {
+  window.dispatchEvent(new CustomEvent(STICKERS_EVENT));
+}
 
 export const STICKER_SOUND_PRESETS: Array<{ id: StickerSoundPreset; label: string }> = [
   { id: 'pop', label: 'Pop' },
@@ -222,14 +235,89 @@ export function loadCustomStickers(): StickerItem[] {
   }
 }
 
-export function saveCustomSticker(item: StickerItem): StickerItem[] {
-  const existing = loadCustomStickers();
-  const next = [item, ...existing];
+export async function loadCustomStickersAsync(): Promise<StickerItem[]> {
+  const fromLocal = loadCustomStickers();
+  const fromKv = await getUserKv<StickerItem[]>(STICKERS_KV_KEY);
+  const kvList = Array.isArray(fromKv) ? fromKv : [];
+
+  if (kvList.length === 0 && fromLocal.length > 0) {
+    // Migrate legacy localStorage stickers into IndexedDB user storage
+    await setUserKv(STICKERS_KV_KEY, fromLocal).catch(() => {});
+    return fromLocal;
+  }
+
+  // Merge deduplicated by id (preferring IndexedDB entries)
+  const seen = new Set(kvList.map((s) => s.id));
+  const merged = [...kvList, ...fromLocal.filter((s) => !seen.has(s.id))];
+  if (merged.length > kvList.length) {
+    await setUserKv(STICKERS_KV_KEY, merged).catch(() => {});
+  }
+  return merged;
+}
+
+export async function saveCustomStickerAsync(item: StickerItem): Promise<StickerItem[]> {
+  const existing = await loadCustomStickersAsync();
+  const next = [item, ...existing.filter((s) => s.id !== item.id)];
+
+  let savedAnywhere = false;
+  try {
+    await setUserKv(STICKERS_KV_KEY, next);
+    savedAnywhere = true;
+  } catch {
+    // Fall through to localStorage fallback
+  }
+
+  try {
+    localStorage.setItem(CUSTOM_STICKERS_KEY, JSON.stringify(next));
+    savedAnywhere = true;
+  } catch {
+    // Ignore localStorage quota failure if IndexedDB succeeded
+  }
+
+  if (!savedAnywhere) {
+    throw new Error('Device storage is full or unavailable');
+  }
+
+  emitStickersChange();
+  return next;
+}
+
+export async function deleteCustomStickerAsync(id: string): Promise<StickerItem[]> {
+  const existing = await loadCustomStickersAsync();
+  const target = existing.find((s) => s.id === id);
+  const next = existing.filter((s) => s.id !== id);
+
+  try {
+    await setUserKv(STICKERS_KV_KEY, next);
+  } catch {
+    // ignore
+  }
   try {
     localStorage.setItem(CUSTOM_STICKERS_KEY, JSON.stringify(next));
   } catch {
-    // ignore storage errors
+    // ignore
   }
+  if (target?.mediaId) {
+    deleteDeviceMedia(target.mediaId).catch(() => {});
+  }
+  if (target?.soundMediaId) {
+    deleteDeviceMedia(target.soundMediaId).catch(() => {});
+  }
+
+  emitStickersChange();
+  return next;
+}
+
+export function saveCustomSticker(item: StickerItem): StickerItem[] {
+  const existing = loadCustomStickers();
+  const next = [item, ...existing.filter((s) => s.id !== item.id)];
+  try {
+    localStorage.setItem(CUSTOM_STICKERS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  setUserKv(STICKERS_KV_KEY, next).catch(() => {});
+  emitStickersChange();
   return next;
 }
 
@@ -238,13 +326,14 @@ export function deleteCustomSticker(id: string): StickerItem[] {
   try {
     localStorage.setItem(CUSTOM_STICKERS_KEY, JSON.stringify(next));
   } catch {
-    // ignore storage errors
+    // ignore
   }
+  deleteCustomStickerAsync(id).catch(() => {});
   return next;
 }
 
-export function getAllStickers(): StickerItem[] {
-  return [...loadCustomStickers(), ...BUILTIN_STICKERS];
+export function getAllStickers(customList?: StickerItem[]): StickerItem[] {
+  return [...(customList ?? loadCustomStickers()), ...BUILTIN_STICKERS];
 }
 
 export function getStickerSections(stickers: StickerItem[]): string[] {

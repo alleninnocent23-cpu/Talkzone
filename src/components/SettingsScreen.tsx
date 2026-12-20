@@ -18,10 +18,11 @@ import {
   Lock,
   Info,
   HardDrive,
+  Star,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { DbUser, PublicUser, SessionEntry, PrivacyLevel } from '../types';
+import type { DbUser, PublicUser, SessionEntry, PrivacyLevel, StarredMessageEntry } from '../types';
 import { api, compressImageFile } from '../lib/api';
 import { isVideoFile } from '../lib/media';
 import {
@@ -40,7 +41,9 @@ import {
 } from '../lib/appearance';
 import { logOut } from '../lib/firebase';
 import {
+  decryptDirectText,
   getOrCreateIdentityKeyPair,
+  isE2eeMetadata,
   regenerateIdentityKeyPair,
 } from '../lib/crypto';
 import {
@@ -55,10 +58,12 @@ import { FadeHeaderScrim } from './FadeHeader';
 interface SettingsScreenProps {
   me: DbUser;
   pushEnabled: boolean;
+  webPushActive?: boolean;
   onTogglePush: () => void;
   onTestNotification: () => void;
   onUpdated: (user: DbUser) => void;
   onOpenProfile: () => void;
+  onOpenConversation?: (conversationId: number, messageId?: number) => void;
   onOpenLogo: () => void;
   onNotify: (msg: string) => void;
 }
@@ -66,10 +71,12 @@ interface SettingsScreenProps {
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   me,
   pushEnabled,
+  webPushActive = false,
   onTogglePush,
   onTestNotification,
   onUpdated,
   onOpenProfile,
+  onOpenConversation,
   onOpenLogo,
   onNotify,
 }) => {
@@ -81,6 +88,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [deviceUsage, setDeviceUsage] = useState({ count: 0, totalBytes: 0 });
+  const [starredList, setStarredList] = useState<Array<StarredMessageEntry & { decryptedBody: string }>>([]);
+  const [showStarred, setShowStarred] = useState(false);
   const [chatSoundsOn, setChatSoundsOn] = useState(() => isChatSoundsEnabled());
   const [appBg, setAppBg] = useState<CustomBackgroundConfig | null>(() => loadAppBackground());
   const appBgFileRef = useRef<HTMLInputElement>(null);
@@ -92,6 +101,26 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       if (kp) setFingerprint(kp.fingerprint);
     });
     getDeviceStorageUsage().then(setDeviceUsage).catch(() => {});
+    api
+      .getStarredMessages()
+      .then(async (items) => {
+        const resolved = await Promise.all(
+          items.map(async (item) => {
+            if (item.type === 'text' && isE2eeMetadata(item.metadata)) {
+              const dec = await decryptDirectText({
+                metadata: item.metadata,
+                body: item.body,
+                peerPublicKeyJwk: item.otherPublicKeyJwk,
+                cacheKey: `msg:${item.id}`,
+              });
+              return { ...item, decryptedBody: dec.text };
+            }
+            return { ...item, decryptedBody: item.body };
+          })
+        );
+        setStarredList(resolved);
+      })
+      .catch(() => {});
   }, []);
 
   const updatePrivacy = async (patch: Partial<DbUser>) => {
@@ -219,7 +248,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <div>
                 <p className="text-[14px] font-medium">Push notifications</p>
                 <p className="text-[11.5px] text-zinc-400">
-                  Browser alerts & chime for new messages
+                  {pushEnabled
+                    ? webPushActive
+                      ? 'Background Web Push active (works even when app is closed)'
+                      : 'Outside-app system notifications & chime enabled'
+                    : 'Notifications muted'}
                 </p>
               </div>
             </div>
@@ -536,9 +569,61 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {fingerprint || 'Generating keypair…'}
             </p>
             <p className="text-[11px] text-zinc-500">
-              Private key stays on this device; messages are protected in transit over TLS/WSS.
+              Private key stays on this device; direct text chats are end-to-end encrypted with AES-256-GCM over ECDH P-256.
             </p>
           </div>
+        </div>
+
+        {/* Starred Messages Browser */}
+        <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-2.5">
+          <button
+            type="button"
+            onClick={() => setShowStarred((v) => !v)}
+            className="w-full flex items-center justify-between gap-2 text-left"
+          >
+            <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
+              <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400" />
+              Starred messages ({starredList.length})
+            </div>
+            <ChevronRight
+              className={`w-4 h-4 text-zinc-500 transition-transform ${
+                showStarred ? 'rotate-90' : ''
+              }`}
+            />
+          </button>
+
+          {showStarred && (
+            starredList.length === 0 ? (
+              <p className="text-[12px] text-zinc-500 pt-1">
+                Tap any message in a chat and choose Star message to save it here.
+              </p>
+            ) : (
+              <div className="divide-y divide-white/[0.05] max-h-72 overflow-y-auto no-scrollbar">
+                {starredList.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onOpenConversation?.(item.conversationId, item.id)}
+                    className="w-full py-2.5 text-left hover:bg-white/[0.04] rounded-xl px-1.5 transition-colors space-y-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-semibold text-[#25d366] truncate">
+                        {item.senderName} · {item.conversationName}
+                      </span>
+                      <span className="text-[10.5px] text-zinc-500 shrink-0 tabular-nums">
+                        {new Date(item.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <p className="text-[13px] text-zinc-200 line-clamp-2">
+                      {item.type === 'text'
+                        ? item.decryptedBody
+                        : item.mediaName || `[${item.type}]`}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            )
+          )}
         </div>
 
         {/* Device Media Storage (this phone only) */}
@@ -553,19 +638,20 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </span>
           </div>
           <p className="text-[11.5px] text-zinc-400 leading-relaxed">
-            Photos and videos shared in chats are stored on this device instead of the database. Clearing this removes only local copies on this phone.
+            Photos, videos, voice notes, files, custom stickers, custom backgrounds, and offline messages are stored directly on this device. Clearing cached chat media keeps your custom stickers safe.
           </p>
           <button
             type="button"
             disabled={deviceUsage.count === 0}
             onClick={async () => {
-              await clearDeviceMedia();
-              setDeviceUsage({ count: 0, totalBytes: 0 });
-              onNotify('Cleared local media from this device');
+              await clearDeviceMedia(false);
+              const nextUsage = await getDeviceStorageUsage();
+              setDeviceUsage(nextUsage);
+              onNotify('Cleared cached chat media (custom stickers kept)');
             }}
             className="w-full h-9 rounded-full bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-40 text-[12.5px] font-medium text-zinc-200 transition-colors"
           >
-            Clear local photos & videos
+            Clear cached chat media
           </button>
         </div>
 

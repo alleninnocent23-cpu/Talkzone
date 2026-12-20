@@ -21,8 +21,37 @@ import {
   getApiBaseUrl,
   setCustomApiBaseUrl,
 } from './lib/endpoints';
-import { api, playNotificationSound } from './lib/api';
-import { getOrCreateIdentityKeyPair } from './lib/crypto';
+import { api, fileToDataUrl, playNotificationSound } from './lib/api';
+import {
+  decryptDirectText,
+  getOrCreateIdentityKeyPair,
+  isE2eeMetadata,
+} from './lib/crypto';
+import {
+  extractLocalMediaId,
+  getDeviceMedia,
+  isLocalMediaRef,
+} from './lib/deviceMedia';
+import {
+  initOutsideNotifications,
+  listenNotificationTaps,
+  registerBackgroundPush,
+  sendOutsideNotification,
+  unregisterBackgroundPush,
+} from './lib/notifications';
+import {
+  addPendingClearChat,
+  appendCachedMessage,
+  clearCachedMessages,
+  getPendingClearChats,
+  loadCachedMessages,
+  loadCachedMessagesAsync,
+  loadOfflineSnapshot,
+  loadOfflineSnapshotAsync,
+  removePendingClearChat,
+  saveCachedMessages,
+  saveOfflineSnapshot,
+} from './lib/offlineCache';
 import { useWebSocket, type WsEvent } from './hooks/useWebSocket';
 import type {
   CallLogEntry,
@@ -50,16 +79,6 @@ import { FilterTabs } from './components/FilterTabs';
 import { ChatList } from './components/ChatList';
 import { BottomNav, type NavTab } from './components/BottomNav';
 import { ChatRoom, type OfflineQueuedMessage } from './components/ChatRoom';
-import {
-  DEMO_CHAT_ID,
-  DEMO_DISMISSED_KEY,
-  DEMO_PEER_ID,
-  DEMO_STATUS_ID,
-  createDemoConversation,
-  createDemoMessages,
-  createDemoStatus,
-  isDemoChatId,
-} from './lib/demoChat';
 import { UpdatesScreen } from './components/UpdatesScreen';
 import { CommunitiesScreen } from './components/CommunitiesScreen';
 import { CallScreen } from './components/CallScreen';
@@ -124,16 +143,6 @@ export default function App() {
 
   const [onlineUserIds, setOnlineUserIds] = useState<Set<number>>(new Set());
   const [typingByConv, setTypingByConv] = useState<Record<number, string[]>>({});
-  const [demoDismissed, setDemoDismissed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem(DEMO_DISMISSED_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
-  const [demoConv, setDemoConv] = useState<ConversationSummary | null>(null);
-  const [demoMessages, setDemoMessages] = useState<ChatMessage[]>([]);
-  const [demoTyping, setDemoTyping] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [globalUserHits, setGlobalUserHits] = useState<PublicUser[]>([]);
@@ -156,7 +165,6 @@ export default function App() {
   const [showLogoModal, setShowLogoModal] = useState(false);
   const [previewConv, setPreviewConv] = useState<ConversationSummary | null>(null);
   const [viewingStatus, setViewingStatus] = useState<StatusItem | null>(null);
-  const [demoStatusState, setDemoStatusState] = useState<StatusItem>(() => createDemoStatus());
   const [mediaPreview, setMediaPreview] = useState<{
     url: string;
     mime?: string;
@@ -173,6 +181,7 @@ export default function App() {
       return true;
     }
   });
+  const [webPushActive, setWebPushActive] = useState(false);
   const [toast, setToast] = useState<ToastAlert | null>(null);
   const [browserOnline, setBrowserOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -204,6 +213,9 @@ export default function App() {
   meRef.current = me;
   conversationsRef.current = conversations;
 
+  const fbUserRef = useRef<FirebaseUser | null>(null);
+  fbUserRef.current = fbUser;
+
   const showToast = useCallback((title: string, body = '') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ id: Date.now(), title, body });
@@ -213,24 +225,44 @@ export default function App() {
   const notifySimple = useCallback((msg: string) => showToast(msg, ''), [showToast]);
 
   const firePushNotification = useCallback(
-    (title: string, body: string) => {
-      showToast(title, body);
+    async (title: string, body: string, conversationId?: number) => {
       if (!pushEnabledRef.current) return;
       playNotificationSound();
-      if (
-        typeof Notification !== 'undefined' &&
-        Notification.permission === 'granted' &&
-        document.hidden
-      ) {
-        try {
-          new Notification(title, { body, icon: TALKZONE_LOGO_URL });
-        } catch {
-          // Notification constructor may be unavailable in some sandboxes
-        }
-      }
+      await sendOutsideNotification({ title, body, conversationId });
     },
-    [showToast]
+    []
   );
+
+  // Prepare outside OS notifications, background Web Push subscription & notification click routing
+  useEffect(() => {
+    if (!me) return;
+    if (pushEnabled) {
+      initOutsideNotifications().catch(() => {});
+      registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
+        .then((ok) => setWebPushActive(ok))
+        .catch(() => setWebPushActive(false));
+    } else {
+      setWebPushActive(false);
+    }
+
+    // Handle deep link from background push notification click (/?openChat=123)
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const openChatParam = Number(params.get('openChat'));
+      if (Number.isInteger(openChatParam) && openChatParam > 0) {
+        setActiveChatId(openChatParam);
+        params.delete('openChat');
+        const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+    } catch {
+      // ignore
+    }
+
+    return listenNotificationTaps((convId) => {
+      setActiveChatId(convId);
+    });
+  }, [me, pushEnabled]);
 
   // Sync light/dark theme attribute on shell
   useEffect(() => {
@@ -273,12 +305,21 @@ export default function App() {
       setStatuses(st);
       setChannels(ch);
       setCalls(cl);
+      const uid = fbUserRef.current?.uid;
+      if (uid) {
+        saveOfflineSnapshot(uid, {
+          conversations: convs,
+          statuses: st,
+          channels: ch,
+          calls: cl,
+        });
+      }
     } catch {
-      // Keep existing state on transient failure
+      // Keep existing cached state when offline
     }
   }, []);
 
-  // Auth listener & initial bootstrap
+  // Auth listener & offline-first bootstrap
   useEffect(() => {
     if (mobileAuthSessionId) return;
     checkRedirectSignInResult();
@@ -292,27 +333,76 @@ export default function App() {
         setChannels([]);
         setCalls([]);
         setActiveChatId(null);
-        setDemoConv(null);
-        setDemoMessages([]);
-        setDemoTyping(false);
         setPinUnlocked(false);
         keySyncedRef.current = false;
         setAuthLoading(false);
         return;
       }
 
-      setAuthLoading(false);
-      setDataLoading(true);
+      // 1. Hydrate immediately from device cache (localStorage + IndexedDB fallback) so account & messages load offline
+      let cached = loadOfflineSnapshot(user.uid);
+      if (!cached?.me) {
+        const kvCached = await loadOfflineSnapshotAsync(user.uid);
+        if (kvCached) cached = kvCached;
+      }
+      const hasCachedProfile = Boolean(cached?.me);
+      if (cached?.me) {
+        setMe(cached.me);
+        setPinUnlocked(!cached.me.hasAppLock);
+        if (cached.conversations) setConversations(cached.conversations);
+        if (cached.statuses) setStatuses(cached.statuses);
+        if (cached.channels) setChannels(cached.channels);
+        if (cached.calls) setCalls(cached.calls);
+        setAuthLoading(false);
+        setDataLoading(false);
+      } else if (!navigator.onLine) {
+        // First-time launch while offline: synthesize local offline account from Firebase Auth user
+        const offlineProfile: DbUser = {
+          id: -1,
+          uid: user.uid,
+          email: user.email || '',
+          username: null,
+          phone: user.phoneNumber || null,
+          displayName:
+            user.displayName || user.email?.split('@')[0] || user.phoneNumber || 'ChatHub User',
+          avatarUrl: user.photoURL || null,
+          bio: 'Hey there! I am using ChatHub.',
+          privacyLastSeen: 'everyone',
+          privacyPhoto: 'everyone',
+          privacyAbout: 'everyone',
+          readReceipts: true,
+          theme: 'dark',
+          isOnline: false,
+          lastSeenAt: new Date().toISOString(),
+          hasAppLock: false,
+          publicKeyJwk: null,
+        };
+        setMe(offlineProfile);
+        setPinUnlocked(true);
+        setAuthLoading(false);
+        setDataLoading(false);
+      } else {
+        setAuthLoading(false);
+        setDataLoading(true);
+      }
+
+      // 2. Refresh live account & chats from server in background when online
+      if (!navigator.onLine && hasCachedProfile) {
+        return;
+      }
+
       let loaded = false;
       let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      const attempts = hasCachedProfile ? 1 : 3;
+      for (let attempt = 0; attempt < attempts; attempt++) {
         try {
           if (attempt > 0) {
             await new Promise((r) => setTimeout(r, 900 * attempt));
           }
           const profile = await api.getMe();
           setMe(profile);
-          setPinUnlocked(!profile.hasAppLock);
+          setPinUnlocked((prev) => (hasCachedProfile ? prev : !profile.hasAppLock));
+          saveOfflineSnapshot(user.uid, { me: profile });
           await refreshAll();
 
           // Sync local Web Crypto public identity key once per session
@@ -332,7 +422,7 @@ export default function App() {
           lastErr = err;
         }
       }
-      if (!loaded) {
+      if (!loaded && !hasCachedProfile && navigator.onLine) {
         setAuthError(
           lastErr instanceof Error
             ? lastErr.message
@@ -342,42 +432,7 @@ export default function App() {
       setDataLoading(false);
     });
     return () => unsub();
-  }, [refreshAll]);
-
-  // Seed local demo chat whenever signed in and not dismissed
-  useEffect(() => {
-    if (!me || demoDismissed) {
-      if (demoDismissed) setDemoConv(null);
-      return;
-    }
-    setDemoConv((prev) => prev || createDemoConversation(me));
-    setDemoMessages((prev) => (prev.length > 0 ? prev : createDemoMessages(me)));
-  }, [me, demoDismissed]);
-
-  // Keep demo conversation preview synced with latest demo message
-  useEffect(() => {
-    if (!demoConv || demoMessages.length === 0) return;
-    const last = demoMessages[demoMessages.length - 1];
-    setDemoConv((prev) => {
-      if (!prev) return prev;
-      if (prev.lastMessage?.id === last.id && prev.lastMessage?.body === last.body && prev.lastMessage?.isDeletedEveryone === last.isDeletedEveryone) {
-        return prev;
-      }
-      return {
-        ...prev,
-        lastMessage: {
-          id: last.id,
-          senderId: last.senderId,
-          senderName: last.senderName,
-          type: last.type,
-          body: last.body,
-          createdAt: last.createdAt,
-          isDeletedEveryone: last.isDeletedEveryone,
-        },
-        updatedAt: last.createdAt,
-      };
-    });
-  }, [demoMessages, demoConv]);
+  }, [mobileAuthSessionId, refreshAll]);
 
   // Global user search when typing in Chats search bar
   useEffect(() => {
@@ -397,7 +452,7 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchQuery, me]);
 
-  // Load messages when opening a chat room
+  // Load messages when opening a chat room (offline cache first, then live sync)
   useEffect(() => {
     if (!activeChatId) {
       setActiveMessages([]);
@@ -405,20 +460,34 @@ export default function App() {
       setLoadingOlder(false);
       return;
     }
-    if (isDemoChatId(activeChatId)) {
-      setHasMoreMessages(false);
-      setLoadingOlder(false);
-      setDemoConv((prev) => (prev ? { ...prev, unreadCount: 0 } : prev));
-      return;
-    }
     let alive = true;
+    const uid = fbUserRef.current?.uid || '';
+    const cachedMsgs = uid ? loadCachedMessages(uid, activeChatId) : [];
+    setActiveMessages(cachedMsgs);
     setHasMoreMessages(false);
     setLoadingOlder(false);
+
+    if (uid) {
+      loadCachedMessagesAsync(uid, activeChatId).then((fullCached) => {
+        if (!alive) return;
+        if (fullCached.length > cachedMsgs.length) {
+          setActiveMessages(fullCached);
+        }
+      });
+    }
+
+    if (!navigator.onLine) {
+      return () => {
+        alive = false;
+      };
+    }
+
     api
       .getMessages(activeChatId)
       .then((msgs) => {
         if (!alive) return;
         setActiveMessages(msgs);
+        if (uid) saveCachedMessages(uid, activeChatId, msgs);
         setHasMoreMessages(msgs.length >= 80);
         api.markRead(activeChatId).catch(() => {});
         setConversations((prev) =>
@@ -426,15 +495,33 @@ export default function App() {
         );
       })
       .catch(() => {
-        if (alive) notifySimple('Could not load messages');
+        if (alive && cachedMsgs.length === 0) {
+          notifySimple('Offline — showing saved messages');
+        }
       });
     return () => {
       alive = false;
     };
   }, [activeChatId, notifySimple]);
 
+  // Persist active chat messages to device offline cache whenever they update
+  useEffect(() => {
+    const uid = fbUser?.uid;
+    if (!uid || !activeChatId || activeMessages.length === 0) {
+      return;
+    }
+    saveCachedMessages(uid, activeChatId, activeMessages);
+  }, [fbUser?.uid, activeChatId, activeMessages]);
+
+  // Persist profile updates to offline snapshot whenever me changes
+  useEffect(() => {
+    if (fbUser?.uid && me) {
+      saveOfflineSnapshot(fbUser.uid, { me });
+    }
+  }, [fbUser?.uid, me]);
+
   const handleLoadOlderMessages = useCallback(async () => {
-    if (!activeChatId || isDemoChatId(activeChatId) || loadingOlder || !hasMoreMessages) return;
+    if (!activeChatId || loadingOlder || !hasMoreMessages) return;
     const oldest = activeMessages[0];
     if (!oldest || oldest.id <= 0) {
       setHasMoreMessages(false);
@@ -487,6 +574,8 @@ export default function App() {
         case 'message:new': {
           const msg = evt.message as ChatMessage | undefined;
           if (!msg) break;
+          const uid = fbUserRef.current?.uid;
+          if (uid) appendCachedMessage(uid, msg.conversationId, msg);
           const isCurrent = activeChatIdRef.current === msg.conversationId;
           if (isCurrent) {
             setActiveMessages((prev) => {
@@ -520,6 +609,8 @@ export default function App() {
                     senderName: msg.senderName,
                     type: msg.type,
                     body: msg.body,
+                    metadata: msg.metadata,
+                    forwardedFromId: msg.forwardedFromId,
                     createdAt: msg.createdAt,
                     isDeletedEveryone: msg.isDeletedEveryone,
                   },
@@ -534,13 +625,30 @@ export default function App() {
               });
           });
 
-          if (msg.senderId !== myId && !isCurrent) {
+          if (msg.senderId !== myId && (!isCurrent || document.hidden)) {
             const conv = conversationsRef.current.find((c) => c.id === msg.conversationId);
             if (!conv?.isMuted) {
-              firePushNotification(
-                conv?.name || msg.senderName,
-                msg.type === 'text' ? msg.body : `Sent a ${msg.type}`
-              );
+              const title = conv?.name || msg.senderName;
+              if (msg.type === 'text' && isE2eeMetadata(msg.metadata)) {
+                decryptDirectText({
+                  metadata: msg.metadata,
+                  body: msg.body,
+                  peerPublicKeyJwk: conv?.otherUser?.publicKeyJwk,
+                  cacheKey: msg.clientMsgId || `id:${msg.id}`,
+                }).then((dec) => {
+                  firePushNotification(
+                    title,
+                    dec.decrypted ? dec.text : 'Encrypted message',
+                    msg.conversationId
+                  );
+                });
+              } else {
+                firePushNotification(
+                  title,
+                  msg.type === 'text' ? msg.body : `Sent a ${msg.type}`,
+                  msg.conversationId
+                );
+              }
             }
           }
           break;
@@ -548,10 +656,23 @@ export default function App() {
         case 'message:updated': {
           const msgId = Number(evt.messageId);
           const body = String(evt.body ?? '');
+          const metadata =
+            evt.metadata !== undefined
+              ? (evt.metadata as Record<string, unknown> | null)
+              : undefined;
           const convId = Number(evt.conversationId);
           if (activeChatIdRef.current === convId) {
             setActiveMessages((prev) =>
-              prev.map((m) => (m.id === msgId ? { ...m, body, isEdited: true } : m))
+              prev.map((m) =>
+                m.id === msgId
+                  ? {
+                      ...m,
+                      body,
+                      metadata: metadata !== undefined ? metadata : m.metadata,
+                      isEdited: true,
+                    }
+                  : m
+              )
             );
           }
           break;
@@ -635,8 +756,35 @@ export default function App() {
         case 'call:answer':
         case 'call:ice':
         case 'call:reject':
-        case 'call:hangup': {
+        case 'call:hangup':
+        case 'call:group:join':
+        case 'call:group:leave':
+        case 'call:group:offer':
+        case 'call:group:answer':
+        case 'call:group:ice': {
           setIncomingSignal({ ...evt, _ts: Date.now() });
+          break;
+        }
+        case 'call:group:ring': {
+          const convId = Number(evt.conversationId);
+          const convName = String(evt.conversationName || 'Group call');
+          const fromName = String(evt.fromName || 'Someone');
+          const isVideo = Boolean(evt.isVideo);
+          const conv = conversationsRef.current.find((c) => c.id === convId);
+          firePushNotification(
+            isVideo ? `Group video call · ${convName}` : `Group voice call · ${convName}`,
+            `${fromName} started a call`,
+            convId
+          );
+          setActiveCall({
+            peerUserId: Number(evt.fromUserId) || 0,
+            peerName: conv?.name || convName,
+            peerAvatar: conv?.avatarUrl ?? null,
+            isVideo,
+            direction: 'incoming',
+            isGroup: true,
+            conversationId: convId,
+          });
           break;
         }
         default:
@@ -662,22 +810,91 @@ export default function App() {
 
   const flushOfflineQueue = useCallback(async () => {
     if (!meRef.current || !navigator.onLine) return;
+
+    const pendingClears = getPendingClearChats();
+    let clearedAny = false;
+    for (const convId of pendingClears) {
+      try {
+        await api.updateChatSettings(convId, { clearHistory: true });
+        removePendingClearChat(convId);
+        clearedAny = true;
+      } catch {
+        // retry next sync
+      }
+    }
+
     let queue: OfflineQueuedMessage[] = [];
     try {
       const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
       queue = raw ? (JSON.parse(raw) as OfflineQueuedMessage[]) : [];
     } catch {
+      if (clearedAny) refreshAll();
       return;
     }
-    if (queue.length === 0) return;
+    if (queue.length === 0) {
+      if (clearedAny) refreshAll();
+      return;
+    }
 
     const remaining: OfflineQueuedMessage[] = [];
     for (const item of queue) {
       try {
+        let outboundUrl = item.mediaUrl ?? null;
+        if (outboundUrl && isLocalMediaRef(outboundUrl)) {
+          const mediaId = extractLocalMediaId(outboundUrl);
+          const rec = await getDeviceMedia(mediaId);
+          if (rec) {
+            try {
+              const dataUrl = await fileToDataUrl(
+                new File([rec.blob], rec.fileName || item.mediaName || 'chathub-media', {
+                  type: rec.mime,
+                })
+              );
+              const relayed = await api.uploadRelayMedia({
+                mediaId,
+                conversationId: item.conversationId,
+                dataUrl,
+                fileName: rec.fileName || item.mediaName || undefined,
+              });
+              outboundUrl = relayed.mediaUrl;
+            } catch {
+              // Keep local:<id> ref
+            }
+          }
+        }
+        const soundId =
+          item.metadata && typeof item.metadata.soundMediaId === 'string'
+            ? item.metadata.soundMediaId
+            : null;
+        if (soundId) {
+          const soundRec = await getDeviceMedia(soundId);
+          if (soundRec) {
+            try {
+              const soundDataUrl = await fileToDataUrl(
+                new File([soundRec.blob], soundRec.fileName || 'sticker-sound.webm', {
+                  type: soundRec.mime || 'audio/webm',
+                })
+              );
+              await api.uploadRelayMedia({
+                mediaId: soundId,
+                conversationId: item.conversationId,
+                dataUrl: soundDataUrl,
+                fileName: soundRec.fileName || 'sticker-sound.webm',
+              });
+            } catch {
+              // Best effort
+            }
+          }
+        }
+
         await api.sendMessage(item.conversationId, {
           clientMsgId: item.clientMsgId,
           type: item.type,
           body: item.body,
+          mediaUrl: outboundUrl,
+          mediaName: item.mediaName ?? null,
+          mediaMime: item.mediaMime ?? null,
+          metadata: item.metadata ?? null,
           replyToId: item.replyToId ?? null,
         });
       } catch {
@@ -693,11 +910,26 @@ export default function App() {
     } catch {
       // ignore
     }
-    if (remaining.length < queue.length) {
-      notifySimple('Queued messages sent');
+    if (remaining.length < queue.length || clearedAny) {
+      if (remaining.length < queue.length) {
+        notifySimple('Queued messages sent');
+      }
       refreshAll();
     }
   }, [notifySimple, refreshAll]);
+
+  useEffect(() => {
+    if (browserOnline && fbUser && meRef.current) {
+      api
+        .getMe()
+        .then((profile) => {
+          setMe(profile);
+          saveOfflineSnapshot(fbUser.uid, { me: profile });
+        })
+        .catch(() => {});
+      refreshAll();
+    }
+  }, [browserOnline, fbUser, refreshAll]);
 
   useEffect(() => {
     if (wsConnected && browserOnline && me) {
@@ -723,6 +955,7 @@ export default function App() {
       const profile = await api.getMe();
       setMe(profile);
       setPinUnlocked(!profile.hasAppLock);
+      saveOfflineSnapshot(fbUser.uid, { me: profile });
       await refreshAll();
     } catch (err) {
       setAuthError(
@@ -735,12 +968,15 @@ export default function App() {
 
   const handleTogglePush = async () => {
     const next = !pushEnabled;
-    if (next && typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      try {
-        await Notification.requestPermission();
-      } catch {
-        // ignore
-      }
+    if (next) {
+      const ok = await registerBackgroundPush(
+        api.getVapidPublicKey,
+        api.subscribeWebPush
+      ).catch(() => false);
+      setWebPushActive(ok);
+    } else {
+      await unregisterBackgroundPush(api.unsubscribeWebPush).catch(() => {});
+      setWebPushActive(false);
     }
     setPushEnabled(next);
     try {
@@ -748,66 +984,80 @@ export default function App() {
     } catch {
       // ignore
     }
-    notifySimple(next ? 'Push notifications enabled' : 'Push notifications muted');
+    notifySimple(next ? 'Outside notifications enabled' : 'Notifications muted');
   };
 
-  const handleTestNotification = () => {
-    firePushNotification('ChatHub', 'Push notifications & sound chime are active!');
+  const handleTestNotification = async () => {
+    playNotificationSound();
+    const sent = await sendOutsideNotification({
+      title: 'ChatHub',
+      body: 'System notifications are active outside the app!',
+    });
+    if (!sent) {
+      notifySimple('Enable notification permission in device settings to show alerts outside the app');
+    }
   };
 
-  const dismissDemoChat = useCallback(() => {
-    setDemoDismissed(true);
-    setDemoConv(null);
-    setDemoTyping(false);
-    if (activeChatIdRef.current === DEMO_CHAT_ID) setActiveChatId(null);
-    try {
-      localStorage.setItem(DEMO_DISMISSED_KEY, '1');
-    } catch {
-      // ignore
-    }
-  }, []);
+  const handleClearChat = useCallback(
+    async (convId: number) => {
+      const uid = fbUserRef.current?.uid || '';
+      if (activeChatIdRef.current === convId) {
+        setActiveMessages([]);
+        setHasMoreMessages(false);
+      }
+      if (uid) {
+        clearCachedMessages(uid, convId);
+      }
+      try {
+        const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+        if (raw) {
+          const list = (JSON.parse(raw) as OfflineQueuedMessage[]).filter(
+            (item) => item.conversationId !== convId
+          );
+          if (list.length > 0) localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(list));
+          else localStorage.removeItem(OFFLINE_QUEUE_KEY);
+        }
+      } catch {
+        // ignore
+      }
 
-  const restoreDemoChat = useCallback(() => {
-    if (!meRef.current) return;
-    setDemoDismissed(false);
-    setDemoConv(createDemoConversation(meRef.current));
-    setDemoMessages(createDemoMessages(meRef.current));
-    try {
-      localStorage.removeItem(DEMO_DISMISSED_KEY);
-    } catch {
-      // ignore
-    }
-    setActiveChatId(DEMO_CHAT_ID);
-  }, []);
+      setConversations((prev) => {
+        const updated = prev.map((c) =>
+          c.id === convId ? { ...c, lastMessage: null, unreadCount: 0 } : c
+        );
+        if (uid) saveOfflineSnapshot(uid, { conversations: updated });
+        return updated;
+      });
 
-  const handleDemoTyping = useCallback((typing: boolean) => {
-    setDemoTyping(typing);
-  }, []);
+      if (!navigator.onLine) {
+        addPendingClearChat(convId);
+        notifySimple('Chat cleared on device (will sync when online)');
+        return;
+      }
+
+      try {
+        await api.updateChatSettings(convId, { clearHistory: true });
+        removePendingClearChat(convId);
+        notifySimple('Chat cleared');
+        await refreshAll();
+      } catch {
+        addPendingClearChat(convId);
+        notifySimple('Chat cleared on device (will sync when online)');
+      }
+    },
+    [notifySimple, refreshAll]
+  );
 
   const handleChatAction = async (
     conv: ConversationSummary,
-    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'delete'
+    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'folder' | 'clear' | 'delete',
+    folderName?: string | null
   ) => {
-    if (isDemoChatId(conv.id)) {
-      if (action === 'delete') {
-        dismissDemoChat();
-        notifySimple('Demo chat removed');
-      } else if (action === 'pin') {
-        setDemoConv((prev) => (prev ? { ...prev, isPinned: !prev.isPinned } : prev));
-      } else if (action === 'archive') {
-        setDemoConv((prev) => (prev ? { ...prev, isArchived: !prev.isArchived } : prev));
-        notifySimple(conv.isArchived ? 'Unarchived' : 'Archived');
-      } else if (action === 'mute') {
-        setDemoConv((prev) => (prev ? { ...prev, isMuted: !prev.isMuted } : prev));
-      } else if (action === 'favorite') {
-        setDemoConv((prev) => (prev ? { ...prev, isFavorite: !prev.isFavorite } : prev));
-      } else if (action === 'unread') {
-        setDemoConv((prev) => (prev ? { ...prev, unreadCount: 1 } : prev));
-      }
-      return;
-    }
     try {
-      if (action === 'delete') {
+      if (action === 'clear') {
+        await handleClearChat(conv.id);
+        return;
+      } else if (action === 'delete') {
         await api.deleteConversation(conv.id);
         notifySimple('Conversation removed');
       } else if (action === 'pin') {
@@ -821,6 +1071,9 @@ export default function App() {
         await api.updateChatSettings(conv.id, { isFavorite: !conv.isFavorite });
       } else if (action === 'unread') {
         await api.updateChatSettings(conv.id, { markUnread: true });
+      } else if (action === 'folder') {
+        await api.updateChatSettings(conv.id, { folder: folderName ?? null });
+        notifySimple(folderName ? `Moved to ${folderName}` : 'Removed from folder');
       }
       await refreshAll();
     } catch (err) {
@@ -834,10 +1087,6 @@ export default function App() {
     peerAvatar: string | null,
     isVideo: boolean
   ) => {
-    if (peerUserId === DEMO_PEER_ID) {
-      notifySimple('Demo contact — add a real person to place WebRTC calls');
-      return;
-    }
     let callLogId: number | undefined;
     try {
       const res = await api.createCallLog({
@@ -867,6 +1116,31 @@ export default function App() {
     });
   };
 
+  const handleStartGroupCall = async (conv: ConversationSummary, isVideo: boolean) => {
+    let callLogId: number | undefined;
+    try {
+      const res = await api.createCallLog({
+        conversationId: conv.id,
+        isVideo,
+        status: 'ringing',
+      });
+      callLogId = res.call.id;
+    } catch {
+      // continue even if log fails
+    }
+
+    setActiveCall({
+      callLogId,
+      peerUserId: 0,
+      peerName: conv.name,
+      peerAvatar: conv.avatarUrl,
+      isVideo,
+      direction: 'outgoing',
+      isGroup: true,
+      conversationId: conv.id,
+    });
+  };
+
   const handleEndCall = async (
     durationSeconds: number,
     finalStatus: 'ended' | 'missed' | 'rejected'
@@ -881,51 +1155,48 @@ export default function App() {
     api.getCalls().then(setCalls).catch(() => {});
   };
 
+  const addFolderLabel = (label: string) => {
+    const clean = label.trim();
+    if (!clean || customFilters.includes(clean)) return;
+    const next = [...customFilters, clean];
+    setCustomFilters(next);
+    try {
+      localStorage.setItem(CUSTOM_FILTERS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
   const handleAddCategory = (e: React.FormEvent) => {
     e.preventDefault();
     const label = newCategoryName.trim();
     if (!label) return;
     if (!customFilters.includes(label)) {
-      const next = [...customFilters, label];
-      setCustomFilters(next);
-      try {
-        localStorage.setItem(CUSTOM_FILTERS_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
+      addFolderLabel(label);
       setActiveFilter(`custom:${label}`);
     }
     setNewCategoryName('');
     setShowAddCategory(false);
   };
 
-  // Combine real server conversations with optional local demo chat
-  const allConversations = useMemo(() => {
-    if (!demoConv) return conversations;
-    return [demoConv, ...conversations].sort((a, b) => {
-      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-    });
-  }, [conversations, demoConv]);
-
   // Computed metrics for Chats screen
   const totalUnread = useMemo(
-    () => allConversations.filter((c) => !c.isArchived).reduce((s, c) => s + c.unreadCount, 0),
-    [allConversations]
+    () => conversations.filter((c) => !c.isArchived).reduce((s, c) => s + c.unreadCount, 0),
+    [conversations]
   );
 
   const unreadSubtitle = useMemo(() => {
-    const unreadConvs = allConversations.filter((c) => !c.isArchived && c.unreadCount > 0);
+    const unreadConvs = conversations.filter((c) => !c.isArchived && c.unreadCount > 0);
     if (unreadConvs.length === 0) return 'All caught up on ChatHub';
     if (unreadConvs.length === 1) {
       return `${unreadConvs[0].unreadCount} unread from ${unreadConvs[0].name}`;
     }
     return `${totalUnread} unread across ${unreadConvs.length} chats`;
-  }, [allConversations, totalUnread]);
+  }, [conversations, totalUnread]);
 
   const archivedCount = useMemo(
-    () => allConversations.filter((c) => c.isArchived).length,
-    [allConversations]
+    () => conversations.filter((c) => c.isArchived).length,
+    [conversations]
   );
 
   const missedCallCount = useMemo(
@@ -935,7 +1206,7 @@ export default function App() {
 
   const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return allConversations.filter((c) => {
+    return conversations.filter((c) => {
       if (showArchived ? !c.isArchived : c.isArchived) return false;
       if (activeFilter === 'unread' && c.unreadCount === 0) return false;
       if (activeFilter === 'favorites' && !c.isFavorite) return false;
@@ -952,35 +1223,26 @@ export default function App() {
       }
       return true;
     });
-  }, [allConversations, activeFilter, showArchived, searchQuery]);
+  }, [conversations, activeFilter, showArchived, searchQuery]);
 
   const activeConversation = useMemo(
-    () => allConversations.find((c) => c.id === activeChatId) || null,
-    [allConversations, activeChatId]
-  );
-
-  const allStatuses = useMemo(
-    () => (demoConv ? [demoStatusState, ...statuses] : statuses),
-    [demoConv, demoStatusState, statuses]
+    () => conversations.find((c) => c.id === activeChatId) || null,
+    [conversations, activeChatId]
   );
 
   const statusByUserId = useMemo(() => {
     const map = new Map<number, StatusItem>();
-    for (const s of allStatuses) {
+    for (const s of statuses) {
       if (!map.has(s.userId)) map.set(s.userId, s);
     }
     return map;
-  }, [allStatuses]);
+  }, [statuses]);
 
   const statusUserIds = useMemo(() => new Set(statusByUserId.keys()), [statusByUserId]);
 
   const handleOpenStatusFromPreview = useCallback(
     (s: StatusItem) => {
       setViewingStatus(s);
-      if (s.id === DEMO_STATUS_ID) {
-        setDemoStatusState((prev) => ({ ...prev, viewedByMe: true }));
-        return;
-      }
       api
         .viewStatus(s.id, s.myReaction)
         .then(() => refreshAll())
@@ -991,11 +1253,6 @@ export default function App() {
 
   const handleReactStatusGlobal = useCallback(
     (statusId: number, emoji: string) => {
-      if (statusId === DEMO_STATUS_ID) {
-        setDemoStatusState((prev) => ({ ...prev, myReaction: emoji }));
-        setViewingStatus((cur) => (cur && cur.id === statusId ? { ...cur, myReaction: emoji } : cur));
-        return;
-      }
       api
         .viewStatus(statusId, emoji)
         .then(() => {
@@ -1011,10 +1268,6 @@ export default function App() {
 
   const handleDeleteStatusGlobal = useCallback(
     (statusId: number) => {
-      if (statusId === DEMO_STATUS_ID) {
-        setViewingStatus(null);
-        return;
-      }
       api
         .deleteStatus(statusId)
         .then(() => {
@@ -1196,47 +1449,32 @@ export default function App() {
           <ChatRoom
             me={me}
             conversation={activeConversation}
-            messages={isDemoChatId(activeConversation.id) ? demoMessages : activeMessages}
-            typingUsers={
-              isDemoChatId(activeConversation.id)
-                ? demoTyping
-                  ? ['Maya Lin']
-                  : []
-                : typingByConv[activeConversation.id] || []
-            }
+            conversations={conversations}
+            messages={activeMessages}
+            typingUsers={typingByConv[activeConversation.id] || []}
             isOnline={
-              isDemoChatId(activeConversation.id)
-                ? true
-                : activeConversation.otherUser
+              activeConversation.otherUser
                 ? onlineUserIds.has(activeConversation.otherUser.id)
                 : false
             }
-            isDemo={isDemoChatId(activeConversation.id)}
-            hasMoreMessages={isDemoChatId(activeConversation.id) ? false : hasMoreMessages}
-            loadingOlder={isDemoChatId(activeConversation.id) ? false : loadingOlder}
+            customFilters={customFilters}
+            hasMoreMessages={hasMoreMessages}
+            loadingOlder={loadingOlder}
             onLoadOlder={handleLoadOlderMessages}
-            onDemoTyping={handleDemoTyping}
-            onDemoMuteToggle={() =>
-              setDemoConv((prev) => (prev ? { ...prev, isMuted: !prev.isMuted } : prev))
-            }
             wsSend={wsSend}
             onBack={() => setActiveChatId(null)}
-            onMessagesChange={
-              isDemoChatId(activeConversation.id) ? setDemoMessages : setActiveMessages
-            }
+            onMessagesChange={setActiveMessages}
             onRefresh={refreshAll}
             onStartCall={handleStartCall}
+            onStartGroupCall={handleStartGroupCall}
+            onCreateFolder={addFolderLabel}
             onOpenMedia={(url, type, caption) =>
               setMediaPreview({ url, mime: type === 'video' ? 'video/mp4' : 'image/jpeg', name: caption })
             }
             onEnqueueOffline={enqueueOffline}
             onNotify={notifySimple}
+            onClearChat={() => handleClearChat(activeConversation.id)}
             onDeleted={() => {
-              if (isDemoChatId(activeConversation.id)) {
-                dismissDemoChat();
-                notifySimple('Demo chat removed');
-                return;
-              }
               setActiveChatId(null);
               refreshAll();
             }}
@@ -1438,6 +1676,7 @@ export default function App() {
                     conversations={filteredConversations}
                     onlineUserIds={onlineUserIds}
                     statusUserIds={statusUserIds}
+                    customFilters={customFilters}
                     onSelect={(conv) => setActiveChatId(conv.id)}
                     onAvatarClick={(conv) => setPreviewConv(conv)}
                     onAction={handleChatAction}
@@ -1450,21 +1689,6 @@ export default function App() {
                         : 'Tap + in the top corner to find people or start a group.'
                     }
                   />
-
-                  {demoDismissed &&
-                    filteredConversations.length === 0 &&
-                    !searchQuery &&
-                    !showArchived && (
-                      <div className="flex justify-center -mt-24 mb-28 relative z-10">
-                        <button
-                          type="button"
-                          onClick={restoreDemoChat}
-                          className="px-4 py-2 rounded-full bg-[#25d366]/20 hover:bg-[#25d366]/30 border border-[#25d366]/40 text-[#25d366] text-[12.5px] font-semibold transition-colors"
-                        >
-                          Open demo chat
-                        </button>
-                      </div>
-                    )}
                   </div>
                 </div>
               </div>
@@ -1473,7 +1697,7 @@ export default function App() {
             {activeTab === 'updates' && (
               <UpdatesScreen
                 me={me}
-                statuses={allStatuses}
+                statuses={statuses}
                 channels={channels}
                 onRefresh={refreshAll}
                 onOpenChannel={(id) => {
@@ -1511,10 +1735,15 @@ export default function App() {
               <SettingsScreen
                 me={me}
                 pushEnabled={pushEnabled}
+                webPushActive={webPushActive}
                 onTogglePush={handleTogglePush}
                 onTestNotification={handleTestNotification}
                 onUpdated={(u) => setMe(u)}
                 onOpenProfile={() => setShowProfileView(true)}
+                onOpenConversation={(convId) => {
+                  setActiveTab('chats');
+                  setActiveChatId(convId);
+                }}
                 onOpenLogo={() => setShowLogoModal(true)}
                 onNotify={notifySimple}
               />
@@ -1603,9 +1832,7 @@ export default function App() {
           <ProfilePreviewModal
             conversation={previewConv}
             isOnline={
-              isDemoChatId(previewConv.id)
-                ? true
-                : previewConv.otherUser
+              previewConv.otherUser
                 ? onlineUserIds.has(previewConv.otherUser.id) || previewConv.otherUser.isOnline
                 : false
             }
@@ -1617,10 +1844,6 @@ export default function App() {
             onViewStatus={handleOpenStatusFromPreview}
             onStartCall={(conv, isVideo) => {
               if (!conv.otherUser) return;
-              if (isDemoChatId(conv.id)) {
-                notifySimple('Calling is available with live contacts.');
-                return;
-              }
               handleStartCall(conv.otherUser.id, conv.name, conv.avatarUrl, isVideo);
             }}
           />

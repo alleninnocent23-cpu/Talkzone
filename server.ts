@@ -8,11 +8,13 @@ import { z } from 'zod';
 import { and, desc, eq, ilike, inArray, ne, or } from 'drizzle-orm';
 import { GoogleGenAI } from '@google/genai';
 import * as dotenv from 'dotenv';
+import * as webPush from 'web-push';
 
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { db } from './src/db/index.ts';
 import {
+  appConfig,
   blockedUsers,
   callLogs,
   conversationMembers,
@@ -20,6 +22,7 @@ import {
   messageDeletions,
   messageReactions,
   messages,
+  pushSubscriptions,
   reports,
   starredMessages,
   statuses,
@@ -38,6 +41,7 @@ import {
   listCallsForUser,
   listConversationsForUser,
   listMessagesForConversation,
+  listStarredMessagesForUser,
   recordSession,
   searchUsersQuery,
   serializePublicUser,
@@ -63,7 +67,7 @@ const geminiClient = new GoogleGenAI({
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '16mb' }));
+app.use(express.json({ limit: '24mb' }));
 
 // CORS support so downloaded Capacitor Android APK (https://localhost) and web origins can call /api/*
 app.use((req, res, next) => {
@@ -197,9 +201,199 @@ async function resolveDbUser(req: AuthRequest) {
   });
 }
 
+// Web Push VAPID configuration (loaded from env or persisted once in PostgreSQL)
+let cachedVapidKeys: { publicKey: string; privateKey: string } | null = null;
+let vapidInitPromise: Promise<{ publicKey: string; privateKey: string } | null> | null = null;
+
+async function getOrCreateVapidKeys(): Promise<{ publicKey: string; privateKey: string } | null> {
+  if (cachedVapidKeys) return cachedVapidKeys;
+  if (vapidInitPromise) return vapidInitPromise;
+
+  vapidInitPromise = (async () => {
+    try {
+      const envPub = process.env['VAPID_PUBLIC_KEY']?.trim();
+      const envPriv = process.env['VAPID_PRIVATE_KEY']?.trim();
+      let keys: { publicKey: string; privateKey: string } | null =
+        envPub && envPriv ? { publicKey: envPub, privateKey: envPriv } : null;
+
+      if (!keys) {
+        const rows = await db
+          .select()
+          .from(appConfig)
+          .where(inArray(appConfig.key, ['vapid_public_key', 'vapid_private_key']));
+        const pubRow = rows.find((r) => r.key === 'vapid_public_key')?.value;
+        const privRow = rows.find((r) => r.key === 'vapid_private_key')?.value;
+
+        if (pubRow && privRow) {
+          keys = { publicKey: pubRow, privateKey: privRow };
+        } else {
+          const generated = webPush.generateVAPIDKeys();
+          keys = { publicKey: generated.publicKey, privateKey: generated.privateKey };
+          await db
+            .insert(appConfig)
+            .values([
+              { key: 'vapid_public_key', value: keys.publicKey },
+              { key: 'vapid_private_key', value: keys.privateKey },
+            ])
+            .onConflictDoUpdate({
+              target: appConfig.key,
+              set: { value: keys.publicKey, updatedAt: new Date() },
+            })
+            .catch(async () => {
+              await db
+                .insert(appConfig)
+                .values({ key: 'vapid_public_key', value: keys!.publicKey })
+                .onConflictDoNothing();
+              await db
+                .insert(appConfig)
+                .values({ key: 'vapid_private_key', value: keys!.privateKey })
+                .onConflictDoNothing();
+            });
+        }
+      }
+
+      const contact = process.env['VAPID_SUBJECT']?.trim() || 'mailto:notifications@chathub.app';
+      webPush.setVapidDetails(contact, keys.publicKey, keys.privateKey);
+      cachedVapidKeys = keys;
+      return keys;
+    } catch (err) {
+      console.error('VAPID key init failed:', err);
+      return null;
+    } finally {
+      vapidInitPromise = null;
+    }
+  })();
+
+  return vapidInitPromise;
+}
+
+async function sendBackgroundPushToUsers(
+  userIds: number[],
+  payload: {
+    title: string;
+    body: string;
+    conversationId?: number;
+    tag?: string;
+  }
+) {
+  const uniqueIds = Array.from(new Set(userIds.filter((id) => Number.isInteger(id) && id > 0)));
+  if (uniqueIds.length === 0) return;
+  try {
+    const keys = await getOrCreateVapidKeys();
+    if (!keys) return;
+
+    const subs = await db
+      .select()
+      .from(pushSubscriptions)
+      .where(inArray(pushSubscriptions.userId, uniqueIds));
+    if (subs.length === 0) return;
+
+    const serialized = JSON.stringify({
+      title: payload.title,
+      body: payload.body,
+      conversationId: payload.conversationId ?? null,
+      tag: payload.tag || (payload.conversationId ? `chathub-conv-${payload.conversationId}` : 'chathub-alert'),
+    });
+
+    await Promise.allSettled(
+      subs.map(async (sub) => {
+        try {
+          await webPush.sendNotification(
+            {
+              endpoint: sub.endpoint,
+              keys: { p256dh: sub.p256dh, auth: sub.auth },
+            },
+            serialized,
+            { TTL: 60 * 60 * 12 }
+          );
+        } catch (err) {
+          const statusCode = (err as { statusCode?: number })?.statusCode;
+          if (statusCode === 404 || statusCode === 410) {
+            await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id)).catch(() => {});
+          }
+        }
+      })
+    );
+  } catch (err) {
+    console.error('sendBackgroundPushToUsers failed:', err);
+  }
+}
+
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'chathub' });
+});
+
+// Background Web Push endpoints
+app.get('/api/push/vapid-public-key', requireAuth, async (_req, res) => {
+  const keys = await getOrCreateVapidKeys();
+  if (!keys) {
+    res.status(503).json({ error: 'Push service unavailable' });
+    return;
+  }
+  res.json({ publicKey: keys.publicKey });
+});
+
+app.post('/api/push/subscribe', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
+  const schema = z.object({
+    endpoint: z.string().url().max(2048),
+    keys: z.object({
+      p256dh: z.string().min(10).max(512),
+      auth: z.string().min(8).max(256),
+    }),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid push subscription' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    await db
+      .insert(pushSubscriptions)
+      .values({
+        userId: me.id,
+        endpoint: parsed.data.endpoint,
+        p256dh: parsed.data.keys.p256dh,
+        auth: parsed.data.keys.auth,
+      })
+      .onConflictDoUpdate({
+        target: [pushSubscriptions.userId, pushSubscriptions.endpoint],
+        set: { p256dh: parsed.data.keys.p256dh, auth: parsed.data.keys.auth },
+      });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/push/subscribe error:', err);
+    res.status(500).json({ error: 'Failed to save push subscription' });
+  }
+});
+
+app.delete('/api/push/subscribe', requireAuth, async (req: AuthRequest, res) => {
+  const schema = z.object({ endpoint: z.string().url().max(2048).optional() });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid request' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    if (parsed.data.endpoint) {
+      await db
+        .delete(pushSubscriptions)
+        .where(
+          and(
+            eq(pushSubscriptions.userId, me.id),
+            eq(pushSubscriptions.endpoint, parsed.data.endpoint)
+          )
+        );
+    } else {
+      await db.delete(pushSubscriptions).where(eq(pushSubscriptions.userId, me.id));
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('DELETE /api/push/subscribe error:', err);
+    res.status(500).json({ error: 'Failed to remove push subscription' });
+  }
 });
 
 // Ephemeral single-use mobile Google OAuth handoff store for Android APK Chrome Custom Tabs sign-in
@@ -549,9 +743,12 @@ app.post('/api/reports', requireAuth, rateLimit(20), async (req: AuthRequest, re
 // ------------------------------------------------------------
 const MIME_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
   'audio/webm': 'webm',
   'audio/ogg': 'ogg',
   'audio/mpeg': 'mp3',
@@ -562,26 +759,68 @@ const MIME_EXT: Record<string, string> = {
   'video/webm': 'webm',
   'video/quicktime': 'mov',
   'video/x-m4v': 'm4v',
+  'video/3gpp': '3gp',
+  'video/3gpp2': '3g2',
+  'video/x-matroska': 'mkv',
+  'video/mpeg': 'mpeg',
   'application/pdf': 'pdf',
   'text/plain': 'txt',
+  'application/zip': 'zip',
+  'application/x-zip-compressed': 'zip',
+  'application/msword': 'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+};
+
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+  '3gp': 'video/3gpp',
+  '3g2': 'video/3gpp2',
+  mkv: 'video/x-matroska',
+  mpeg: 'video/mpeg',
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  wav: 'audio/wav',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  zip: 'application/zip',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 };
 
 app.post('/api/upload', requireAuth, rateLimit(30), async (req: AuthRequest, res) => {
   const schema = z.object({
-    dataUrl: z.string().min(10).max(14_000_000),
+    dataUrl: z.string().min(10).max(18_000_000),
     fileName: z.string().max(120).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid upload payload' });
+    res.status(400).json({ error: 'File is too large or invalid upload payload' });
     return;
   }
-  const match = parsed.data.dataUrl.match(/^data:([^;,]+)(?:;[^,]+)*;base64,(.+)$/i);
+  const match = parsed.data.dataUrl.match(/^data:([^;,]*)?(?:;[^,]+)*;base64,(.+)$/i);
   if (!match) {
     res.status(400).json({ error: 'Expected base64 data URL' });
     return;
   }
-  const mime = match[1].toLowerCase().trim();
+  let mime = (match[1] || '').toLowerCase().trim();
+  if (!MIME_EXT[mime] && parsed.data.fileName) {
+    const fileExt = path.extname(parsed.data.fileName).replace(/^\./, '').toLowerCase();
+    if (EXT_TO_MIME[fileExt]) {
+      mime = EXT_TO_MIME[fileExt];
+    }
+  }
   const ext = MIME_EXT[mime];
   if (!ext) {
     res.status(400).json({ error: 'Unsupported file type' });
@@ -589,8 +828,8 @@ app.post('/api/upload', requireAuth, rateLimit(30), async (req: AuthRequest, res
   }
   try {
     const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.length > 9 * 1024 * 1024) {
-      res.status(400).json({ error: 'File exceeds 9 MB limit' });
+    if (buffer.length > 12 * 1024 * 1024) {
+      res.status(400).json({ error: 'File exceeds 12 MB limit' });
       return;
     }
     const storedName = `${crypto.randomUUID()}.${ext}`;
@@ -660,20 +899,26 @@ app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest
   const schema = z.object({
     mediaId: z.string().regex(/^[a-zA-Z0-9_-]{8,80}$/),
     conversationId: z.number().int().positive(),
-    dataUrl: z.string().min(10).max(14_000_000),
-    fileName: z.string().max(120).optional(),
+    dataUrl: z.string().min(10).max(18_000_000),
+    fileName: z.string().max(160).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid relay payload' });
+    res.status(400).json({ error: 'Media is too large or invalid relay payload' });
     return;
   }
-  const match = parsed.data.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  const match = parsed.data.dataUrl.match(/^data:([^;,]*)?(?:;[^,]+)*;base64,(.+)$/i);
   if (!match) {
     res.status(400).json({ error: 'Expected base64 data URL' });
     return;
   }
-  const mime = match[1].toLowerCase();
+  let mime = (match[1] || '').toLowerCase().trim();
+  if (!MIME_EXT[mime] && parsed.data.fileName) {
+    const fileExt = path.extname(parsed.data.fileName).replace(/^\./, '').toLowerCase();
+    if (EXT_TO_MIME[fileExt]) {
+      mime = EXT_TO_MIME[fileExt];
+    }
+  }
   if (!MIME_EXT[mime]) {
     res.status(400).json({ error: 'Unsupported media type' });
     return;
@@ -686,8 +931,8 @@ app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest
       return;
     }
     const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.length > 9.5 * 1024 * 1024) {
-      res.status(400).json({ error: 'Media exceeds 9.5 MB limit' });
+    if (buffer.length > 12 * 1024 * 1024) {
+      res.status(400).json({ error: 'Media exceeds 12 MB relay limit' });
       return;
     }
     const memberIds = await getConversationMemberIds(parsed.data.conversationId);
@@ -1475,11 +1720,17 @@ app.post(
         .set({ updatedAt: new Date() })
         .where(eq(conversations.id, convId));
 
-      // Increment unread count for all other active members
+      // Increment unread count for all other active members & collect non-muted push recipients
       const otherIds = memberIds.filter((id) => id !== me.id);
+      const notifyIds: number[] = [];
       if (otherIds.length > 0) {
         const otherRows = await db
-          .select({ id: conversationMembers.id, unreadCount: conversationMembers.unreadCount })
+          .select({
+            id: conversationMembers.id,
+            userId: conversationMembers.userId,
+            unreadCount: conversationMembers.unreadCount,
+            isMuted: conversationMembers.isMuted,
+          })
           .from(conversationMembers)
           .where(
             and(
@@ -1492,6 +1743,9 @@ app.post(
             .update(conversationMembers)
             .set({ unreadCount: row.unreadCount + 1 })
             .where(eq(conversationMembers.id, row.id));
+          if (!row.isMuted) {
+            notifyIds.push(row.userId);
+          }
         }
       }
 
@@ -1520,12 +1774,32 @@ app.post(
         updatedAt: inserted.updatedAt.toISOString(),
       };
 
+      const convTitle = conv.type === 'direct' ? me.displayName : conv.name || 'Group';
       broadcastToUsers(memberIds, {
         type: 'message:new',
         conversationId: convId,
-        conversationName: conv.type === 'direct' ? me.displayName : conv.name || 'Group',
+        conversationName: convTitle,
         message: payload,
       });
+
+      if (notifyIds.length > 0) {
+        const isE2ee = Boolean(
+          inserted.metadata &&
+            typeof inserted.metadata === 'object' &&
+            (inserted.metadata as Record<string, unknown>)['e2ee']
+        );
+        const pushPreview = isE2ee
+          ? 'Encrypted message'
+          : inserted.type === 'text'
+          ? inserted.body
+          : `Sent a ${inserted.type}`;
+        const pushTitle = conv.type === 'direct' ? me.displayName : `${me.displayName} · ${convTitle}`;
+        void sendBackgroundPushToUsers(notifyIds, {
+          title: pushTitle,
+          body: pushPreview.slice(0, 180),
+          conversationId: convId,
+        });
+      }
 
       res.status(201).json({ message: payload });
     } catch (err) {
@@ -1572,7 +1846,10 @@ app.post('/api/conversations/:id/read', requireAuth, async (req: AuthRequest, re
 
 app.patch('/api/messages/:id', requireAuth, async (req: AuthRequest, res) => {
   const msgId = parseId(req.params.id);
-  const schema = z.object({ body: z.string().trim().min(1).max(4000) });
+  const schema = z.object({
+    body: z.string().trim().min(1).max(4000),
+    metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+  });
   const parsed = schema.safeParse(req.body);
   if (!msgId || !parsed.success) {
     res.status(400).json({ error: 'Invalid edit payload' });
@@ -1585,9 +1862,10 @@ app.patch('/api/messages/:id', requireAuth, async (req: AuthRequest, res) => {
       res.status(403).json({ error: 'You can only edit your own messages' });
       return;
     }
+    const nextMeta = parsed.data.metadata !== undefined ? parsed.data.metadata : msg.metadata;
     const [updated] = await db
       .update(messages)
-      .set({ body: parsed.data.body, isEdited: true, updatedAt: new Date() })
+      .set({ body: parsed.data.body, metadata: nextMeta, isEdited: true, updatedAt: new Date() })
       .where(eq(messages.id, msgId))
       .returning();
     const memberIds = await getConversationMemberIds(msg.conversationId);
@@ -1596,9 +1874,10 @@ app.patch('/api/messages/:id', requireAuth, async (req: AuthRequest, res) => {
       conversationId: msg.conversationId,
       messageId: msgId,
       body: updated.body,
+      metadata: updated.metadata,
       isEdited: true,
     });
-    res.json({ ok: true, body: updated.body });
+    res.json({ ok: true, body: updated.body, metadata: updated.metadata });
   } catch (err) {
     console.error('PATCH message error:', err);
     res.status(500).json({ error: 'Failed to edit message' });
@@ -1831,28 +2110,14 @@ app.post('/api/messages/:id/vote', requireAuth, async (req: AuthRequest, res) =>
   }
 });
 
-app.get('/api/conversations/:id/export', requireAuth, async (req: AuthRequest, res) => {
-  const convId = parseId(req.params.id);
-  if (!convId) {
-    res.status(400).json({ error: 'Invalid ID' });
-    return;
-  }
+app.get('/api/messages/starred', requireAuth, async (req: AuthRequest, res) => {
   try {
     const me = await resolveDbUser(req);
-    const list = await listMessagesForConversation({
-      conversationId: convId,
-      userId: me.id,
-      limit: 500,
-    });
-    if (list === null) {
-      res.status(403).json({ error: 'Not authorized' });
-      return;
-    }
-    res.setHeader('Content-Disposition', `attachment; filename="chathub-chat-${convId}.json"`);
-    res.json({ exportedAt: new Date().toISOString(), conversationId: convId, messages: list });
+    const list = await listStarredMessagesForUser(me.id);
+    res.json({ starred: list });
   } catch (err) {
-    console.error('GET export error:', err);
-    res.status(500).json({ error: 'Failed to export chat' });
+    console.error('GET /api/messages/starred error:', err);
+    res.status(500).json({ error: 'Failed to load starred messages' });
   }
 });
 
@@ -2237,6 +2502,71 @@ wss.on('connection', async (ws, req) => {
           fromUserId: authedUserId,
           fromName: authedName,
         });
+        if (eventType === 'call:ring') {
+          const isVideo = Boolean(data['isVideo']);
+          void sendBackgroundPushToUsers([toUserId], {
+            title: isVideo ? 'Incoming video call' : 'Incoming voice call',
+            body: `${authedName} is calling you on ChatHub`,
+            tag: `chathub-call-${authedUserId}`,
+          });
+        }
+      } else if (
+        eventType === 'call:group:ring' ||
+        eventType === 'call:group:join' ||
+        eventType === 'call:group:leave' ||
+        eventType === 'call:group:offer' ||
+        eventType === 'call:group:answer' ||
+        eventType === 'call:group:ice'
+      ) {
+        const convId = Number(data['conversationId']);
+        if (!Number.isInteger(convId) || convId <= 0) return;
+        const memberIds = await getConversationMemberIds(convId);
+        if (!memberIds.includes(authedUserId)) return;
+
+        if (
+          eventType === 'call:group:offer' ||
+          eventType === 'call:group:answer' ||
+          eventType === 'call:group:ice'
+        ) {
+          const toUserId = Number(data['toUserId']);
+          if (!Number.isInteger(toUserId) || toUserId <= 0 || !memberIds.includes(toUserId)) {
+            return;
+          }
+          if (await isBlockedBetween(authedUserId, toUserId)) return;
+          sendToUser(toUserId, {
+            ...data,
+            conversationId: convId,
+            fromUserId: authedUserId,
+            fromName: authedName,
+          });
+        } else {
+          const peerIds: number[] = [];
+          for (const pid of memberIds) {
+            if (pid === authedUserId) continue;
+            if (!(await isBlockedBetween(authedUserId, pid))) {
+              peerIds.push(pid);
+            }
+          }
+          broadcastToUsers(peerIds, {
+            ...data,
+            conversationId: convId,
+            fromUserId: authedUserId,
+            fromName: authedName,
+          });
+          if (eventType === 'call:group:ring' && peerIds.length > 0) {
+            const isVideo = Boolean(data['isVideo']);
+            const convName =
+              typeof data['conversationName'] === 'string' && data['conversationName'].trim()
+                ? data['conversationName'].trim()
+                : 'Group call';
+            void sendBackgroundPushToUsers(peerIds, {
+              title: isVideo ? `Group video call · ${convName}` : `Group voice call · ${convName}`,
+              body: `${authedName} started a call`,
+              conversationId: convId,
+              tag: `chathub-group-call-${convId}`,
+            });
+          }
+        }
       }
     } catch {
       // Ignore malformed client frames
