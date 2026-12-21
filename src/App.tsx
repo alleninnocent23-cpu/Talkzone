@@ -2,10 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   Archive,
-  Bell,
   Loader2,
+  Phone,
   Search,
   Sparkles,
+  Video,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -67,9 +68,10 @@ import type {
 } from './types';
 import { HERO_PROFILE_IMAGE, TALKZONE_LOGO_URL } from './data';
 import { AuthGate } from './components/AuthGate';
+import { WelcomeScreen } from './components/WelcomeScreen';
 import { MobileGoogleAuthScreen } from './components/MobileGoogleAuthScreen';
 import { PinLockOverlay } from './components/PinLockOverlay';
-import { HeroBackdrop, HERO_HEIGHT, TopActionBar } from './components/Header';
+import { applyHeaderScroll, HeroBackdrop, HERO_HEIGHT, TopActionBar } from './components/Header';
 import { Avatar } from './components/Avatar';
 import { BackgroundLayer } from './components/BackgroundLayer';
 import {
@@ -97,10 +99,16 @@ import { MediaViewer } from './components/MediaViewer';
 import { LogoBrandingModal } from './components/LogoBrandingModal';
 import { ProfilePreviewModal } from './components/ProfilePreviewModal';
 import { StatusViewerModal } from './components/StatusViewerModal';
+import { VoiceMiniPlayer } from './components/VoiceMiniPlayer';
+import { parseCallLink } from './lib/callLinks';
 
 const OFFLINE_QUEUE_KEY = 'talkzone_offline_queue';
 const CUSTOM_FILTERS_KEY = 'talkzone_custom_filters';
 const COLLAPSE_DISTANCE = 92;
+const CONTROLS_DOCK_TOP = 62;
+const CONTROLS_START_TOP = HERO_HEIGHT - 42; // 262px
+const CONTROLS_HEIGHT = 116; // search pill (56px) + FilterTabs (60px)
+const CHATS_STATIC_MASK = `linear-gradient(to bottom, rgba(0,0,0,0) 0px, rgba(0,0,0,0) 170px, rgba(0,0,0,0.45) 178px, rgba(0,0,0,1) 186px, rgba(0,0,0,1) 100%)`;
 
 interface ToastAlert {
   id: number;
@@ -118,6 +126,7 @@ export default function App() {
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [showWelcome, setShowWelcome] = useState<boolean>(true);
   const [showFallbackServerBox, setShowFallbackServerBox] = useState(false);
   const [fallbackServerInput, setFallbackServerInput] = useState(() => getApiBaseUrl());
   const [fallbackServerSaving, setFallbackServerSaving] = useState(false);
@@ -180,6 +189,15 @@ export default function App() {
 
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [incomingSignal, setIncomingSignal] = useState<Record<string, unknown> | null>(null);
+  const [groupCallBanner, setGroupCallBanner] = useState<{
+    conversationId: number;
+    convName: string;
+    convAvatar: string | null;
+    fromUserId: number;
+    fromName: string;
+    isVideo: boolean;
+  } | null>(null);
+  const groupBannerTimerRef = useRef<number | null>(null);
 
   const [pushEnabled, setPushEnabled] = useState(() => {
     try {
@@ -205,11 +223,15 @@ export default function App() {
     });
   }, []);
 
-  // Scroll-to-circle header state
-  const [scrollTop, setScrollTop] = useState(0);
-  const [containerWidth, setContainerWidth] = useState(412);
+  // Scroll-to-circle header refs (pure GPU updates, zero React re-renders while scrolling)
+  const [, setContainerWidth] = useState(412);
   const frameRef = useRef<HTMLDivElement>(null);
   const chatsScrollRef = useRef<HTMLDivElement>(null);
+  const floatingControlsRef = useRef<HTMLDivElement>(null);
+  const chatsHeadlineRef = useRef<HTMLDivElement>(null);
+  const heroOuterRef = useRef<HTMLDivElement>(null);
+  const topAvatarRef = useRef<HTMLButtonElement>(null);
+  const topTitleRef = useRef<HTMLButtonElement>(null);
   const activeChatIdRef = useRef<number | null>(null);
   const pushEnabledRef = useRef(pushEnabled);
   const meRef = useRef<DbUser | null>(null);
@@ -510,6 +532,7 @@ export default function App() {
         setCalls([]);
         setActiveChatId(null);
         setPinUnlocked(false);
+        setShowWelcome(true);
         keySyncedRef.current = false;
         setAuthLoading(false);
         return;
@@ -938,15 +961,20 @@ export default function App() {
           const isVideo = Boolean(evt.isVideo);
           firePushNotification(
             isVideo ? 'Incoming video call' : 'Incoming voice call',
-            peerName
-          );
-          setActiveCall({
-            peerUserId,
             peerName,
-            peerAvatar,
-            isVideo,
-            direction: 'incoming',
-            callLogId: evt.callLogId ? Number(evt.callLogId) : undefined,
+            undefined,
+            { tag: `chathub-call-${peerUserId}` }
+          );
+          setActiveCall((prev) => {
+            if (prev && !prev.isGroup && prev.peerUserId === peerUserId) return prev;
+            return {
+              peerUserId,
+              peerName,
+              peerAvatar,
+              isVideo,
+              direction: 'incoming',
+              callLogId: evt.callLogId ? Number(evt.callLogId) : undefined,
+            };
           });
           break;
         }
@@ -965,25 +993,32 @@ export default function App() {
         }
         case 'call:group:ring': {
           const convId = Number(evt.conversationId);
-          const convName = String(evt.conversationName || 'Group call');
+          const convName = String(evt.conversationName || 'Group');
           const fromName = String(evt.fromName || 'Someone');
           const isVideo = Boolean(evt.isVideo);
           const conv = conversationsRef.current.find((c) => c.id === convId);
+          const resolvedName = conv?.name || convName;
+          const callLabel = isVideo ? 'Video call' : 'Voice call';
           firePushNotification(
-            isVideo ? `Group video call · ${convName}` : `Group voice call · ${convName}`,
-            `${fromName} started a call`,
+            `${resolvedName} is in a ${callLabel}`,
+            `${fromName} started a call — Join Now`,
             convId,
             { tag: `chathub-group-call-${convId}` }
           );
-          setActiveCall({
-            peerUserId: Number(evt.fromUserId) || 0,
-            peerName: conv?.name || convName,
-            peerAvatar: conv?.avatarUrl ?? null,
-            isVideo,
-            direction: 'incoming',
-            isGroup: true,
+          setGroupCallBanner({
             conversationId: convId,
+            convName: resolvedName,
+            convAvatar: conv?.avatarUrl ?? null,
+            fromUserId: Number(evt.fromUserId) || 0,
+            fromName,
+            isVideo,
           });
+          if (groupBannerTimerRef.current) {
+            window.clearTimeout(groupBannerTimerRef.current);
+          }
+          groupBannerTimerRef.current = window.setTimeout(() => {
+            setGroupCallBanner((cur) => (cur?.conversationId === convId ? null : cur));
+          }, 45_000);
           break;
         }
         default:
@@ -1348,9 +1383,10 @@ export default function App() {
       const res = await api.createCallLog({
         calleeId: peerUserId,
         isVideo,
-        status: 'calling',
+        status: 'ringing',
       });
       callLogId = res.call.id;
+      api.getCalls().then(setCalls).catch(() => {});
     } catch {
       // continue call even if log creation fails
     }
@@ -1381,6 +1417,7 @@ export default function App() {
         status: 'ringing',
       });
       callLogId = res.call.id;
+      api.getCalls().then(setCalls).catch(() => {});
     } catch {
       // continue even if log fails
     }
@@ -1397,17 +1434,59 @@ export default function App() {
     });
   };
 
+  const handleJoinCallLink = useCallback(
+    (convId: number, isVideo: boolean, name: string) => {
+      setGroupCallBanner((cur) => (cur?.conversationId === convId ? null : cur));
+      const conv = conversationsRef.current.find((c) => c.id === convId);
+      setActiveCall({
+        peerUserId: 0,
+        peerName: conv?.name || name || 'Group call',
+        peerAvatar: conv?.avatarUrl ?? null,
+        isVideo,
+        direction: 'outgoing',
+        isGroup: true,
+        conversationId: convId,
+      });
+    },
+    []
+  );
+
+  // Auto-open shared call link (?joinCall=<convId>&mode=video|voice&name=...) once signed in
+  useEffect(() => {
+    if (!me || typeof window === 'undefined') return;
+    const parsed = parseCallLink(window.location.search);
+    if (!parsed) return;
+    try {
+      window.history.replaceState({}, '', window.location.pathname);
+    } catch {
+      // ignore
+    }
+    const conv = conversationsRef.current.find((c) => c.id === parsed.conversationId);
+    setActiveCall({
+      peerUserId: 0,
+      peerName: conv?.name || parsed.name || 'Group call',
+      peerAvatar: conv?.avatarUrl ?? null,
+      isVideo: parsed.isVideo,
+      direction: 'outgoing',
+      isGroup: true,
+      conversationId: parsed.conversationId,
+    });
+  }, [me]);
+
   const handleEndCall = async (
     durationSeconds: number,
     finalStatus: 'ended' | 'missed' | 'rejected'
   ) => {
-    if (activeCall?.callLogId) {
-      api
-        .updateCallLog(activeCall.callLogId, { status: finalStatus, durationSeconds })
-        .catch(() => {});
-    }
+    const callLogId = activeCall?.callLogId;
     setActiveCall(null);
     setIncomingSignal(null);
+    if (callLogId) {
+      try {
+        await api.updateCallLog(callLogId, { status: finalStatus, durationSeconds });
+      } catch {
+        // ignore update failure
+      }
+    }
     api.getCalls().then(setCalls).catch(() => {});
   };
 
@@ -1500,7 +1579,7 @@ export default function App() {
     (s: StatusItem) => {
       setViewingStatus(s);
       api
-        .viewStatus(s.id, s.myReaction)
+        .viewStatus(s.id)
         .then(() => refreshAll())
         .catch(() => {});
     },
@@ -1508,18 +1587,22 @@ export default function App() {
   );
 
   const handleReactStatusGlobal = useCallback(
-    (statusId: number, emoji: string) => {
+    (statusId: number, emoji: string | null) => {
+      setViewingStatus((cur) =>
+        cur && cur.id === statusId ? { ...cur, myReaction: emoji } : cur
+      );
+      setStatuses((prev) =>
+        prev.map((st) => (st.id === statusId ? { ...st, myReaction: emoji } : st))
+      );
       api
         .viewStatus(statusId, emoji)
         .then(() => {
-          setViewingStatus((cur) =>
-            cur && cur.id === statusId ? { ...cur, myReaction: emoji } : cur
-          );
+          if (emoji) notifySimple(`Reacted ${emoji}`);
           refreshAll();
         })
-        .catch(() => {});
+        .catch(() => notifySimple('Could not save reaction'));
     },
-    [refreshAll]
+    [refreshAll, notifySimple]
   );
 
   const handleDeleteStatusGlobal = useCallback(
@@ -1535,7 +1618,51 @@ export default function App() {
     [refreshAll, notifySimple]
   );
 
-  const scrollProgress = Math.min(1, Math.max(0, scrollTop / COLLAPSE_DISTANCE));
+  useEffect(() => {
+    if (activeTab !== 'chats') return;
+    const scroller = chatsScrollRef.current;
+    if (!scroller) return;
+
+    const hasScrollTimeline =
+      typeof CSS !== 'undefined' &&
+      typeof CSS.supports === 'function' &&
+      CSS.supports('animation-timeline', 'scroll()') &&
+      CSS.supports('timeline-scope', '--tz-chats-scroll');
+
+    const syncScroll = () => {
+      const y = scroller.scrollTop;
+      const progress = Math.min(1, Math.max(0, y / COLLAPSE_DISTANCE));
+      // When native compositor scroll-timeline is available, CSS moves the bar, headline & hero with 0ms lag
+      if (!hasScrollTimeline) {
+        const controlsTop = Math.max(CONTROLS_DOCK_TOP, CONTROLS_START_TOP - y);
+        if (floatingControlsRef.current) {
+          floatingControlsRef.current.style.transform = `translate3d(0, ${controlsTop}px, 0)`;
+        }
+        if (chatsHeadlineRef.current) {
+          chatsHeadlineRef.current.style.opacity = String(Math.max(0, 1 - progress * 1.45));
+          chatsHeadlineRef.current.style.transform = `translate3d(0, ${-progress * 22}px, 0)`;
+        }
+      }
+      applyHeaderScroll(
+        progress,
+        {
+          heroOuterRef,
+          topAvatarRef,
+          topTitleRef,
+        },
+        hasScrollTimeline
+      );
+    };
+
+    syncScroll();
+    scroller.addEventListener('scroll', syncScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', syncScroll);
+    };
+  }, [activeTab, me, authLoading, fbUser, activeChatId]);
+
+  const currentChatScrollY = chatsScrollRef.current?.scrollTop ?? 0;
+  const scrollProgress = Math.min(1, Math.max(0, currentChatScrollY / COLLAPSE_DISTANCE));
   const heroAvatar = me?.avatarUrl || HERO_PROFILE_IMAGE;
 
   if (mobileAuthSessionId) {
@@ -1546,13 +1673,13 @@ export default function App() {
   if (authLoading || (fbUser && dataLoading && !me)) {
     return (
       <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center text-white">
-        <div className="flex flex-col items-center gap-3">
+        <div className="flex flex-col items-center gap-5">
           <img
             src={TALKZONE_LOGO_URL}
             alt="ChatHub"
-            className="w-16 h-16 rounded-2xl object-cover shadow-lg"
+            className="w-32 h-32 sm:w-36 sm:h-36 rounded-[32px] object-cover shadow-[0_22px_56px_rgba(34,197,94,0.22)] border border-white/[0.08] anim-splash-fade-in"
           />
-          <Loader2 className="w-5 h-5 animate-spin text-[#25d366]" />
+          <Loader2 className="w-5 h-5 animate-spin text-[#25d366] anim-splash-spinner-in" />
         </div>
       </div>
     );
@@ -1645,12 +1772,22 @@ export default function App() {
   }
 
   if (!fbUser || !me) {
+    if (showWelcome) {
+      return (
+        <WelcomeScreen
+          onComplete={() => {
+            setShowWelcome(false);
+          }}
+        />
+      );
+    }
     return (
       <AuthGate
         loading={authLoading}
         error={authError}
         onSignIn={handleSignIn}
         onClearError={() => setAuthError(null)}
+        onShowWelcome={() => setShowWelcome(true)}
       />
     );
   }
@@ -1676,26 +1813,92 @@ export default function App() {
           </div>
         )}
 
+        {/* Floating Group Call "Join Now" popup notification */}
+        {groupCallBanner &&
+          !(activeCall?.isGroup && activeCall.conversationId === groupCallBanner.conversationId) && (
+            <div className="anim-pop-in bg-[#131814]/95 backdrop-blur-xl absolute top-14 left-3 right-3 z-[75] rounded-[22px] p-3 flex items-center gap-3 border border-[#25d366]/45 shadow-[0_20px_50px_rgba(0,0,0,0.72),0_0_26px_rgba(37,211,102,0.2)]">
+              <div
+                className={`w-12 h-12 rounded-[16px] flex items-center justify-center shrink-0 ${
+                  groupCallBanner.isVideo
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                    : 'bg-[#25d366]/20 text-[#4ade80] border border-[#25d366]/35'
+                }`}
+              >
+                {groupCallBanner.isVideo ? (
+                  <Video className="w-6 h-6" />
+                ) : (
+                  <Phone className="w-6 h-6" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-[13px] font-semibold text-white truncate">
+                  {groupCallBanner.convName} is in a{' '}
+                  {groupCallBanner.isVideo ? 'Video' : 'Voice'} call
+                </p>
+                <p className="text-[11.5px] text-zinc-300 truncate">
+                  {groupCallBanner.fromName} started a call
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const b = groupCallBanner;
+                  setGroupCallBanner(null);
+                  if (groupBannerTimerRef.current) {
+                    window.clearTimeout(groupBannerTimerRef.current);
+                    groupBannerTimerRef.current = null;
+                  }
+                  setActiveCall({
+                    peerUserId: b.fromUserId,
+                    peerName: b.convName,
+                    peerAvatar: b.convAvatar,
+                    isVideo: b.isVideo,
+                    direction: 'incoming',
+                    isGroup: true,
+                    conversationId: b.conversationId,
+                    autoJoin: true,
+                  });
+                }}
+                className="h-9 px-3.5 rounded-full bg-[#25d366] hover:bg-[#22c55e] text-[#07130a] text-[12px] font-bold shrink-0 active:scale-95 transition-transform"
+              >
+                Join Now
+              </button>
+              <button
+                type="button"
+                onClick={() => setGroupCallBanner(null)}
+                aria-label="Dismiss group call notification"
+                className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-400 hover:text-white transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
         {/* In-app glass push toast */}
-        {toast && (
-          <div className="anim-pop-in liquid-glass-menu absolute top-14 left-3 right-3 z-[60] rounded-2xl px-3.5 py-2.5 flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-[#25d366]/15 flex items-center justify-center shrink-0">
-              <Bell className="w-4 h-4 text-[#25d366]" />
+        {toast && !groupCallBanner && (
+          <div className="anim-pop-in bg-[#141815]/95 backdrop-blur-xl absolute top-14 left-3 right-3 z-[60] rounded-[22px] p-3 flex items-center gap-3 border border-white/[0.16] shadow-[0_20px_48px_rgba(0,0,0,0.68),0_0_22px_rgba(37,211,102,0.16)]">
+            <div className="relative w-11 h-11 rounded-[14px] overflow-hidden border border-[#25d366]/35 bg-black shrink-0 shadow-[0_6px_18px_rgba(37,211,102,0.25)]">
+              <img
+                src={TALKZONE_LOGO_URL}
+                alt="ChatHub"
+                className="w-full h-full object-cover"
+              />
             </div>
             <div className="min-w-0 flex-1">
-              <p className="text-[12.5px] font-semibold text-white truncate">
+              <p className="text-[13px] font-semibold text-white truncate">
                 {toast.title}
               </p>
               {toast.body && (
-                <p className="text-[11.5px] text-zinc-300 truncate">{toast.body}</p>
+                <p className="text-[12px] text-zinc-300 truncate">{toast.body}</p>
               )}
             </div>
             <button
               type="button"
               onClick={() => setToast(null)}
-              className="text-zinc-400 hover:text-white transition-colors active:scale-90"
+              aria-label="Dismiss notification"
+              className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-400 hover:text-white transition-colors active:scale-90 shrink-0"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-4 h-4" />
             </button>
           </div>
         )}
@@ -1723,6 +1926,7 @@ export default function App() {
             onRefresh={refreshAll}
             onStartCall={handleStartCall}
             onStartGroupCall={handleStartGroupCall}
+            onJoinCallLink={handleJoinCallLink}
             onCreateFolder={addFolderLabel}
             onOpenMedia={(url, type, caption, opts) =>
               setMediaPreview({
@@ -1751,19 +1955,21 @@ export default function App() {
         ) : (
           <div className="relative flex-1 overflow-hidden">
             {activeTab === 'chats' && (
-              <div key="tab-chats" className="anim-screen-enter relative h-full w-full overflow-hidden">
-                {/* Layer z-10: full-bleed collapsing portrait header */}
+              <div key="tab-chats" className="anim-screen-enter tz-chats-stage relative h-full w-full overflow-hidden">
+                {/* Layer z-10: full-bleed collapsing portrait header (pure GPU) */}
                 <HeroBackdrop
+                  outerRef={heroOuterRef}
                   scrollProgress={scrollProgress}
-                  containerWidth={containerWidth}
                   profileAvatar={heroAvatar}
                   profileName={me.displayName}
                   profileFrame={profileFrame}
                   hasCustomAppBg={Boolean(appBg)}
                 />
 
-                {/* Layer z-30: sticky transparent fade top bar with resizing circular portrait */}
+                {/* Layer z-50: sticky transparent fade top bar with resizing circular portrait & settings menu */}
                 <TopActionBar
+                  avatarRef={topAvatarRef}
+                  titleRef={topTitleRef}
                   scrollProgress={scrollProgress}
                   profileAvatar={heroAvatar}
                   profileName={me.displayName}
@@ -1782,15 +1988,90 @@ export default function App() {
                   }
                 />
 
-                {/* Layer z-20: scrollable Chats content */}
+                {/* Layer z-30: unified floating Search + FilterTabs section bound directly to compositor scroll */}
+                <div
+                  ref={floatingControlsRef}
+                  className="tz-floating-controls absolute top-0 left-0 right-0 z-30 pointer-events-none"
+                >
+                  <div className="pointer-events-auto">
+                    {/* Translucent Ask AI or search pill */}
+                    <div className="px-4 pt-1 pb-1">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const q = searchQuery.trim();
+                          if (q) {
+                            setAssistantInitialPrompt(q);
+                            setShowAssistant(true);
+                          }
+                        }}
+                        className="liquid-glass flex items-center gap-2.5 h-12 px-4 rounded-full"
+                      >
+                        <Search className="w-4.5 h-4.5 text-zinc-200 shrink-0" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Ask AI or search"
+                          className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-zinc-200/75 focus:outline-none min-w-0"
+                        />
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSearchQuery('')}
+                            className="text-zinc-300 hover:text-white"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAssistantInitialPrompt(searchQuery.trim() || undefined);
+                            setShowAssistant(true);
+                          }}
+                          aria-label="Open ChatHub AI assistant"
+                          className="w-7.5 h-7.5 rounded-full liquid-glass-green-soft text-[#4ade80] flex items-center justify-center shrink-0 transition-transform active:scale-95"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                        </button>
+                      </form>
+                    </div>
+
+                    {/* Filter tabs (All, Unread, Favorites, Groups, +) */}
+                    <FilterTabs
+                      activeFilter={activeFilter}
+                      setActiveFilter={(f) => {
+                        setShowArchived(false);
+                        setActiveFilter(f);
+                      }}
+                      unreadCount={totalUnread}
+                      customFilters={customFilters}
+                      onAddCategory={() => setShowAddCategory(true)}
+                    />
+                  </div>
+                </div>
+
+                {/* Layer z-20: static GPU mask wrapper around unmasked hardware-accelerated scroll container */}
+                <div
+                  className="tz-chats-mask-host relative z-20 h-full overflow-hidden"
+                  style={{
+                    maskImage: CHATS_STATIC_MASK,
+                    WebkitMaskImage: CHATS_STATIC_MASK,
+                  }}
+                >
                 <div
                   ref={chatsScrollRef}
-                  onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-                  className="relative z-20 h-full overflow-y-auto no-scrollbar bg-transparent"
+                  className="tz-chats-scroller h-full overflow-y-auto no-scrollbar bg-transparent"
                 >
-                  <div style={{ minHeight: `calc(100% + ${COLLAPSE_DISTANCE + 36}px)` }}>
+                  <div
+                    style={{
+                      minHeight: `calc(100% + ${CONTROLS_START_TOP - CONTROLS_DOCK_TOP + 120}px)`,
+                    }}
+                  >
                   {/* Spacer positioned so "Chats" headline sits cleanly across lower portrait; fades smoothly as user swipes up */}
                   <div
+                    ref={chatsHeadlineRef}
                     role="button"
                     tabIndex={0}
                     aria-label="Open profile settings"
@@ -1801,11 +2082,9 @@ export default function App() {
                         setShowProfileView(true);
                       }
                     }}
-                    className="px-4 flex flex-col justify-end pb-2 cursor-pointer focus-visible:outline-none will-change-[transform,opacity]"
+                    className="tz-chats-headline px-4 flex flex-col justify-end pb-2 cursor-pointer focus-visible:outline-none will-change-[transform,opacity]"
                     style={{
-                      height: `${HERO_HEIGHT - 46}px`,
-                      opacity: Math.max(0, 1 - scrollProgress * 1.45),
-                      transform: `translate3d(0, ${-scrollProgress * 22}px, 0)`,
+                      height: `${CONTROLS_START_TOP}px`,
                     }}
                   >
                     <h1 className="text-[40px] font-semibold tracking-[-0.03em] leading-[1.02] text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.45)]">
@@ -1816,61 +2095,8 @@ export default function App() {
                     </p>
                   </div>
 
-                  {/* Translucent Ask AI or search pill */}
-                  <div className="px-4 pt-1 pb-1">
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        const q = searchQuery.trim();
-                        if (q) {
-                          setAssistantInitialPrompt(q);
-                          setShowAssistant(true);
-                        }
-                      }}
-                      className="liquid-glass flex items-center gap-2.5 h-12 px-4 rounded-full"
-                    >
-                      <Search className="w-4.5 h-4.5 text-zinc-200 shrink-0" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Ask AI or search"
-                        className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-zinc-200/75 focus:outline-none min-w-0"
-                      />
-                      {searchQuery && (
-                        <button
-                          type="button"
-                          onClick={() => setSearchQuery('')}
-                          className="text-zinc-300 hover:text-white"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAssistantInitialPrompt(searchQuery.trim() || undefined);
-                          setShowAssistant(true);
-                        }}
-                        aria-label="Open ChatHub AI assistant"
-                        className="w-7.5 h-7.5 rounded-full liquid-glass-green-soft text-[#4ade80] flex items-center justify-center shrink-0 transition-transform active:scale-95"
-                      >
-                        <Sparkles className="w-3.5 h-3.5" />
-                      </button>
-                    </form>
-                  </div>
-
-                  {/* Filter pills */}
-                  <FilterTabs
-                    activeFilter={activeFilter}
-                    setActiveFilter={(f) => {
-                      setShowArchived(false);
-                      setActiveFilter(f);
-                    }}
-                    unreadCount={totalUnread}
-                    customFilters={customFilters}
-                    onAddCategory={() => setShowAddCategory(true)}
-                  />
+                  {/* Spacer reserving height for the unified floating Search + FilterTabs section */}
+                  <div className="h-[116px]" aria-hidden="true" />
 
                   {/* Archived toggle banner */}
                   {archivedCount > 0 && (
@@ -1952,6 +2178,7 @@ export default function App() {
                     }
                   />
                   </div>
+                </div>
                 </div>
               </div>
             )}
@@ -2119,11 +2346,22 @@ export default function App() {
           <StatusViewerModal
             me={me}
             status={viewingStatus}
+            conversations={conversations}
             onClose={() => setViewingStatus(null)}
             onReact={handleReactStatusGlobal}
             onDelete={handleDeleteStatusGlobal}
+            onNotify={notifySimple}
           />
         )}
+
+        <VoiceMiniPlayer
+          activeChatId={activeChatId}
+          bottomOffsetClass={activeChatId ? 'bottom-24' : 'bottom-20'}
+          onOpenChat={(convId) => {
+            setActiveTab('chats');
+            setActiveChatId(convId);
+          }}
+        />
 
         {activeCall && (
           <CallOverlay

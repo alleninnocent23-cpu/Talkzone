@@ -9,6 +9,7 @@ import {
   HardDrive,
   Loader2,
   MoreVertical,
+  Send,
   Trash2,
   Volume2,
   VolumeX,
@@ -34,13 +35,13 @@ interface StatusViewerModalProps {
   status: StatusItem;
   conversations?: ConversationSummary[];
   onClose: () => void;
-  onReact: (statusId: number, emoji: string) => void;
+  onReact: (statusId: number, emoji: string | null) => void;
   onDelete: (statusId: number) => void;
   onHide?: (status: StatusItem) => void;
   onNotify?: (title: string, body: string) => void;
 }
 
-const REACTION_EMOJIS = ['❤️', '😂', '👏', '🔥', '😮'];
+const REACTION_EMOJIS = ['🔥', '❤️', '😂', '👏', '😮', '✨'];
 
 function renderTextStatusToPngBlob(text: string, bgColor: string): Promise<Blob | null> {
   return new Promise((resolve) => {
@@ -127,6 +128,13 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   const [forwardSearch, setForwardSearch] = useState('');
   const [forwardSelectedIds, setForwardSelectedIds] = useState<number[]>([]);
   const [forwardingBusy, setForwardingBusy] = useState(false);
+  const [floatingBursts, setFloatingBursts] = useState<
+    Array<{ id: number; emoji: string; drift: string; left: string; delay: string }>
+  >([]);
+  const [replyText, setReplyText] = useState('');
+  const [replyFocused, setReplyFocused] = useState(false);
+  const [sendingReply, setSendingReply] = useState(false);
+  const [replySent, setReplySent] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const rafRef = useRef<number | null>(null);
@@ -135,9 +143,60 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
   const pointerDownAtRef = useRef<number>(0);
   const pointerDownXRef = useRef<number>(0);
   const advancedRef = useRef(false);
+  const replyInputRef = useRef<HTMLInputElement>(null);
 
   const activeSlide: StatusSlide = slides[Math.min(index, slides.length - 1)];
-  const effectivelyPaused = isPaused || showMenu || showForwardModal;
+  const effectivelyPaused = isPaused || showMenu || showForwardModal || replyFocused || sendingReply;
+
+  const spawnEmojiBurst = useCallback((emoji: string) => {
+    const baseId = Date.now() + Math.random();
+    const items = [
+      { id: baseId + 1, emoji, drift: '-28px', left: '26%', delay: '0ms' },
+      { id: baseId + 2, emoji, drift: '18px', left: '42%', delay: '90ms' },
+      { id: baseId + 3, emoji, drift: '-12px', left: '54%', delay: '160ms' },
+      { id: baseId + 4, emoji, drift: '30px', left: '66%', delay: '230ms' },
+      { id: baseId + 5, emoji, drift: '4px', left: '48%', delay: '310ms' },
+    ];
+    setFloatingBursts((prev) => [...prev.slice(-10), ...items]);
+    window.setTimeout(() => {
+      const ids = new Set(items.map((x) => x.id));
+      setFloatingBursts((prev) => prev.filter((x) => !ids.has(x.id)));
+    }, 2600);
+  }, []);
+
+  const handleSendReply = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const clean = replyText.trim();
+    if (!clean || sendingReply || status.userId === me.id) return;
+    setSendingReply(true);
+    try {
+      const existing = conversations.find(
+        (c) => c.type === 'direct' && c.otherUser?.id === status.userId
+      );
+      const targetConv = existing || (await api.startDirectChat(status.userId));
+      await api.sendMessage(targetConv.id, {
+        type: 'text',
+        body: clean,
+        metadata: {
+          statusReply: true,
+          statusId: status.id,
+          statusUserName: status.userName,
+          statusType: activeSlide.type,
+          statusCaption: (activeSlide.caption || '').slice(0, 140),
+        },
+      });
+      setReplyText('');
+      setReplySent(true);
+      replyInputRef.current?.blur();
+      setReplyFocused(false);
+      onNotify?.('Reply sent', `Sent to ${status.userName}`);
+      window.setTimeout(() => setReplySent(false), 1800);
+    } catch {
+      onNotify?.('Error', 'Could not send status reply.');
+    } finally {
+      setSendingReply(false);
+    }
+  };
 
   const goNext = useCallback(() => {
     if (index < slides.length - 1) {
@@ -773,37 +832,120 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
           </p>
         )}
 
-        {status.userId === me.id ? (
-          <div className="flex items-center gap-2 text-[12.5px] text-white/90 bg-transparent drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]">
-            <Eye className="w-4 h-4" />
-            <span className="tabular-nums">
-              {status.viewCount} view{status.viewCount === 1 ? '' : 's'}
-            </span>
-            {status.viewers && status.viewers.length > 0 && (
-              <span className="text-white/75 truncate max-w-[200px]">
-                · {status.viewers.map((v) => v.displayName).join(', ')}
+        {/* Rising floating emoji burst overlay */}
+        {floatingBursts.length > 0 && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-28 h-48 overflow-visible z-40">
+            {floatingBursts.map((item) => (
+              <span
+                key={item.id}
+                className="absolute bottom-0 text-[34px] drop-shadow-[0_6px_18px_rgba(0,0,0,0.65)] anim-phone-emoji-rise"
+                style={{
+                  left: item.left,
+                  animationDelay: item.delay,
+                  animationIterationCount: 1,
+                  animationFillMode: 'forwards',
+                  ['--drift-x' as string]: item.drift,
+                }}
+              >
+                {item.emoji}
               </span>
+            ))}
+          </div>
+        )}
+
+        {status.userId === me.id ? (
+          <div className="flex flex-col items-center gap-2">
+            <div className="flex items-center gap-2 text-[12.5px] text-white/90 bg-transparent drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]">
+              <Eye className="w-4 h-4" />
+              <span className="tabular-nums">
+                {status.viewCount} view{status.viewCount === 1 ? '' : 's'}
+              </span>
+              {status.viewers && status.viewers.some((v) => v.reaction) && (
+                <span className="text-white/80 tabular-nums">
+                  · {status.viewers.filter((v) => v.reaction).length} reaction
+                  {status.viewers.filter((v) => v.reaction).length === 1 ? '' : 's'}
+                </span>
+              )}
+            </div>
+            {status.viewers && status.viewers.length > 0 && (
+              <div className="flex flex-wrap items-center justify-center gap-1.5 max-w-sm">
+                {status.viewers.map((v) => (
+                  <span
+                    key={v.viewerId}
+                    className="liquid-glass-subtle inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] text-white"
+                  >
+                    <span className="truncate max-w-[110px]">{v.displayName}</span>
+                    {v.reaction && <span className="text-[13px] leading-none">{v.reaction}</span>}
+                  </span>
+                ))}
+              </div>
             )}
           </div>
         ) : (
-          <div className="liquid-glass-dock flex items-center justify-center gap-1.5 p-1.5 rounded-full">
-            {REACTION_EMOJIS.map((emoji) => (
+          <div className="w-full max-w-md flex flex-col items-center gap-2.5">
+            {/* Sleek circular quick reactions matching the welcome preview */}
+            <div className="flex items-center justify-center gap-2">
+              {REACTION_EMOJIS.map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const next = status.myReaction === emoji ? null : emoji;
+                    if (next) {
+                      spawnEmojiBurst(next);
+                    }
+                    onReact(status.id, next);
+                  }}
+                  aria-label={`React ${emoji}`}
+                  className={`w-10 h-10 rounded-full text-[19px] flex items-center justify-center transition-all backdrop-blur-md border ${
+                    status.myReaction === emoji
+                      ? 'bg-white border-white scale-110 shadow-[0_0_22px_rgba(37,211,102,0.45)]'
+                      : 'bg-black/40 border-white/[0.16] hover:bg-white/[0.16] active:scale-90'
+                  }`}
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+
+            {/* Working status reply bar */}
+            <form
+              onSubmit={(e) => void handleSendReply(e)}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full flex items-center gap-2"
+            >
+              <input
+                ref={replyInputRef}
+                type="text"
+                value={replyText}
+                onChange={(e) => setReplyText(e.target.value)}
+                onFocus={() => setReplyFocused(true)}
+                onBlur={() => setReplyFocused(false)}
+                placeholder={`Reply to ${status.userName}…`}
+                className="flex-1 h-11 px-4 rounded-full bg-black/50 backdrop-blur-md border border-white/[0.22] text-[13.5px] text-white placeholder:text-white/65 focus:outline-none focus:border-[#25d366] transition-colors"
+              />
               <button
-                key={emoji}
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onReact(status.id, emoji);
-                }}
-                className={`w-10.5 h-10.5 rounded-full text-xl flex items-center justify-center transition-all ${
-                  status.myReaction === emoji
-                    ? 'liquid-glass-active scale-110'
-                    : 'hover:bg-white/[0.16] active:scale-90'
+                type="submit"
+                disabled={sendingReply || !replyText.trim()}
+                aria-label="Send reply"
+                className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition-all ${
+                  replySent
+                    ? 'bg-[#25d366] text-[#07120a]'
+                    : replyText.trim()
+                    ? 'bg-[#25d366] hover:bg-[#22c55e] text-[#07120a] active:scale-95'
+                    : 'bg-black/45 backdrop-blur-md border border-white/[0.2] text-white/50'
                 }`}
               >
-                {emoji}
+                {sendingReply ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : replySent ? (
+                  <Check className="w-4 h-4 stroke-[2.5]" />
+                ) : (
+                  <Send className="w-4 h-4" />
+                )}
               </button>
-            ))}
+            </form>
           </div>
         )}
       </div>

@@ -32,24 +32,82 @@ declare global {
   }
 }
 
+const PENDING_SESSION_KEY = 'chathub_pending_mobile_auth';
+
+function isLikelyNonChromeMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  if (!isMobile) return false;
+  // Firefox, Brave, Samsung Internet, Opera, Edge, DuckDuckGo, Mi Browser, Kiwi, Safari block or break nested popups
+  return /Firefox|FxiOS|SamsungBrowser|OPR|Opera|EdgA|EdgiOS|DuckDuckGo|MiuiBrowser|YaBrowser|UCBrowser|CriOS|Version\/.*Safari/i.test(
+    ua
+  );
+}
+
 export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ sessionId }) => {
   const [status, setStatus] = useState<'ready' | 'working' | 'done' | 'error'>('working');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const gsiRef = useRef<HTMLDivElement>(null);
 
-  const deepLinkUrl = `com.chathub.app://auth?session=${encodeURIComponent(sessionId)}`;
+  const effectiveSessionId =
+    sessionId ||
+    (() => {
+      try {
+        return sessionStorage.getItem(PENDING_SESSION_KEY) || localStorage.getItem(PENDING_SESSION_KEY) || '';
+      } catch {
+        return '';
+      }
+    })();
+
+  const deepLinkUrl = `com.chathub.app://auth?session=${encodeURIComponent(effectiveSessionId)}`;
+  const intentFallbackUrl = `intent://auth?session=${encodeURIComponent(
+    effectiveSessionId
+  )}#Intent;scheme=com.chathub.app;package=com.chathub.app;end`;
+
+  const returnToApp = () => {
+    try {
+      sessionStorage.removeItem(PENDING_SESSION_KEY);
+      localStorage.removeItem(PENDING_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+    try {
+      window.location.href = deepLinkUrl;
+    } catch {
+      // ignore
+    }
+    if (isAndroid) {
+      window.setTimeout(() => {
+        try {
+          window.location.href = intentFallbackUrl;
+        } catch {
+          // user can still tap Return to ChatHub
+        }
+      }, 450);
+    }
+  };
 
   useEffect(() => {
+    if (effectiveSessionId) {
+      try {
+        sessionStorage.setItem(PENDING_SESSION_KEY, effectiveSessionId);
+        localStorage.setItem(PENDING_SESSION_KEY, effectiveSessionId);
+      } catch {
+        // ignore
+      }
+    }
     let active = true;
     (async () => {
       try {
         const redirResult = await checkRedirectSignInResult();
         if (!active) return;
-        if (redirResult) {
-          await completeMobileGoogleHandoff(sessionId, redirResult);
+        if (redirResult && effectiveSessionId) {
+          await completeMobileGoogleHandoff(effectiveSessionId, redirResult);
           if (!active) return;
           setStatus('done');
-          window.location.href = deepLinkUrl;
+          returnToApp();
           return;
         }
       } catch (err) {
@@ -64,11 +122,12 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
     return () => {
       active = false;
     };
-  }, [sessionId, deepLinkUrl]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveSessionId]);
 
-  // Also load official Google Identity Services button as direct JWT fallback inside Chrome Custom Tabs
+  // Official Google Identity Services button — works reliably in Chrome, Firefox, Brave, Edge, Opera, Samsung Internet & Safari
   useEffect(() => {
-    if (!GOOGLE_OAUTH_CLIENT_ID || status === 'done') return;
+    if (!GOOGLE_OAUTH_CLIENT_ID || !effectiveSessionId || status === 'done') return;
     let cancelled = false;
     const scriptId = 'chathub-gsi-client';
 
@@ -81,9 +140,9 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
           setStatus('working');
           setErrorMsg(null);
           try {
-            await completeMobileGoogleIdTokenHandoff(sessionId, resp.credential);
+            await completeMobileGoogleIdTokenHandoff(effectiveSessionId, resp.credential);
             setStatus('done');
-            window.location.href = deepLinkUrl;
+            returnToApp();
           } catch (err) {
             setErrorMsg(getFriendlyAuthError(err));
             setStatus('error');
@@ -113,21 +172,43 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
     return () => {
       cancelled = true;
     };
-  }, [sessionId, deepLinkUrl, status]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveSessionId, status]);
 
   const handleContinue = async () => {
     setStatus('working');
     setErrorMsg(null);
+    // Persist session across redirects in any browser
+    try {
+      sessionStorage.setItem(PENDING_SESSION_KEY, effectiveSessionId);
+      localStorage.setItem(PENDING_SESSION_KEY, effectiveSessionId);
+    } catch {
+      // ignore
+    }
+
+    // Non-Chrome mobile browsers frequently block nested popups or lose window.opener — use redirect directly
+    if (isLikelyNonChromeMobileBrowser()) {
+      try {
+        await signInWithRedirect(auth, googleAuthProvider);
+        return;
+      } catch (redirErr) {
+        setErrorMsg(getFriendlyAuthError(redirErr));
+        setStatus('error');
+        return;
+      }
+    }
+
     try {
       const res = await signInWithPopup(auth, googleAuthProvider);
-      await completeMobileGoogleHandoff(sessionId, res);
+      await completeMobileGoogleHandoff(effectiveSessionId, res);
       setStatus('done');
-      window.location.href = deepLinkUrl;
+      returnToApp();
     } catch (err) {
       const code = (err as { code?: string } | null)?.code || '';
       if (
         code === 'auth/popup-blocked' ||
         code === 'auth/popup-closed-by-user' ||
+        code === 'auth/internal-error' ||
         code === 'auth/operation-not-supported-in-this-environment'
       ) {
         try {
@@ -157,7 +238,7 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
           <p className="text-[13.5px] text-zinc-400 mt-1">
             {status === 'done'
               ? 'Signed in! Returning you to the ChatHub app…'
-              : 'Sign in with Google to continue in the ChatHub app.'}
+              : 'Sign in with Google using any browser to continue in ChatHub.'}
           </p>
         </div>
 
@@ -174,10 +255,17 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
             </div>
             <a
               href={deepLinkUrl}
+              onClick={(e) => {
+                e.preventDefault();
+                returnToApp();
+              }}
               className="w-full h-12 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[14.5px] flex items-center justify-center gap-2 transition-colors"
             >
               Return to ChatHub
             </a>
+            <p className="text-[11.5px] text-zinc-500">
+              If your browser stays open, tap Return to ChatHub or switch back to the app — sign-in completes automatically.
+            </p>
           </div>
         ) : (
           <div className="space-y-3 flex flex-col items-center">

@@ -440,40 +440,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <span className="text-[12px] text-zinc-400 capitalize">{me.theme}</span>
           </button>
 
-          {/* Glass Style: Liquid Glass vs Normal Blur */}
-          <div className="space-y-2">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-3.5 h-3.5 text-[#25d366]" />
-              <p className="text-[13px] font-medium text-zinc-200">Glass style</p>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-white/[0.05] border border-white/[0.06]">
-              {(
-                [
-                  { id: 'liquid' as GlassMode, label: 'Liquid Glass' },
-                  { id: 'normal' as GlassMode, label: 'Normal Blur' },
-                ]
-              ).map((opt) => {
-                const active = personalization.glassMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      updatePersonalization({ glassMode: opt.id });
-                      onNotify(`Switched to ${opt.label}`);
-                    }}
-                    className={`h-9 rounded-xl text-[12.5px] font-semibold transition-all ${
-                      active
-                        ? 'bg-[#25d366] text-[#09120b] shadow-sm'
-                        : 'text-zinc-300 hover:bg-white/[0.06]'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+
 
           {/* Accent Color */}
           <div className="space-y-2">

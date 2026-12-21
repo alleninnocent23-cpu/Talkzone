@@ -8,6 +8,7 @@ import {
   saveDeviceMedia,
 } from '../lib/deviceMedia';
 import { resolveApiUrl } from '../lib/endpoints';
+import { useVoicePlayback } from '../lib/voicePlayback';
 
 export interface VoiceWordTiming {
   word: string;
@@ -23,6 +24,11 @@ interface VoiceMessagePlayerProps {
   wordTimings?: VoiceWordTiming[];
   mine?: boolean;
   compact?: boolean;
+  /** Enables background mini-player persistence when leaving the chat */
+  trackId?: string;
+  conversationId?: number;
+  senderName?: string;
+  chatName?: string;
 }
 
 const BAR_COUNT = 28;
@@ -95,7 +101,13 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   wordTimings,
   mine = false,
   compact = false,
+  trackId,
+  conversationId,
+  senderName,
+  chatName,
 }) => {
+  const globalAudio = useVoicePlayback();
+  const useGlobal = Boolean(!compact && trackId);
   const isLocal = isLocalMediaRef(src);
   const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
     if (isLocal) return '';
@@ -143,8 +155,8 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
 
   const bars = useMemo(() => normalizeWaveform(waveform, BAR_COUNT), [waveform]);
 
-  const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
+  const [localPlaying, setLocalPlaying] = useState(false);
+  const [localTime, setLocalTime] = useState(0);
   const [actualDuration, setActualDuration] = useState(durationSec > 0 ? durationSec : 0);
   const [liveEnergy, setLiveEnergy] = useState(0);
 
@@ -154,6 +166,12 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const freqBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
 
+  const isGlobalActive = useGlobal && globalAudio.track?.id === trackId;
+  const playing = isGlobalActive ? globalAudio.playing : useGlobal ? false : localPlaying;
+  const currentTime = isGlobalActive ? globalAudio.currentTime : useGlobal ? 0 : localTime;
+  const displayDuration =
+    isGlobalActive && globalAudio.duration > 0 ? globalAudio.duration : actualDuration;
+
   useEffect(() => {
     if (durationSec > 0 && actualDuration <= 0) {
       setActualDuration(durationSec);
@@ -161,8 +179,15 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   }, [durationSec, actualDuration]);
 
   useEffect(() => {
-    setPlaying(false);
-    setCurrentTime(0);
+    if (!useGlobal && audioRef.current) {
+      audioRef.current.playbackRate = globalAudio.speed;
+    }
+  }, [globalAudio.speed, useGlobal]);
+
+  useEffect(() => {
+    if (useGlobal) return;
+    setLocalPlaying(false);
+    setLocalTime(0);
     setLiveEnergy(0);
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -174,7 +199,7 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
       audioCtxRef.current = null;
       analyserRef.current = null;
     };
-  }, [resolvedSrc]);
+  }, [resolvedSrc, useGlobal]);
 
   useEffect(() => {
     if (!playing) {
@@ -187,33 +212,46 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
     }
 
     const tick = () => {
-      const el = audioRef.current;
-      if (el) {
-        setCurrentTime(el.currentTime);
-        if (Number.isFinite(el.duration) && el.duration > 0) {
-          setActualDuration(el.duration);
-        }
-      }
-
-      if (analyserRef.current && freqBufRef.current) {
-        analyserRef.current.getByteFrequencyData(freqBufRef.current);
-        let sum = 0;
-        const buf = freqBufRef.current;
-        for (let i = 0; i < buf.length; i++) sum += buf[i];
-        const avg = sum / Math.max(1, buf.length * 255);
-        setLiveEnergy(Math.min(1, avg * 2.4));
-      } else if (el) {
+      if (useGlobal) {
         const idx = Math.min(
           bars.length - 1,
           Math.max(
             0,
             Math.floor(
-              ((el.currentTime || 0) / Math.max(0.5, actualDuration || 1)) * bars.length
+              ((globalAudio.currentTime || 0) / Math.max(0.5, displayDuration || 1)) * bars.length
             )
           )
         );
         const pulse = 0.45 + 0.55 * Math.abs(Math.sin(performance.now() * 0.015));
         setLiveEnergy(Math.min(1, (bars[idx] || 0.5) * pulse));
+      } else {
+        const el = audioRef.current;
+        if (el) {
+          setLocalTime(el.currentTime);
+          if (Number.isFinite(el.duration) && el.duration > 0) {
+            setActualDuration(el.duration);
+          }
+        }
+        if (analyserRef.current && freqBufRef.current) {
+          analyserRef.current.getByteFrequencyData(freqBufRef.current);
+          let sum = 0;
+          const buf = freqBufRef.current;
+          for (let i = 0; i < buf.length; i++) sum += buf[i];
+          const avg = sum / Math.max(1, buf.length * 255);
+          setLiveEnergy(Math.min(1, avg * 2.4));
+        } else if (el) {
+          const idx = Math.min(
+            bars.length - 1,
+            Math.max(
+              0,
+              Math.floor(
+                ((el.currentTime || 0) / Math.max(0.5, actualDuration || 1)) * bars.length
+              )
+            )
+          );
+          const pulse = 0.45 + 0.55 * Math.abs(Math.sin(performance.now() * 0.015));
+          setLiveEnergy(Math.min(1, (bars[idx] || 0.5) * pulse));
+        }
       }
 
       rafRef.current = requestAnimationFrame(tick);
@@ -223,12 +261,11 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
-  }, [playing, bars, actualDuration]);
+  }, [playing, bars, actualDuration, displayDuration, useGlobal, globalAudio.currentTime]);
 
   const attachAnalyser = () => {
     const el = audioRef.current;
     if (!el || analyserRef.current) return;
-    // Only attach MediaElementSource on same-origin or blob/data URLs so CORS never mutes cross-origin audio
     const canAnalyse =
       resolvedSrc.startsWith('blob:') ||
       resolvedSrc.startsWith('data:') ||
@@ -256,36 +293,75 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
 
   const togglePlay = async (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!resolvedSrc) return;
+    if (useGlobal && trackId) {
+      await globalAudio.playTrack({
+        id: trackId,
+        src: resolvedSrc,
+        conversationId,
+        title: senderName || 'Voice note',
+        subtitle: chatName,
+        durationSec: actualDuration || durationSec,
+      });
+      return;
+    }
     const el = audioRef.current;
     if (!el) return;
-    if (playing) {
+    if (localPlaying) {
       el.pause();
-      setPlaying(false);
+      setLocalPlaying(false);
       return;
     }
     attachAnalyser();
     if (audioCtxRef.current?.state === 'suspended') {
       audioCtxRef.current.resume().catch(() => {});
     }
+    el.playbackRate = globalAudio.speed;
     try {
       await el.play();
-      setPlaying(true);
+      setLocalPlaying(true);
     } catch {
-      setPlaying(false);
+      setLocalPlaying(false);
     }
   };
 
   const handleSeek = (barIdx: number, e: React.MouseEvent) => {
     e.stopPropagation();
+    const dur = displayDuration || durationSec || 0;
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    const targetSec = Math.min(dur, Math.max(0, ((barIdx + 0.5) / bars.length) * dur));
+    if (isGlobalActive) {
+      globalAudio.seek(targetSec);
+      return;
+    }
+    if (useGlobal && trackId && resolvedSrc) {
+      void globalAudio
+        .playTrack({
+          id: trackId,
+          src: resolvedSrc,
+          conversationId,
+          title: senderName || 'Voice note',
+          subtitle: chatName,
+          durationSec: dur,
+        })
+        .then(() => globalAudio.seek(targetSec));
+      return;
+    }
     const el = audioRef.current;
-    const dur = actualDuration || el?.duration || 0;
-    if (!el || !Number.isFinite(dur) || dur <= 0) return;
-    const targetSec = ((barIdx + 0.5) / bars.length) * dur;
-    el.currentTime = Math.min(dur, Math.max(0, targetSec));
-    setCurrentTime(el.currentTime);
+    if (!el) return;
+    el.currentTime = targetSec;
+    setLocalTime(el.currentTime);
   };
 
-  const effectiveDuration = actualDuration > 0 ? actualDuration : durationSec > 0 ? durationSec : 1;
+  const handleCycleSpeed = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = globalAudio.cycleSpeed();
+    if (!useGlobal && audioRef.current) {
+      audioRef.current.playbackRate = next;
+    }
+  };
+
+  const effectiveDuration = displayDuration > 0 ? displayDuration : durationSec > 0 ? durationSec : 1;
   const progress = Math.min(1, Math.max(0, currentTime / effectiveDuration));
 
   const syncedWords = useMemo(
@@ -308,26 +384,29 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
 
   return (
     <div
-      className={`flex flex-col gap-2 ${compact ? 'w-full' : 'min-w-[228px] max-w-[270px]'}`}
+      className={`flex flex-col gap-2 ${compact ? 'w-full' : 'min-w-[238px] max-w-[280px]'}`}
       onClick={(e) => e.stopPropagation()}
     >
-      <audio
-        ref={audioRef}
-        src={resolvedSrc}
-        preload="metadata"
-        onLoadedMetadata={(e) => {
-          const d = e.currentTarget.duration;
-          if (Number.isFinite(d) && d > 0 && d < 36000) {
-            setActualDuration(d);
-          }
-        }}
-        onEnded={() => {
-          setPlaying(false);
-          setCurrentTime(0);
-          setLiveEnergy(0);
-        }}
-        onPause={() => setPlaying(false)}
-      />
+      {!useGlobal && (
+        <audio
+          ref={audioRef}
+          src={resolvedSrc}
+          preload="metadata"
+          onLoadedMetadata={(e) => {
+            const d = e.currentTarget.duration;
+            if (Number.isFinite(d) && d > 0 && d < 36000) {
+              setActualDuration(d);
+            }
+            e.currentTarget.playbackRate = globalAudio.speed;
+          }}
+          onEnded={() => {
+            setLocalPlaying(false);
+            setLocalTime(0);
+            setLiveEnergy(0);
+          }}
+          onPause={() => setLocalPlaying(false)}
+        />
+      )}
 
       <div className="flex items-center gap-2.5">
         {/* Animated Play/Pause button with voice aura ring */}
@@ -354,7 +433,7 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
           )}
         </button>
 
-        {/* Interactive voice waveform bars + time */}
+        {/* Interactive voice waveform bars + time + playback speed */}
         <div className="flex-1 min-w-0 flex flex-col gap-1">
           <div className="flex items-center gap-[2.5px] h-7">
             {bars.map((amp, i) => {
@@ -391,7 +470,7 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
             })}
           </div>
 
-          <div className="flex items-center justify-between text-[10.5px] tabular-nums opacity-85">
+          <div className="flex items-center justify-between gap-1.5 text-[10.5px] tabular-nums opacity-90">
             <span className="flex items-center gap-1">
               <Mic
                 className={`w-3 h-3 ${
@@ -400,8 +479,9 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
               />
               {playing || currentTime > 0
                 ? formatSec(currentTime)
-                : formatSec(actualDuration || durationSec)}
+                : formatSec(displayDuration || durationSec)}
             </span>
+
             {playing && (
               <span className="flex items-center gap-0.5 h-3" aria-hidden="true">
                 {[0.55, 0.9, 0.65, 0.8].map((mult, idx) => (
@@ -417,7 +497,22 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
                 ))}
               </span>
             )}
-            <span>{formatSec(actualDuration || durationSec)}</span>
+
+            <div className="flex items-center gap-1.5">
+              <span>{formatSec(displayDuration || durationSec)}</span>
+              <button
+                type="button"
+                onClick={handleCycleSpeed}
+                aria-label={`Playback speed ${globalAudio.speed}x`}
+                className={`h-5 min-w-[30px] px-1.5 rounded-full text-[10px] font-semibold leading-none flex items-center justify-center transition-colors active:scale-95 ${
+                  mine
+                    ? 'bg-white/20 hover:bg-white/30 text-white'
+                    : 'bg-white/12 hover:bg-white/20 text-zinc-100'
+                }`}
+              >
+                {globalAudio.speed}×
+              </button>
+            </div>
           </div>
         </div>
       </div>

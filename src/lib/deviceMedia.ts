@@ -316,7 +316,10 @@ interface LocalAliasEntry {
   mediaId: string;
   isVideo: boolean;
   expiresAt?: number;
+  pinned?: boolean;
 }
+
+const AVATAR_POSTERS_KEY = 'chathub_avatar_posters_v1';
 
 function readAliasMap(): Record<string, LocalAliasEntry> {
   try {
@@ -339,20 +342,53 @@ export function registerRemoteLocalMediaAlias(
   remoteUrl: string,
   mediaId: string,
   isVideo: boolean,
-  expiresAt?: number
+  expiresAt?: number,
+  pinned = false
 ): void {
   if (!remoteUrl || !mediaId) return;
   const map = readAliasMap();
   const keys = Object.keys(map);
-  if (keys.length > 60) {
-    delete map[keys[0]];
+  if (keys.length > 120) {
+    // Evict oldest non-pinned entry first so profile picture aliases are never lost
+    const evictKey = keys.find((k) => !map[k]?.pinned) || keys[0];
+    delete map[evictKey];
   }
+  const existing = map[remoteUrl];
   map[remoteUrl] = {
     mediaId,
     isVideo,
     ...(expiresAt ? { expiresAt } : {}),
+    ...(pinned || existing?.pinned ? { pinned: true } : {}),
   };
   writeAliasMap(map);
+}
+
+export function getAvatarPoster(key?: string | null): string {
+  if (!key) return '';
+  try {
+    const raw = localStorage.getItem(AVATAR_POSTERS_KEY);
+    if (!raw) return '';
+    const map = JSON.parse(raw) as Record<string, string>;
+    return map[key] || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveAvatarPoster(key: string, dataUrl: string): void {
+  if (!key || !dataUrl || dataUrl.length > 90_000) return;
+  try {
+    const raw = localStorage.getItem(AVATAR_POSTERS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    const keys = Object.keys(map);
+    if (keys.length > 24 && !map[key]) {
+      delete map[keys[0]];
+    }
+    map[key] = dataUrl;
+    localStorage.setItem(AVATAR_POSTERS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota limits
+  }
 }
 
 export function getRemoteLocalMediaAlias(remoteUrl?: string | null): LocalAliasEntry | null {

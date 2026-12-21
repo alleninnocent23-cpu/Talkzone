@@ -164,21 +164,24 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
     setViewer(s);
     if (s.id < 0) return;
     try {
-      await api.viewStatus(s.id, s.myReaction);
+      await api.viewStatus(s.id);
       onRefresh();
     } catch {
       // ignore
     }
   };
 
-  const handleReactStatus = async (statusId: number, emoji: string) => {
+  const handleReactStatus = async (statusId: number, emoji: string | null) => {
     setViewer((cur) => (cur && cur.id === statusId ? { ...cur, myReaction: emoji } : cur));
     if (statusId < 0) return;
     try {
       await api.viewStatus(statusId, emoji);
+      if (emoji) {
+        onNotify('Reacted', `Sent ${emoji} to status`);
+      }
       onRefresh();
     } catch {
-      // ignore
+      onNotify('Error', 'Could not save reaction.');
     }
   };
 

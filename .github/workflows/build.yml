@@ -83,9 +83,14 @@ jobs:
           test -f dist/index.html
           test -f dist/manifest.json
           test -f dist/sw.js
+          grep -q "addEventListener('push'" dist/sw.js
           test -f dist/assets/chathub-logo.jpg
           test -f dist/assets/chathub-notif-badge.png
-          echo "Built dist/ bundle targeting $VITE_API_BASE_URL"
+          if find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) | grep -q .; then
+            echo "Removing leaked source maps or TypeScript files from dist/..."
+            find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) -delete
+          fi
+          echo "Built hardened dist/ bundle (no source maps) targeting $VITE_API_BASE_URL"
 
       - name: Smoke-test backend server startup & health endpoint
         run: |
@@ -168,7 +173,7 @@ jobs:
 
           sq = frame_emblem(src, pad_ratio=0.20)
           fg = frame_emblem(src, pad_ratio=0.34)  # Adaptive icon safe-zone so tail & glow never clip
-          tight = frame_emblem(src, pad_ratio=0.12)
+          tight = frame_emblem(src, pad_ratio=0.04)
 
           densities = {
               "mipmap-mdpi": 48,
@@ -194,10 +199,21 @@ jobs:
               round_icon.paste(icon, (0, 0), mask)
               round_icon.save(os.path.join(out_dir, "ic_launcher_round.png"))
 
-          # Generate crisp multi-density status-bar notification icons matching the exact logo
+          # Generate bold, tightly-cropped multi-density status-bar notification icons so the glyph appears larger & crisper
           badge_path = "public/assets/chathub-notif-badge.png"
           if os.path.exists(badge_path):
               badge_src = Image.open(badge_path).convert("RGBA")
+              alpha_bbox = badge_src.split()[-1].getbbox()
+              if alpha_bbox:
+                  badge_src = badge_src.crop(alpha_bbox)
+              bw, bh = badge_src.size
+              bside = max(bw, bh)
+              target_canvas = Image.new("RGBA", (bside, bside), (0, 0, 0, 0))
+              target_canvas.paste(badge_src, ((bside - bw) // 2, (bside - bh) // 2))
+              # Slight bold scale filling ~96% of tile for maximum status-bar visibility
+              fill_side = int(bside * 1.04)
+              bold_badge = Image.new("RGBA", (fill_side, fill_side), (0, 0, 0, 0))
+              bold_badge.paste(target_canvas, ((fill_side - bside) // 2, (fill_side - bside) // 2))
               notif_densities = {
                   "drawable-mdpi": 24,
                   "drawable-hdpi": 36,
@@ -208,13 +224,15 @@ jobs:
               for folder, sz in notif_densities.items():
                   out_dir = os.path.join(res_root, folder)
                   os.makedirs(out_dir, exist_ok=True)
-                  badge_src.resize((sz, sz), LANCZOS).save(os.path.join(out_dir, "ic_stat_chathub.png"))
-              print("Generated multi-density ic_stat_chathub.png notification icons matching the logo.")
+                  bold_badge.resize((sz, sz), LANCZOS).save(os.path.join(out_dir, "ic_stat_chathub.png"))
+              # Also overwrite fallback drawable copy with the larger bold glyph
+              bold_badge.resize((96, 96), LANCZOS).save(os.path.join(res_root, "drawable", "ic_stat_chathub.png"))
+              print("Generated bold, tightly-cropped multi-density ic_stat_chathub.png notification icons.")
 
-          # Circular large icon for Android notification cards
+          # Larger 256px circular large icon for Android notification cards with tight emblem framing
           notif_dir = os.path.join(res_root, "drawable")
           os.makedirs(notif_dir, exist_ok=True)
-          large_sz = 192
+          large_sz = 256
           large_sq = tight.resize((large_sz, large_sz), LANCZOS)
           mask_l = Image.new("L", (large_sz, large_sz), 0)
           ImageDraw.Draw(mask_l).ellipse((0, 0, large_sz - 1, large_sz - 1), fill=255)
@@ -306,6 +324,17 @@ jobs:
               ET.SubElement(q_intent, "category", {f"{ANDROID}name": "android.intent.category.BROWSABLE"})
               ET.SubElement(q_intent, "data", {f"{ANDROID}scheme": "https"})
 
+          has_http_query = any(
+              data.attrib.get(f"{ANDROID}scheme") == "http"
+              for intent in queries.findall("intent")
+              for data in intent.findall("data")
+          )
+          if not has_http_query:
+              q_http = ET.SubElement(queries, "intent")
+              ET.SubElement(q_http, "action", {f"{ANDROID}name": "android.intent.action.VIEW"})
+              ET.SubElement(q_http, "category", {f"{ANDROID}name": "android.intent.category.BROWSABLE"})
+              ET.SubElement(q_http, "data", {f"{ANDROID}scheme": "http"})
+
           has_customtabs_query = any(
               act.attrib.get(f"{ANDROID}name") == "android.support.customtabs.action.CustomTabsService"
               for intent in queries.findall("intent")
@@ -320,6 +349,9 @@ jobs:
               # Smooth video backgrounds, video avatars, video statuses & blur-fade headers
               app.set(f"{ANDROID}hardwareAccelerated", "true")
               app.set(f"{ANDROID}requestLegacyExternalStorage", "true")
+              # Block extracting private app storage, caches & local IndexedDB via adb backup
+              app.set(f"{ANDROID}allowBackup", "false")
+              app.set(f"{ANDROID}fullBackupContent", "false")
 
               # Default notification icon & accent tint if generated
               if os.path.exists("android/app/src/main/res/drawable/ic_stat_chathub.png"):
@@ -466,6 +498,36 @@ jobs:
             echo "WARNING: Partial Android keystore secrets configured — skipping signed release APK."
             exit 0
           fi
+          # Enable R8 shrinking & obfuscation for signed release builds with Capacitor keep rules
+          python3 - <<'PYEOF'
+          import os, re
+          gradle_path = "app/build.gradle"
+          if os.path.exists(gradle_path):
+              with open(gradle_path, "r", encoding="utf-8") as f:
+                  g = f.read()
+              if "minifyEnabled false" in g:
+                  g = g.replace("minifyEnabled false", "minifyEnabled true\n            shrinkResources true", 1)
+                  with open(gradle_path, "w", encoding="utf-8") as f:
+                      f.write(g)
+                  print("Enabled R8 minifyEnabled & shrinkResources on release buildType.")
+          proguard_path = "app/proguard-rules.pro"
+          marker = "# ChatHub Capacitor keep rules"
+          existing = open(proguard_path, "r", encoding="utf-8").read() if os.path.exists(proguard_path) else ""
+          if marker not in existing:
+              rules = (
+                  f"\n{marker}\n"
+                  "-keep class com.getcapacitor.** { *; }\n"
+                  "-keep class com.chathub.app.** { *; }\n"
+                  "-keepattributes JavascriptInterface\n"
+                  "-keepclassmembers class * {\n"
+                  "    @android.webkit.JavascriptInterface <methods>;\n"
+                  "}\n"
+                  "-dontwarn com.getcapacitor.**\n"
+              )
+              with open(proguard_path, "w", encoding="utf-8") as f:
+                  f.write(existing + rules)
+              print("Added Capacitor keep rules to proguard-rules.pro.")
+          PYEOF
           echo "$KEYSTORE_B64" | base64 -d > app/release.keystore
           ./gradlew assembleRelease --no-daemon \
             -Pandroid.injected.signing.store.file="$(pwd)/app/release.keystore" \
@@ -496,20 +558,29 @@ jobs:
             echo "- **APK Signing SHA-1**: \`$APK_SHA1\`"
             echo "- **Artifact**: Download \`ChatHub-APK\` below to install on Android"
             echo "- **Included Features**:"
-            echo "  - Redesigned minimalist bubble-with-three-dots ChatHub logo, launcher icon & exact-match multi-density transparent notification icon"
+            echo "  - Instant compositor-thread Search + All/Unread bar docking (zero-lag CSS scroll-timeline with JS fallback), unmasked hardware scroll container, lighter scroll blur & crisp zero-peek hide cutoff"
+            echo "  - Top header controls & settings menu layered above the Search + All/Unread bar, chats & hero backdrop"
+            echo "  - Layered glass chat bubbles with color-matched border, shimmer sweep & luminous afterglow across all global and per-chat colors, grouped tails & spring animations"
+            echo "  - Clear Voice vs Video call log badges, caller/group details & smooth callback actions"
+            echo "  - Larger fade-in loading logo & offline-ready Welcome Screen that ALWAYS plays on app open until signed in (live animated phone mockups, pop-out notifications, overlaid copy & voice/video split-screen previews)"
+            echo "  - Smooth 1:1 & Group Call (Voice & Video) matching the preview animation: classic full-screen + corner PiP default, toggleable split-screen for BOTH voice and video calls, auto split-screen grid at 3+ callers, glowing rounded tiles, live active-speaker waveform bars, glass pill control dock, screen sharing, shareable call links & Group Call 'Join Now' popup notifications"
+            echo "  - Upgraded notifications with larger bold status-bar & 256px large notification icons, enlarged glass toast logo & Group Call alert badge"
+            echo "  - Persistent voice note mini-player that keeps playing when leaving chats, plus 1× / 1.5× / 2× playback speed"
+            echo "  - Video and photo profile pictures permanently pinned in on-device storage with instant cached poster frames so they always display online & offline everywhere"
+            echo "  - Online 24-hour statuses with rising floating emoji reaction bursts, working reply-to-status bar with chat quote cards, automatic server/device expiry cleanup & viewer list"
+            echo "  - Fixed high-priority VAPID Web Push background notifications so alerts arrive even when the app is closed"
+            echo "  - Build hardening: source maps disabled, minified web bundle, Android backup extraction disabled, and R8 shrinking/obfuscation on signed release builds"
+            echo "  - Redesigned minimalist bubble-with-three-dots ChatHub logo, launcher icon & tightly-cropped bold multi-density notification icon"
             echo "  - Single-tap floating overlay popup menu on messages and videos with side-by-side Reply & Forward to options (plus Forward to in reply bar)"
             echo "  - Status viewer Save button & 3-dots menu (Save photo/video/text card, Forward to chats, Hide with restore option in Updates)"
             echo "  - Grouped notifications (single thread per chat with message count) & inline Reply / Mark read actions without opening the app"
-            echo "  - Rich link previews (with images, favicons & YouTube thumbnails) and tap options: Open here (in-app viewer), Open in browser, or Copy link"
-            echo "  - Personalization settings (accent & outgoing bubble colors, Liquid Glass vs Normal Blur switcher, image/video wallpaper with dim slider), per-chat themes & custom notification tones"
+            echo "  - Universal link handling (https, www, bare domains, mailto, tel, sms) opening reliably via Chrome Custom Tabs on Android and smart in-app YouTube/Vimeo/image/video/webview viewer with fallback on web"
+            echo "  - Personalization settings (accent & outgoing bubble colors, Liquid Glass vs Normal Blur switcher, GPU-smooth image/video wallpapers with cached poster frames, smooth fade-in, auto-resume & opacity dim slider), per-chat themes & custom notification tones"
             echo "  - View-once photos & videos, scheduled messages, saved drafts, QR friend & group invites, and chat export/backup (.txt, .html & full backup)"
-            echo "  - Spaced Liquid Glass floating navigation bar & clean chat header actions"
-            echo "  - Resilient authentication: Chrome Custom Tabs + Google Identity Services fallback, Email sign-in/sign-up, Phone OTP, pre-flight 404 protection & in-app live Server URL switcher"
+            echo "  - Universal cross-browser authentication: Google Sign-In works in Chrome, Firefox, Brave, Edge, Samsung Internet, Opera, DuckDuckGo & Safari (direct redirect fallback, Android intent:// deep-link return, appStateChange resume polling & Google Identity Services button), plus Email sign-in/sign-up, Phone OTP & live Server URL switcher"
             echo "  - End-to-end encrypted direct text messages (ECDH P-256 + HKDF + AES-256-GCM)"
             echo "  - Disappearing messages, Clear Chat, Message Forwarding, Starred Messages & Shared Media/Files/Links browser"
             echo "  - Custom chat folder organization & offline IndexedDB caching for accounts, messages, statuses, stickers & backgrounds"
-            echo "  - Background Web Push (VAPID + Service Worker) & native Android local notifications"
-            echo "  - Multi-peer WebRTC group & 1-on-1 voice/video calling (email & phone accounts supported)"
             echo "  - Hold-to-record voice notes with signature Ding chime, live animated waveform bars, slide-left cancel, listen-before-send preview & speech-synced text"
             echo "  - Real-time chats, groups, communities, channels & live typing bubbles"
             echo "  - Synced multi-slide photo, video & text statuses with automatic 24-hour online and local expiry"

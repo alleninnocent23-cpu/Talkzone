@@ -165,7 +165,7 @@ export interface PersonalizationConfig {
 export const DEFAULT_PERSONALIZATION: PersonalizationConfig = {
   accentColor: '#25d366',
   bubbleColor: '#1c3d29',
-  glassMode: 'liquid',
+  glassMode: 'normal',
 };
 
 export const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
@@ -218,6 +218,21 @@ function shiftRgb(rgb: [number, number, number], target: number, amount: number)
   ];
 }
 
+function deriveBubbleGlowRgb(bubbleRgb: [number, number, number]): [number, number, number] {
+  const [r, g, b] = bubbleRgb;
+  const max = Math.max(r, g, b, 1);
+  const min = Math.min(r, g, b);
+  if (max - min < 18) {
+    return shiftRgb(bubbleRgb, 255, 0.55);
+  }
+  const boosted: [number, number, number] = [
+    Math.min(255, Math.round((r / max) * 245)),
+    Math.min(255, Math.round((g / max) * 245)),
+    Math.min(255, Math.round((b / max) * 245)),
+  ];
+  return shiftRgb(boosted, 255, 0.22);
+}
+
 function getReadableInk(rgb: [number, number, number]): string {
   const luminance = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
   return luminance > 0.56 ? '#09120b' : '#ffffff';
@@ -231,7 +246,7 @@ export function loadPersonalization(): PersonalizationConfig {
     return {
       accentColor: normalizeHex(parsed.accentColor, DEFAULT_PERSONALIZATION.accentColor),
       bubbleColor: normalizeHex(parsed.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor),
-      glassMode: parsed.glassMode === 'normal' ? 'normal' : 'liquid',
+      glassMode: 'normal',
     };
   } catch {
     return DEFAULT_PERSONALIZATION;
@@ -262,6 +277,8 @@ export function applyPersonalization(config: PersonalizationConfig, extraEl?: HT
   const rgb = hexToRgb(accent);
   const lightRgb = shiftRgb(rgb, 255, 0.42);
   const darkRgb = shiftRgb(rgb, 0, 0.28);
+  const bubbleRgb = hexToRgb(bubble);
+  const bubbleGlowRgb = deriveBubbleGlowRgb(bubbleRgb);
   const ink = getReadableInk(rgb);
   const isCustomAccent = accent !== DEFAULT_PERSONALIZATION.accentColor;
   const isCustomBubble = bubble !== DEFAULT_PERSONALIZATION.bubbleColor;
@@ -288,6 +305,11 @@ export function applyPersonalization(config: PersonalizationConfig, extraEl?: HT
     el.style.setProperty('--tz-accent-dark-rgb', `${darkRgb[0]}, ${darkRgb[1]}, ${darkRgb[2]}`);
     el.style.setProperty('--tz-accent-ink', ink);
     el.style.setProperty('--tz-bubble-out', bubble);
+    el.style.setProperty('--tz-bubble-out-rgb', `${bubbleRgb[0]}, ${bubbleRgb[1]}, ${bubbleRgb[2]}`);
+    el.style.setProperty(
+      '--tz-bubble-out-glow-rgb',
+      `${bubbleGlowRgb[0]}, ${bubbleGlowRgb[1]}, ${bubbleGlowRgb[2]}`
+    );
   }
 }
 
@@ -347,7 +369,12 @@ export function getChatThemeStyle(theme: ChatThemeOverride | null): React.CSSPro
     vars['--tz-accent-ink'] = getReadableInk(rgb);
   }
   if (theme.bubbleColor) {
-    vars['--tz-bubble-out'] = normalizeHex(theme.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor);
+    const bubble = normalizeHex(theme.bubbleColor, DEFAULT_PERSONALIZATION.bubbleColor);
+    const bubbleRgb = hexToRgb(bubble);
+    const bubbleGlowRgb = deriveBubbleGlowRgb(bubbleRgb);
+    vars['--tz-bubble-out'] = bubble;
+    vars['--tz-bubble-out-rgb'] = `${bubbleRgb[0]}, ${bubbleRgb[1]}, ${bubbleRgb[2]}`;
+    vars['--tz-bubble-out-glow-rgb'] = `${bubbleGlowRgb[0]}, ${bubbleGlowRgb[1]}, ${bubbleGlowRgb[2]}`;
   }
   return vars as React.CSSProperties;
 }

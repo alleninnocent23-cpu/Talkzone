@@ -63,7 +63,8 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const fileRef = useRef<HTMLInputElement>(null);
   const dragStartRef = useRef<{ x: number; y: number; posX: number; posY: number } | null>(null);
 
-  const { url: previewSrc, isVideo } = useResolvedMedia(me.avatarUrl || HERO_PROFILE_IMAGE);
+  const { url: previewSrc, isVideo, poster: previewPoster, savePoster: savePreviewPoster } =
+    useResolvedMedia(me.avatarUrl || HERO_PROFILE_IMAGE, { cacheOffline: true });
 
   const updateFrame = (next: AvatarFrame) => {
     setFrame(next);
@@ -118,7 +119,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
       try {
         const uploaded = await api.uploadDataUrl(payload, file.name);
-        registerRemoteLocalMediaAlias(uploaded.url, mediaId, isVid);
+        registerRemoteLocalMediaAlias(uploaded.url, mediaId, isVid, undefined, true);
         const updated = await api.updateMe({ avatarUrl: uploaded.url });
         onUpdated(updated);
         setShowAdjuster(true);
@@ -335,12 +336,20 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 <video
                   key={previewSrc}
                   src={previewSrc}
+                  poster={previewPoster || undefined}
                   autoPlay
                   muted
                   loop
                   playsInline
                   preload="auto"
                   disablePictureInPicture
+                  onLoadedData={(e) => {
+                    savePreviewPoster(e.currentTarget);
+                    e.currentTarget.play().catch(() => {});
+                  }}
+                  onCanPlay={(e) => {
+                    e.currentTarget.play().catch(() => {});
+                  }}
                   style={frameStyle(frame)}
                   className="w-full h-full object-cover pointer-events-none"
                 />

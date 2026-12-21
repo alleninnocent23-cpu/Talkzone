@@ -191,15 +191,29 @@ export async function registerBackgroundPush(
     if (!granted) return false;
 
     const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    reg.update().catch(() => {});
     await navigator.serviceWorker.ready;
 
+    const vapidPublicKey = await getVapidPublicKey();
+    if (!vapidPublicKey) return false;
+    const expectedKey = urlBase64ToUint8Array(vapidPublicKey);
+
     let subscription = await reg.pushManager.getSubscription();
+    if (subscription?.options?.applicationServerKey) {
+      const currentKey = new Uint8Array(subscription.options.applicationServerKey);
+      const mismatch =
+        currentKey.length !== expectedKey.length ||
+        currentKey.some((byte, i) => byte !== expectedKey[i]);
+      if (mismatch) {
+        await subscription.unsubscribe().catch(() => {});
+        subscription = null;
+      }
+    }
+
     if (!subscription) {
-      const vapidPublicKey = await getVapidPublicKey();
-      if (!vapidPublicKey) return false;
       subscription = await reg.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+        applicationServerKey: expectedKey,
       });
     }
 

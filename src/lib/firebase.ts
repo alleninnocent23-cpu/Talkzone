@@ -114,10 +114,13 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
 
   return new Promise<UserCredential>((resolve, reject) => {
     let settled = false;
+    let pollInFlight = false;
     let pollTimer: number | null = null;
     let timeoutTimer: number | null = null;
     let urlHandle: { remove: () => Promise<void> } | null = null;
     let finishedHandle: { remove: () => Promise<void> } | null = null;
+    let stateHandle: { remove: () => Promise<void> } | null = null;
+    let resumeHandle: { remove: () => Promise<void> } | null = null;
 
     const cleanup = () => {
       if (pollTimer !== null) {
@@ -130,13 +133,16 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
       }
       urlHandle?.remove().catch(() => {});
       finishedHandle?.remove().catch(() => {});
+      stateHandle?.remove().catch(() => {});
+      resumeHandle?.remove().catch(() => {});
       Browser.close().catch(() => {});
     };
 
     const checkSession = async (): Promise<boolean> => {
-      if (settled) return true;
+      if (settled || pollInFlight) return settled;
+      pollInFlight = true;
       try {
-        const res = await fetch(pollUrl);
+        const res = await fetch(pollUrl, { cache: 'no-store' });
         if (!res.ok) return false;
         const data = (await res.json()) as {
           ready?: boolean;
@@ -155,7 +161,9 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
           return true;
         }
       } catch {
-        // Keep polling on transient network hiccups while Chrome tab is open
+        // Keep polling on transient network hiccups while browser is open
+      } finally {
+        pollInFlight = false;
       }
       return false;
     };
@@ -178,10 +186,31 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
       })
       .catch(() => {});
 
+    // Any browser (Firefox, Brave, Opera, Samsung Internet, Edge, DuckDuckGo) triggers appStateChange/resume when returning
+    CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (!settled && isActive) {
+        void checkSession();
+      }
+    })
+      .then((h) => {
+        stateHandle = h;
+      })
+      .catch(() => {});
+
+    CapApp.addListener('resume', () => {
+      if (!settled) {
+        void checkSession();
+      }
+    })
+      .then((h) => {
+        resumeHandle = h;
+      })
+      .catch(() => {});
+
     Browser.addListener('browserFinished', async () => {
       if (settled) return;
-      // Retry twice with generous grace delay in case network handoff is finishing
-      for (const waitMs of [0, 900, 1400]) {
+      // Generous retry window so non-Chrome browsers handing back tokens never get cancelled prematurely
+      for (const waitMs of [0, 800, 1400, 2200]) {
         if (waitMs > 0) {
           await new Promise((r) => setTimeout(r, waitMs));
         }
@@ -189,7 +218,7 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
         const ok = await checkSession();
         if (ok || settled) return;
       }
-      if (!settled) {
+      if (!settled && document.visibilityState === 'visible') {
         settled = true;
         cleanup();
         reject(new Error('Google sign-in was cancelled. You can retry or use Email below.'));
@@ -201,14 +230,26 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
       .catch(() => {});
 
     pollTimer = window.setInterval(() => {
-      checkSession();
+      void checkSession();
     }, 1000);
 
-    Browser.open({ url: handoffPageUrl }).catch((err) => {
+    Browser.open({ url: handoffPageUrl }).catch(() => {
       if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err instanceof Error ? err : new Error('Could not open browser for Google sign-in.'));
+      // Fallback: open with the phone's default browser if Custom Tabs is unavailable
+      try {
+        const a = document.createElement('a');
+        a.href = handoffPageUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } catch {
+        settled = true;
+        cleanup();
+        reject(new Error('Could not open a browser for Google sign-in. Please use Email below.'));
+      }
     });
   });
 }
@@ -277,7 +318,8 @@ export const signInWithGoogle = async (): Promise<UserCredential | null> => {
     const code = (err as { code?: string } | null)?.code || '';
     if (
       code === 'auth/popup-blocked' ||
-      code === 'auth/operation-not-supported-in-this-environment'
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      code === 'auth/internal-error'
     ) {
       await signInWithRedirect(auth, googleAuthProvider);
       return null;

@@ -1,10 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { Browser } from '@capacitor/browser';
 import {
   Check,
   Copy,
   ExternalLink,
   Globe,
   Link2,
+  Mail,
+  MessageSquare,
+  Phone,
   Play,
   RefreshCw,
   X,
@@ -23,27 +28,89 @@ export interface LinkPreviewData {
 }
 
 const clientCache = new Map<string, LinkPreviewData | null>();
-const URL_TOKEN_REGEX = /(https?:\/\/[^\s<>"'()]+|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>"'()]*)?)/gi;
+const URL_TOKEN_REGEX =
+  /(https?:\/\/[^\s<>"')]+|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>"')]*)?|mailto:[^\s<>"')]+|tel:\+?[0-9][0-9\-().]{4,}|sms:\+?[0-9][0-9\-().]{4,}|(?<![@/\w])(?:[a-z0-9-]+\.)+(?:com|net|org|io|app|dev|ai|co|me|tv|ly|gg|be|edu|gov|info|xyz|uk|ng|ca|de|fr|jp|in|us|fm|cc|to|sh|site|online|store|live|cloud)(?:\/[^\s<>"')]*)?)/gi;
+
+const IMAGE_EXT_REGEX = /\.(?:jpe?g|png|webp|gif|avif|bmp|svg)(?:\?.*)?$/i;
+const VIDEO_EXT_REGEX = /\.(?:mp4|webm|mov|m4v|ogv)(?:\?.*)?$/i;
+
+export function isActionScheme(url: string): boolean {
+  return /^(?:mailto|tel|sms):/i.test(url.trim());
+}
 
 export function normalizeSafeUrl(raw: string): string | null {
-  const cleaned = raw.trim().replace(/[.,!?;:\]]+$/, '');
+  const cleaned = raw.trim().replace(/[.,!?;:\])]+$/, '');
   if (!cleaned) return null;
-  const candidate = /^www\./i.test(cleaned) ? `https://${cleaned}` : cleaned;
+  if (/^(?:mailto|tel|sms):/i.test(cleaned)) {
+    return cleaned;
+  }
+  const hasHttp = /^https?:\/\//i.test(cleaned);
+  const candidate = hasHttp ? cleaned : `https://${cleaned}`;
   try {
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    if (!parsed.hostname) return null;
+    if (!parsed.hostname || !parsed.hostname.includes('.')) return null;
     return parsed.toString();
   } catch {
     return null;
   }
 }
 
+export async function openAnyLink(rawUrl: string): Promise<boolean> {
+  const safeUrl = normalizeSafeUrl(rawUrl);
+  if (!safeUrl) return false;
+
+  // Handle mailto:, tel:, sms: directly via the OS handler
+  if (isActionScheme(safeUrl)) {
+    try {
+      const a = document.createElement('a');
+      a.href = safeUrl;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // On Android / iOS Capacitor APK, open ALL web links in Chrome Custom Tabs / Safari View Controller
+  if (Capacitor.isNativePlatform()) {
+    try {
+      await Browser.open({ url: safeUrl });
+      return true;
+    } catch {
+      // Fall through to anchor fallback
+    }
+  }
+
+  // Web / desktop fallback using synthetic anchor click (reliable across iframes & mobile Chrome)
+  try {
+    const a = document.createElement('a');
+    a.href = safeUrl;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function extractFirstUrl(text: string): string | null {
   URL_TOKEN_REGEX.lastIndex = 0;
-  const match = URL_TOKEN_REGEX.exec(text);
-  if (!match) return null;
-  return normalizeSafeUrl(match[0]);
+  let match: RegExpExecArray | null;
+  while ((match = URL_TOKEN_REGEX.exec(text)) !== null) {
+    const candidate = normalizeSafeUrl(match[0]);
+    if (candidate && !isActionScheme(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 export function getYouTubeVideoId(url: string): string | null {
@@ -69,7 +136,24 @@ export function getYouTubeVideoId(url: string): string | null {
   }
 }
 
+function getVimeoVideoId(url: string): string | null {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'vimeo.com' || host === 'player.vimeo.com') {
+      const m = u.pathname.match(/\/(?:video\/)?(\d{6,12})/);
+      return m ? m[1] : null;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 function getDomainLabel(url: string): string {
+  if (/^mailto:/i.test(url)) return 'Email';
+  if (/^tel:/i.test(url)) return 'Phone number';
+  if (/^sms:/i.test(url)) return 'SMS message';
   try {
     return new URL(url).hostname.replace(/^www\./, '');
   } catch {
@@ -117,7 +201,8 @@ async function copyTextSafe(text: string): Promise<boolean> {
 }
 
 /**
- * Renders message text with detected URLs highlighted as tappable links that trigger the Link Action modal.
+ * Renders message text with detected URLs (https://, www., bare domains, mailto:, tel:, sms:)
+ * highlighted as tappable links that reliably open across Web and Android.
  */
 export const LinkText: React.FC<{
   text: string;
@@ -134,7 +219,7 @@ export const LinkText: React.FC<{
         nodes.push({ type: 'text', value: text.slice(lastIndex, start) });
       }
       const raw = match[0];
-      const trimmed = raw.replace(/[.,!?;:\]]+$/, '');
+      const trimmed = raw.replace(/[.,!?;:\])]+$/, '');
       const trailing = raw.slice(trimmed.length);
       const safeHref = normalizeSafeUrl(trimmed);
       if (safeHref) {
@@ -162,9 +247,13 @@ export const LinkText: React.FC<{
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onOpenLink(part.href!);
+              if (isActionScheme(part.href!)) {
+                void openAnyLink(part.href!);
+              } else {
+                onOpenLink(part.href!);
+              }
             }}
-            className="text-[#6ef7a2] underline decoration-[#6ef7a2]/50 underline-offset-2 hover:text-white transition-colors break-all text-left inline p-0 m-0 bg-transparent border-0"
+            className="text-[#6ef7a2] underline decoration-[#6ef7a2]/50 underline-offset-2 hover:text-white transition-colors break-all text-left inline p-0 m-0 bg-transparent border-0 cursor-pointer"
           >
             {part.value}
           </button>
@@ -181,16 +270,17 @@ export const LinkPreviewCard: React.FC<{
   onOpenLink: (url: string, preview?: LinkPreviewData | null) => void;
 }> = ({ url, onOpenLink }) => {
   const safeUrl = normalizeSafeUrl(url);
+  const canPreview = Boolean(safeUrl && !isActionScheme(safeUrl));
   const [loading, setLoading] = useState<boolean>(() =>
-    safeUrl ? !clientCache.has(safeUrl) : false
+    canPreview && safeUrl ? !clientCache.has(safeUrl) : false
   );
   const [data, setData] = useState<LinkPreviewData | null>(() => {
-    if (!safeUrl) return null;
+    if (!canPreview || !safeUrl) return null;
     return clientCache.has(safeUrl) ? clientCache.get(safeUrl) ?? getFallbackCard(safeUrl) : null;
   });
 
   useEffect(() => {
-    if (!safeUrl) return;
+    if (!canPreview || !safeUrl) return;
     if (clientCache.has(safeUrl)) {
       setData(clientCache.get(safeUrl) ?? getFallbackCard(safeUrl));
       setLoading(false);
@@ -219,9 +309,9 @@ export const LinkPreviewCard: React.FC<{
     return () => {
       alive = false;
     };
-  }, [safeUrl]);
+  }, [canPreview, safeUrl]);
 
-  if (!safeUrl) return null;
+  if (!canPreview || !safeUrl) return null;
 
   if (loading && !data) {
     return (
@@ -255,6 +345,7 @@ export const LinkPreviewCard: React.FC<{
             src={card.image}
             alt=""
             loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover"
             onError={(e) => {
@@ -298,7 +389,7 @@ export const LinkPreviewCard: React.FC<{
         )}
         <div className="pt-1 flex items-center gap-1 text-[10px] text-[#6ef7a2] font-medium">
           <Link2 className="w-2.5 h-2.5 shrink-0" />
-          <span>Tap for options</span>
+          <span>Tap to open</span>
         </div>
       </div>
     </button>
@@ -313,15 +404,16 @@ export const LinkActionModal: React.FC<{
   onNotify?: (msg: string) => void;
 }> = ({ url, preview: initialPreview, onClose, onOpenHere, onNotify }) => {
   const safeUrl = normalizeSafeUrl(url);
+  const actionLink = Boolean(safeUrl && isActionScheme(safeUrl));
   const [preview, setPreview] = useState<LinkPreviewData | null>(() => {
     if (initialPreview) return initialPreview;
-    if (!safeUrl) return null;
+    if (!safeUrl || actionLink) return null;
     return clientCache.get(safeUrl) ?? getFallbackCard(safeUrl);
   });
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    if (!safeUrl || initialPreview || clientCache.has(safeUrl)) return;
+    if (!safeUrl || actionLink || initialPreview || clientCache.has(safeUrl)) return;
     let alive = true;
     api
       .getLinkPreview(safeUrl)
@@ -335,10 +427,24 @@ export const LinkActionModal: React.FC<{
     return () => {
       alive = false;
     };
-  }, [safeUrl, initialPreview]);
+  }, [safeUrl, actionLink, initialPreview]);
 
   if (!safeUrl) return null;
   const domain = preview?.domain || getDomainLabel(safeUrl);
+  const isNative = Capacitor.isNativePlatform();
+  const isEmbeddableMedia =
+    Boolean(getYouTubeVideoId(safeUrl)) ||
+    Boolean(getVimeoVideoId(safeUrl)) ||
+    IMAGE_EXT_REGEX.test(safeUrl) ||
+    VIDEO_EXT_REGEX.test(safeUrl);
+
+  const handleOpenExternal = async () => {
+    const ok = await openAnyLink(safeUrl);
+    if (!ok) {
+      onNotify?.('Could not open link');
+    }
+    onClose();
+  };
 
   const handleCopy = async () => {
     const ok = await copyTextSafe(safeUrl);
@@ -353,6 +459,14 @@ export const LinkActionModal: React.FC<{
       onNotify?.('Could not copy link');
     }
   };
+
+  const ActionIcon = /^mailto:/i.test(safeUrl)
+    ? Mail
+    : /^tel:/i.test(safeUrl)
+    ? Phone
+    : /^sms:/i.test(safeUrl)
+    ? MessageSquare
+    : Globe;
 
   return (
     <div
@@ -376,7 +490,7 @@ export const LinkActionModal: React.FC<{
                 }}
               />
             ) : (
-              <Globe className="w-5 h-5 text-[#25d366]" />
+              <ActionIcon className="w-5 h-5 text-[#25d366]" />
             )}
           </div>
           <div className="min-w-0 flex-1">
@@ -399,25 +513,44 @@ export const LinkActionModal: React.FC<{
         </div>
 
         <div className="space-y-2 pt-1">
+          {isNative && !actionLink && !isEmbeddableMedia ? (
+            <button
+              type="button"
+              onClick={() => void handleOpenExternal()}
+              className="w-full h-12 rounded-2xl liquid-glass-active text-[#0d0e0d] font-semibold text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>Open link in browser</span>
+            </button>
+          ) : !actionLink ? (
+            <button
+              type="button"
+              onClick={() => onOpenHere(safeUrl, preview)}
+              className="w-full h-12 rounded-2xl liquid-glass-active text-[#0d0e0d] font-semibold text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+            >
+              <Globe className="w-4 h-4" />
+              <span>Open here</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
-            onClick={() => onOpenHere(safeUrl, preview)}
-            className="w-full h-12 rounded-2xl liquid-glass-active text-[#0d0e0d] font-semibold text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+            onClick={() => void handleOpenExternal()}
+            className={`w-full h-12 rounded-2xl font-medium text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98] ${
+              actionLink
+                ? 'liquid-glass-active text-[#0d0e0d] font-semibold'
+                : 'liquid-glass-btn text-white'
+            }`}
           >
-            <Globe className="w-4 h-4" />
-            <span>Open here</span>
+            <ExternalLink className={`w-4 h-4 ${actionLink ? '' : 'text-[#25d366]'}`} />
+            <span>
+              {actionLink
+                ? `Open in ${domain}`
+                : isNative
+                ? 'Open externally'
+                : 'Open in new tab'}
+            </span>
           </button>
-
-          <a
-            href={safeUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={onClose}
-            className="w-full h-12 rounded-2xl liquid-glass-btn text-white font-medium text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
-          >
-            <ExternalLink className="w-4 h-4 text-[#25d366]" />
-            <span>Open in browser</span>
-          </a>
 
           <button
             type="button"
@@ -459,15 +592,40 @@ export const InAppLinkViewerModal: React.FC<{
   const safeUrl = normalizeSafeUrl(url);
   const [iframeKey, setIframeKey] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [slowOrBlocked, setSlowOrBlocked] = useState(false);
+  const [mediaFailed, setMediaFailed] = useState(false);
   const [copied, setCopied] = useState(false);
+
+  const ytId = safeUrl ? getYouTubeVideoId(safeUrl) : null;
+  const vimeoId = safeUrl ? getVimeoVideoId(safeUrl) : null;
+  const isDirectImage = Boolean(safeUrl && IMAGE_EXT_REGEX.test(safeUrl) && !ytId && !vimeoId);
+  const isDirectVideo = Boolean(safeUrl && VIDEO_EXT_REGEX.test(safeUrl) && !ytId && !vimeoId);
+
+  useEffect(() => {
+    setLoading(true);
+    setSlowOrBlocked(false);
+    setMediaFailed(false);
+    if (ytId || vimeoId || isDirectImage || isDirectVideo) return;
+    const t = window.setTimeout(() => {
+      setSlowOrBlocked(true);
+      setLoading(false);
+    }, 5500);
+    return () => clearTimeout(t);
+  }, [safeUrl, iframeKey, ytId, vimeoId, isDirectImage, isDirectVideo]);
 
   if (!safeUrl) return null;
 
-  const ytId = getYouTubeVideoId(safeUrl);
   const embedSrc = ytId
     ? `https://www.youtube-nocookie.com/embed/${ytId}?rel=0&playsinline=1`
+    : vimeoId
+    ? `https://player.vimeo.com/video/${vimeoId}`
     : safeUrl;
   const domain = preview?.domain || getDomainLabel(safeUrl);
+
+  const handleOpenExternal = async () => {
+    const ok = await openAnyLink(safeUrl);
+    if (!ok) onNotify?.('Could not open link');
+  };
 
   const handleCopy = async () => {
     const ok = await copyTextSafe(safeUrl);
@@ -507,6 +665,8 @@ export const InAppLinkViewerModal: React.FC<{
           type="button"
           onClick={() => {
             setLoading(true);
+            setSlowOrBlocked(false);
+            setMediaFailed(false);
             setIframeKey((k) => k + 1);
           }}
           aria-label="Reload page"
@@ -528,15 +688,14 @@ export const InAppLinkViewerModal: React.FC<{
           )}
         </button>
 
-        <a
-          href={safeUrl}
-          target="_blank"
-          rel="noopener noreferrer"
+        <button
+          type="button"
+          onClick={() => void handleOpenExternal()}
           aria-label="Open in browser"
           className="w-9 h-9 rounded-full liquid-glass-btn text-[#25d366] flex items-center justify-center shrink-0"
         >
           <ExternalLink className="w-4 h-4" />
-        </a>
+        </button>
       </div>
 
       {/* Loading progress line */}
@@ -546,35 +705,103 @@ export const InAppLinkViewerModal: React.FC<{
         </div>
       )}
 
-      {/* Sandboxed in-app web viewer */}
-      <div className="flex-1 min-h-0 relative bg-white">
-        <iframe
-          key={iframeKey}
-          src={embedSrc}
-          title={preview?.title || domain}
-          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"
-          referrerPolicy="no-referrer"
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-          allowFullScreen
-          onLoad={() => setLoading(false)}
-          className="w-full h-full border-0 bg-white"
-        />
+      {/* Smart viewer body: native image/video, YouTube/Vimeo embed, or sandboxed webview with fallback */}
+      <div className="flex-1 min-h-0 relative bg-black flex items-center justify-center">
+        {isDirectImage && !mediaFailed ? (
+          <img
+            src={safeUrl}
+            alt={preview?.title || domain}
+            onLoad={() => setLoading(false)}
+            onError={() => {
+              setLoading(false);
+              setMediaFailed(true);
+            }}
+            className="max-w-full max-h-full object-contain"
+          />
+        ) : isDirectVideo && !mediaFailed ? (
+          <video
+            src={safeUrl}
+            controls
+            autoPlay
+            playsInline
+            onLoadedData={() => setLoading(false)}
+            onError={() => {
+              setLoading(false);
+              setMediaFailed(true);
+            }}
+            className="max-w-full max-h-full bg-black"
+          />
+        ) : mediaFailed ? (
+          <div className="p-6 text-center max-w-xs space-y-3">
+            <Globe className="w-10 h-10 text-zinc-500 mx-auto" />
+            <p className="text-[14px] font-semibold text-white">Couldn’t load inside ChatHub</p>
+            <p className="text-[12px] text-zinc-400">
+              This site blocks embedded viewing. Open it directly in your browser instead.
+            </p>
+            <button
+              type="button"
+              onClick={() => void handleOpenExternal()}
+              className="h-10 px-5 rounded-full liquid-glass-green text-[#07130a] text-[13px] font-semibold inline-flex items-center gap-2"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>Open in browser</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            <iframe
+              key={iframeKey}
+              src={embedSrc}
+              title={preview?.title || domain}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"
+              referrerPolicy="no-referrer"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              allowFullScreen
+              onLoad={() => {
+                setLoading(false);
+                setSlowOrBlocked(false);
+              }}
+              className="w-full h-full border-0 bg-white"
+            />
+            {slowOrBlocked && (
+              <div className="absolute bottom-4 left-4 right-4 liquid-glass-menu rounded-2xl p-3 flex items-center justify-between gap-3 border border-white/[0.14]">
+                <div className="min-w-0">
+                  <p className="text-[12.5px] font-semibold text-white truncate">
+                    Site blocking embed?
+                  </p>
+                  <p className="text-[11px] text-zinc-300 truncate">
+                    Open {domain} in your browser for full access
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenExternal()}
+                  className="h-8 px-3.5 rounded-full liquid-glass-green text-[#07130a] text-[12px] font-semibold shrink-0 inline-flex items-center gap-1.5"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open</span>
+                </button>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {/* Helpful fallback footer for sites that block embedding */}
       <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 bg-[#121312] border-t border-white/[0.1] text-[12px]">
         <span className="text-zinc-400 truncate">
-          {ytId ? 'Playing inside ChatHub' : "Page won't load inside ChatHub?"}
+          {ytId || vimeoId || isDirectImage || isDirectVideo
+            ? 'Playing inside ChatHub'
+            : "Won't load inside ChatHub?"}
         </span>
-        <a
-          href={safeUrl}
-          target="_blank"
-          rel="noopener noreferrer"
+        <button
+          type="button"
+          onClick={() => void handleOpenExternal()}
           className="inline-flex items-center gap-1.5 text-[#25d366] font-semibold shrink-0 hover:underline"
         >
           <ExternalLink className="w-3.5 h-3.5" />
           <span>Open in browser</span>
-        </a>
+        </button>
       </div>
     </div>
   );

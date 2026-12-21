@@ -531,9 +531,11 @@ export async function listCallsForUser(userId: number) {
 
   if (rows.length === 0) return [];
   const relatedIds = new Set<number>();
+  const convIds = new Set<number>();
   for (const r of rows) {
     relatedIds.add(r.callerId);
     if (r.calleeId) relatedIds.add(r.calleeId);
+    if (r.conversationId) convIds.add(r.conversationId);
   }
   const userRows = await db
     .select()
@@ -541,24 +543,37 @@ export async function listCallsForUser(userId: number) {
     .where(inArray(users.id, Array.from(relatedIds)));
   const userMap = new Map(userRows.map((u) => [u.id, u]));
 
+  const convMap = new Map<number, { name: string | null; avatarUrl: string | null }>();
+  if (convIds.size > 0) {
+    const convRows = await db
+      .select({ id: conversations.id, name: conversations.name, avatarUrl: conversations.avatarUrl })
+      .from(conversations)
+      .where(inArray(conversations.id, Array.from(convIds)));
+    for (const c of convRows) {
+      convMap.set(c.id, { name: c.name, avatarUrl: c.avatarUrl });
+    }
+  }
+
   return rows.map((r) => {
     const isOutgoing = r.callerId === userId;
     const otherId = isOutgoing ? r.calleeId : r.callerId;
     const other = otherId ? userMap.get(otherId) : undefined;
+    const conv = r.conversationId ? convMap.get(r.conversationId) : undefined;
     const direction =
-      r.status === 'missed' && !isOutgoing
+      (r.status === 'missed' || r.status === 'rejected') && !isOutgoing
         ? 'missed'
         : isOutgoing
         ? 'outgoing'
         : 'incoming';
+    const fallbackName = conv?.name || (r.isVideo ? 'Video Call' : 'Voice Call');
     return {
       id: r.id,
       conversationId: r.conversationId,
       callerId: r.callerId,
       calleeId: r.calleeId,
       direction,
-      otherName: other?.displayName ?? 'ChatHub Call',
-      otherAvatar: other?.avatarUrl ?? null,
+      otherName: other?.displayName ?? fallbackName,
+      otherAvatar: other?.avatarUrl ?? conv?.avatarUrl ?? null,
       otherUserId: other?.id ?? null,
       isVideo: r.isVideo,
       status: r.status,

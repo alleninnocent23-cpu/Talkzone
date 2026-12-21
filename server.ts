@@ -245,20 +245,17 @@ async function getOrCreateVapidKeys(): Promise<{ publicKey: string; privateKey: 
               { key: 'vapid_public_key', value: keys.publicKey },
               { key: 'vapid_private_key', value: keys.privateKey },
             ])
-            .onConflictDoUpdate({
-              target: appConfig.key,
-              set: { value: keys.publicKey, updatedAt: new Date() },
-            })
-            .catch(async () => {
-              await db
-                .insert(appConfig)
-                .values({ key: 'vapid_public_key', value: keys!.publicKey })
-                .onConflictDoNothing();
-              await db
-                .insert(appConfig)
-                .values({ key: 'vapid_private_key', value: keys!.privateKey })
-                .onConflictDoNothing();
-            });
+            .onConflictDoNothing();
+
+          const reread = await db
+            .select()
+            .from(appConfig)
+            .where(inArray(appConfig.key, ['vapid_public_key', 'vapid_private_key']));
+          const savedPub = reread.find((r) => r.key === 'vapid_public_key')?.value;
+          const savedPriv = reread.find((r) => r.key === 'vapid_private_key')?.value;
+          if (savedPub && savedPriv) {
+            keys = { publicKey: savedPub, privateKey: savedPriv };
+          }
         }
       }
 
@@ -386,12 +383,14 @@ async function sendBackgroundPushToUsers(
               keys: { p256dh: sub.p256dh, auth: sub.auth },
             },
             serialized,
-            { TTL: 60 * 60 * 12 }
+            { TTL: 60 * 60 * 24, urgency: 'high' }
           );
         } catch (err) {
           const statusCode = (err as { statusCode?: number })?.statusCode;
           if (statusCode === 404 || statusCode === 410) {
             await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id)).catch(() => {});
+          } else {
+            console.warn('Web push send failed:', statusCode ?? 'unknown', (err as Error)?.message);
           }
         }
       })
@@ -3550,6 +3549,11 @@ app.post('/api/statuses/:id/view', requireAuth, async (req: AuthRequest, res) =>
     res.status(400).json({ error: 'Invalid status view' });
     return;
   }
+  const hasExplicitReaction =
+    Boolean(req.body) &&
+    typeof req.body === 'object' &&
+    Object.prototype.hasOwnProperty.call(req.body, 'reaction') &&
+    parsed.data.reaction !== undefined;
   try {
     const me = await resolveDbUser(req);
     await db
@@ -3557,16 +3561,20 @@ app.post('/api/statuses/:id/view', requireAuth, async (req: AuthRequest, res) =>
       .values({
         statusId: id,
         viewerId: me.id,
-        reaction: parsed.data.reaction ?? null,
+        reaction: hasExplicitReaction ? (parsed.data.reaction ?? null) : null,
       })
       .onConflictDoUpdate({
         target: [statusViews.statusId, statusViews.viewerId],
-        set: {
-          reaction: parsed.data.reaction ?? null,
-          viewedAt: new Date(),
-        },
+        set: hasExplicitReaction
+          ? {
+              reaction: parsed.data.reaction ?? null,
+              viewedAt: new Date(),
+            }
+          : {
+              viewedAt: new Date(),
+            },
       });
-    res.json({ ok: true });
+    res.json({ ok: true, reaction: hasExplicitReaction ? (parsed.data.reaction ?? null) : undefined });
   } catch (err) {
     console.error('POST status view error:', err);
     res.status(500).json({ error: 'Failed to record view' });
@@ -3731,6 +3739,7 @@ const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
 wss.on('connection', async (ws, req) => {
   let authedUserId: number | null = null;
   let authedName = 'ChatHub User';
+  let authedAvatar: string | null = null;
 
   try {
     const url = new URL(req.url || '/ws', `http://${req.headers.host || 'localhost:3000'}`);
@@ -3749,6 +3758,7 @@ wss.on('connection', async (ws, req) => {
     });
     authedUserId = dbUser.id;
     authedName = dbUser.displayName;
+    authedAvatar = dbUser.avatarUrl ?? null;
 
     const existing = userSockets.get(authedUserId) ?? new Set<WebSocket>();
     const wasOffline = existing.size === 0;
@@ -3805,6 +3815,7 @@ wss.on('connection', async (ws, req) => {
           ...data,
           fromUserId: authedUserId,
           fromName: authedName,
+          fromAvatar: authedAvatar,
         });
         if (eventType === 'call:ring') {
           const isVideo = Boolean(data['isVideo']);
@@ -3842,6 +3853,7 @@ wss.on('connection', async (ws, req) => {
             conversationId: convId,
             fromUserId: authedUserId,
             fromName: authedName,
+            fromAvatar: authedAvatar,
           });
         } else {
           const peerIds: number[] = [];
@@ -3856,6 +3868,7 @@ wss.on('connection', async (ws, req) => {
             conversationId: convId,
             fromUserId: authedUserId,
             fromName: authedName,
+            fromAvatar: authedAvatar,
           });
           if (eventType === 'call:group:ring' && peerIds.length > 0) {
             const isVideo = Boolean(data['isVideo']);
@@ -3864,8 +3877,10 @@ wss.on('connection', async (ws, req) => {
                 ? data['conversationName'].trim()
                 : 'Group call';
             void sendBackgroundPushToUsers(peerIds, {
-              title: isVideo ? `Group video call · ${convName}` : `Group voice call · ${convName}`,
-              body: `${authedName} started a call`,
+              title: isVideo
+                ? `${convName} is in a Video call`
+                : `${convName} is in a Voice call`,
+              body: `${authedName} started a call — Join Now`,
               conversationId: convId,
               tag: `chathub-group-call-${convId}`,
             });

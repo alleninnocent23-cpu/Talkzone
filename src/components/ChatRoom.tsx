@@ -44,6 +44,7 @@ import {
   Trash2,
   UserMinus,
   UserPlus,
+  Users,
   Video,
   X,
   BarChart3,
@@ -60,6 +61,7 @@ import type {
 import { api, compressImageFile, fileToDataUrl } from '../lib/api';
 import { resolveMediaUrl } from '../lib/endpoints';
 import { isVideoFile } from '../lib/media';
+import { buildCallLink, parseCallLink } from '../lib/callLinks';
 import {
   decryptDirectText,
   encryptDirectText,
@@ -282,6 +284,7 @@ interface ChatRoomProps {
   onRefresh: () => Promise<void>;
   onStartCall: (peerUserId: number, peerName: string, peerAvatar: string | null, isVideo: boolean) => void;
   onStartGroupCall?: (conv: ConversationSummary, isVideo: boolean) => void;
+  onJoinCallLink?: (convId: number, isVideo: boolean, name: string) => void;
   onCreateFolder?: (name: string) => void;
   onOpenMedia: (
     url: string,
@@ -319,6 +322,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onRefresh,
   onStartCall,
   onStartGroupCall,
+  onJoinCallLink,
   onCreateFolder,
   onOpenMedia,
   onEnqueueOffline,
@@ -2030,17 +2034,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 type="button"
                 onClick={() => onStartGroupCall(conversation, false)}
                 aria-label="Group voice call"
-                className="w-9 h-9 rounded-full hover:bg-white/[0.08] flex items-center justify-center text-zinc-200 transition-colors"
+                title="Group voice call"
+                className="relative w-9 h-9 rounded-full hover:bg-white/[0.08] flex items-center justify-center text-zinc-200 transition-colors"
               >
                 <Phone className="w-4.5 h-4.5" />
+                <Users className="w-2.5 h-2.5 text-[#25d366] absolute bottom-1 right-1" />
               </button>
               <button
                 type="button"
                 onClick={() => onStartGroupCall(conversation, true)}
                 aria-label="Group video call"
-                className="w-9 h-9 rounded-full hover:bg-white/[0.08] flex items-center justify-center text-zinc-200 transition-colors"
+                title="Group video call"
+                className="relative w-9 h-9 rounded-full hover:bg-white/[0.08] flex items-center justify-center text-zinc-200 transition-colors"
               >
                 <Video className="w-4.5 h-4.5" />
+                <Users className="w-2.5 h-2.5 text-sky-400 absolute bottom-1 right-1" />
               </button>
             </>
           ) : null}
@@ -2216,6 +2224,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           }
 
           const mine = msg.senderId === me.id;
+          const nextMsg = idx < displayedMessages.length - 1 ? displayedMessages[idx + 1] : null;
+          const prevSameSender =
+            !showDateDivider &&
+            Boolean(prevMsg) &&
+            prevMsg!.type !== 'system' &&
+            prevMsg!.senderId === msg.senderId &&
+            new Date(msg.createdAt).getTime() - new Date(prevMsg!.createdAt).getTime() < 4 * 60 * 1000;
+          const nextSameSender =
+            Boolean(nextMsg) &&
+            nextMsg!.type !== 'system' &&
+            getDayKey(nextMsg!.createdAt) === getDayKey(msg.createdAt) &&
+            nextMsg!.senderId === msg.senderId &&
+            new Date(nextMsg!.createdAt).getTime() - new Date(msg.createdAt).getTime() < 4 * 60 * 1000;
           const replied = msg.replyToId
             ? messages.find((m) => m.id === msg.replyToId)
             : null;
@@ -2233,6 +2254,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             (msg.metadata as { isSticker?: boolean } | null)?.isSticker
           );
 
+          const bubbleRadius = mine
+            ? `${prevSameSender ? 'rounded-tr-[8px]' : 'rounded-tr-[22px]'} ${
+                nextSameSender ? 'rounded-br-[8px]' : 'rounded-br-[6px]'
+              } rounded-tl-[22px] rounded-bl-[22px]`
+            : `${prevSameSender ? 'rounded-tl-[8px]' : 'rounded-tl-[22px]'} ${
+                nextSameSender ? 'rounded-bl-[8px]' : 'rounded-bl-[6px]'
+              } rounded-tr-[22px] rounded-br-[22px]`;
+
           return (
             <React.Fragment key={msg.id}>
               {showDateDivider && dateLabel && (
@@ -2243,7 +2272,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </div>
               )}
               <div
-                className={`flex flex-col ${mine ? 'items-end' : 'items-start'} relative ${
+                className={`flex flex-col ${mine ? 'items-end' : 'items-start'} ${
+                  prevSameSender ? 'mt-0.5' : 'mt-2'
+                } relative ${
                   activeEmojiMsg === msg.id || activeMsgMenu === msg.id ? 'z-[60]' : ''
                 }`}
               >
@@ -2305,18 +2336,20 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 )}
 
                 <div
-                  className={`anim-msg-in group relative cursor-pointer transition-transform duration-150 ${
+                  className={`${
+                    mine ? 'anim-bubble-out' : 'anim-bubble-in'
+                  } group relative cursor-pointer transition-transform duration-150 active:scale-[0.985] ${
                     isSticker && !msg.isDeletedEveryone
                       ? 'bg-transparent p-0'
-                      : `rounded-[20px] px-3.5 py-2 shadow-sm ${
+                      : `${bubbleRadius} px-3.5 py-2 ${
                           mine
-                            ? 'bg-[#1c3d29] text-white rounded-br-[6px]'
-                            : 'bg-[#1b1c1b] text-zinc-100 border border-white/[0.06] rounded-bl-[6px]'
+                            ? 'tz-bubble-out text-white'
+                            : 'tz-bubble-in text-zinc-100'
                         }`
                   }`}
                 >
-                  {isGroupLike && !mine && (
-                    <p className="text-[11px] font-semibold text-[#25d366] mb-0.5">
+                  {isGroupLike && !mine && !prevSameSender && (
+                    <p className="text-[11px] font-semibold text-[#4ade80] mb-0.5 tracking-tight">
                       {msg.senderName}
                     </p>
                   )}
@@ -2334,6 +2367,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         {replied.senderName}:
                       </span>
                       {replied.isDeletedEveryone ? 'Deleted message' : getDisplayBody(replied)}
+                    </div>
+                  )}
+
+                  {!replied && Boolean(msg.metadata?.['statusReply']) && (
+                    <div className="mb-1.5 px-2.5 py-1.5 rounded-xl bg-black/25 border border-white/[0.08] text-[11px] text-zinc-300 max-w-[240px]">
+                      <div className="font-semibold text-[#4ade80] text-[10.5px]">
+                        Replied to {String(msg.metadata?.['statusUserName'] || 'status')}
+                      </div>
+                      <div className="truncate text-zinc-300/90">
+                        {String(msg.metadata?.['statusCaption'] || '').trim() ||
+                          (msg.metadata?.['statusType'] === 'video'
+                            ? 'Video status'
+                            : msg.metadata?.['statusType'] === 'image'
+                            ? 'Photo status'
+                            : 'Status update')}
+                      </div>
                     </div>
                   )}
 
@@ -2432,6 +2481,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           transcript={spokenText}
                           wordTimings={voiceMeta.wordTimings}
                           mine={mine}
+                          trackId={`msg-${msg.id}`}
+                          conversationId={conversation.id}
+                          senderName={mine ? 'You' : msg.senderName || conversation.name}
+                          chatName={conversation.name}
                         />
                       );
                     })()
@@ -2489,21 +2542,73 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <>
-                      <LinkText
-                        text={getDisplayBody(msg)}
-                        onOpenLink={(url) => setActiveLink({ url })}
-                      />
-                      {(() => {
-                        const firstUrl = extractFirstUrl(getDisplayBody(msg));
-                        return firstUrl ? (
-                          <LinkPreviewCard
-                            url={firstUrl}
-                            onOpenLink={(url, preview) => setActiveLink({ url, preview })}
+                    (() => {
+                      const displayText = getDisplayBody(msg);
+                      const callLink = parseCallLink(displayText);
+                      if (callLink && onJoinCallLink) {
+                        return (
+                          <div className="rounded-2xl bg-black/25 border border-white/[0.12] p-3 min-w-[220px] max-w-[280px] space-y-2.5">
+                            <div className="flex items-center gap-2.5">
+                              <div
+                                className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
+                                  callLink.isVideo
+                                    ? 'bg-sky-500/20 text-sky-300'
+                                    : 'bg-[#25d366]/20 text-[#25d366]'
+                                }`}
+                              >
+                                {callLink.isVideo ? (
+                                  <Video className="w-5 h-5" />
+                                ) : (
+                                  <Phone className="w-5 h-5" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-[13px] font-semibold text-white truncate">
+                                  {callLink.name}
+                                </p>
+                                <p className="text-[11px] text-zinc-300">
+                                  ChatHub {callLink.isVideo ? 'video' : 'voice'} call link
+                                </p>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onJoinCallLink(
+                                  callLink.conversationId,
+                                  callLink.isVideo,
+                                  callLink.name
+                                );
+                              }}
+                              className="w-full h-9 rounded-full liquid-glass-green text-[#07130a] text-[12.5px] font-semibold flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+                            >
+                              {callLink.isVideo ? (
+                                <Video className="w-3.5 h-3.5" />
+                              ) : (
+                                <Phone className="w-3.5 h-3.5" />
+                              )}
+                              <span>Join call</span>
+                            </button>
+                          </div>
+                        );
+                      }
+                      const firstUrl = extractFirstUrl(displayText);
+                      return (
+                        <>
+                          <LinkText
+                            text={displayText}
+                            onOpenLink={(url) => setActiveLink({ url })}
                           />
-                        ) : null;
-                      })()}
-                    </>
+                          {firstUrl ? (
+                            <LinkPreviewCard
+                              url={firstUrl}
+                              onOpenLink={(url, preview) => setActiveLink({ url, preview })}
+                            />
+                          ) : null}
+                        </>
+                      );
+                    })()
                   )}
 
                   {translations[msg.id] && (
@@ -2538,11 +2643,11 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     </span>
                     {mine &&
                       (msg.status === 'pending' ? (
-                        <Clock className="w-3 h-3" />
+                        <Clock className="w-3 h-3 animate-pulse" />
                       ) : msg.status === 'read' ? (
-                        <CheckCheck className="w-3.5 h-3.5 text-sky-400" />
+                        <CheckCheck className="w-3.5 h-3.5 text-sky-400 anim-tick-pop" />
                       ) : (
-                        <Check className="w-3.5 h-3.5" />
+                        <Check className="w-3.5 h-3.5 anim-tick-pop" />
                       ))}
                   </div>
 
@@ -2575,14 +2680,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           key={r.emoji}
                           type="button"
                           onClick={() => handleReact(msg.id, r.emoji)}
-                          className={`px-1.5 py-0.5 rounded-full text-[11px] flex items-center gap-1 border ${
+                          className={`anim-reaction-pop px-2 py-0.5 rounded-full text-[11px] flex items-center gap-1 border transition-transform active:scale-90 hover:scale-110 ${
                             active
-                              ? 'bg-[#25d366]/20 border-[#25d366]/50 text-white'
-                              : 'bg-[#1a1b1a] border-white/[0.08] text-zinc-200'
+                              ? 'tz-reaction-active text-white'
+                              : 'bg-[#1a1b1a]/92 border-white/[0.12] text-zinc-200 backdrop-blur-sm'
                           }`}
                         >
                           <span>{r.emoji}</span>
-                          <span className="tabular-nums">{r.count}</span>
+                          <span className="tabular-nums font-medium">{r.count}</span>
                         </button>
                       );
                     })}
@@ -2711,15 +2816,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         })}
         {/* Animated typing indicator chat bubble */}
         {typingUsers.length > 0 && (
-          <div className="flex flex-col items-start">
-            <div className="inline-flex items-center gap-2 rounded-[20px] rounded-bl-[6px] bg-[#1b1c1b]/95 border border-white/[0.08] px-4 py-3 shadow-sm">
+          <div className="flex flex-col items-start mt-2">
+            <div className="tz-bubble-in anim-typing-glow inline-flex items-center gap-2 rounded-[22px] rounded-bl-[6px] px-4 py-3">
               <div className="flex items-center gap-1.5" aria-label={`${typingUsers.join(', ')} typing`}>
-                <span className="w-2 h-2 rounded-full bg-[#25d366] tz-typing-dot" />
-                <span className="w-2 h-2 rounded-full bg-[#25d366] tz-typing-dot tz-typing-dot-2" />
-                <span className="w-2 h-2 rounded-full bg-[#25d366] tz-typing-dot tz-typing-dot-3" />
+                <span className="w-2 h-2 rounded-full tz-typing-dot-color tz-typing-dot" />
+                <span className="w-2 h-2 rounded-full tz-typing-dot-color tz-typing-dot tz-typing-dot-2" />
+                <span className="w-2 h-2 rounded-full tz-typing-dot-color tz-typing-dot tz-typing-dot-3" />
               </div>
               {isGroupLike && (
-                <span className="text-[11px] text-zinc-400">
+                <span className="text-[11px] text-zinc-300 font-medium">
                   {typingUsers[0]} typing
                 </span>
               )}
@@ -2727,13 +2832,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
         )}
         <div ref={endRef} />
-      </div>
-
-      {/* Floating transparent bottom composer region matching the header fade */}
-      <div
-        className="pointer-events-none liquid-glass-scrim-bottom absolute bottom-0 left-0 right-0 z-20 pt-8 pb-2.5 px-3"
-      >
-        <div className="h-14" />
       </div>
 
       <div className="pointer-events-auto absolute bottom-0 left-0 right-0 z-30">
@@ -3323,6 +3421,53 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </p>
               )}
             </div>
+
+            {isGroupLike && onStartGroupCall && (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowInfo(false);
+                      onStartGroupCall(conversation, false);
+                    }}
+                    className="rounded-2xl bg-[#25d366]/14 border border-[#25d366]/30 hover:bg-[#25d366]/22 py-3 px-3 flex items-center justify-center gap-2 text-[13px] font-semibold text-[#6ef7a2] transition-all active:scale-95"
+                  >
+                    <Phone className="w-4 h-4" />
+                    <span>Group Voice Call</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowInfo(false);
+                      onStartGroupCall(conversation, true);
+                    }}
+                    className="rounded-2xl bg-sky-500/14 border border-sky-400/30 hover:bg-sky-500/22 py-3 px-3 flex items-center justify-center gap-2 text-[13px] font-semibold text-sky-300 transition-all active:scale-95"
+                  >
+                    <Video className="w-4 h-4" />
+                    <span>Group Video Call</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const link = buildCallLink(conversation.id, true, conversation.name);
+                    try {
+                      await navigator.clipboard.writeText(link);
+                      onNotify('Call link copied — paste it in any chat');
+                    } catch {
+                      setText(link);
+                      setShowInfo(false);
+                      onNotify('Call link placed in message box');
+                    }
+                  }}
+                  className="w-full rounded-2xl bg-white/[0.06] border border-white/[0.1] hover:bg-white/[0.1] py-2.5 px-3 flex items-center justify-center gap-2 text-[12.5px] font-medium text-zinc-200 transition-all active:scale-[0.99]"
+                >
+                  <Link2 className="w-3.5 h-3.5 text-[#25d366]" />
+                  <span>Copy shareable call link</span>
+                </button>
+              </div>
+            )}
 
             {/* Quick actions: Mute | Clear chat | Report */}
             <div className="grid grid-cols-3 gap-2">

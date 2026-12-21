@@ -20,9 +20,55 @@ const ICON_TOP = 14;
 const MENU_LEFT = 16;
 const COLLAPSED_AVATAR_LEFT = MENU_LEFT + ICON_SIZE + 10; // 66px
 
+export interface HeaderScrollRefs {
+  heroOuterRef: React.RefObject<HTMLDivElement | null>;
+  topAvatarRef: React.RefObject<HTMLButtonElement | null>;
+  topTitleRef: React.RefObject<HTMLButtonElement | null>;
+}
+
+/**
+ * Pure GPU-composited scroll sync (no clip-path, no React re-renders).
+ */
+export function applyHeaderScroll(
+  rawProgress: number,
+  refs: HeaderScrollRefs,
+  skipHero = false
+): void {
+  const p = Math.min(1, Math.max(0, rawProgress));
+  const fastP = 1 - Math.pow(1 - p, 2.25);
+
+  if (!skipHero && refs.heroOuterRef.current) {
+    const heroScale = 1 - 0.16 * fastP;
+    const heroTranslateY = -56 * fastP;
+    const heroOpacity = Math.max(0, 1 - fastP * 1.18);
+    refs.heroOuterRef.current.style.opacity = String(heroOpacity);
+    refs.heroOuterRef.current.style.transform = `translate3d(0, ${heroTranslateY}px, 0) scale(${heroScale})`;
+  }
+
+  const avatarT = Math.min(1, Math.max(0, (fastP - 0.14) / 0.54));
+  const easedAvatar = 1 - Math.pow(1 - avatarT, 3);
+  const avatarScale = 1.95 - 0.95 * easedAvatar;
+  const avatarTranslateX = 40 * (1 - easedAvatar);
+  const avatarTranslateY = 28 * (1 - easedAvatar);
+  const avatarOpacity = Math.min(1, Math.max(0, (fastP - 0.14) / 0.28));
+
+  if (refs.topAvatarRef.current) {
+    refs.topAvatarRef.current.style.opacity = String(avatarOpacity);
+    refs.topAvatarRef.current.style.pointerEvents = fastP > 0.38 ? 'auto' : 'none';
+    refs.topAvatarRef.current.style.transform = `translate3d(${avatarTranslateX}px, ${avatarTranslateY}px, 0) scale(${avatarScale})`;
+  }
+
+  const compactTitleOpacity = Math.min(1, Math.max(0, (fastP - 0.48) / 0.34));
+  if (refs.topTitleRef.current) {
+    refs.topTitleRef.current.style.opacity = String(compactTitleOpacity);
+    refs.topTitleRef.current.style.pointerEvents = p > 0.7 ? 'auto' : 'none';
+    refs.topTitleRef.current.style.transform = `translate3d(0, ${(1 - compactTitleOpacity) * 8}px, 0)`;
+  }
+}
+
 interface HeroBackdropProps {
-  scrollProgress: number;
-  containerWidth: number;
+  scrollProgress?: number;
+  outerRef?: React.RefObject<HTMLDivElement | null>;
   profileAvatar: string;
   profileName: string;
   profileFrame?: AvatarFrame;
@@ -31,76 +77,70 @@ interface HeroBackdropProps {
 
 /**
  * Layer z-10: Full-bleed profile portrait behind the headline & translucent search bar.
- * As the user scrolls down, it gently shrinks and fades toward the top-bar circle slot.
+ * Uses pure GPU transform + opacity (zero clip-path rasterization) for 120fps scroll smoothness.
  */
 export const HeroBackdrop: React.FC<HeroBackdropProps> = ({
-  scrollProgress,
-  containerWidth,
+  scrollProgress = 0,
+  outerRef,
   profileAvatar,
   profileName,
   profileFrame,
   hasCustomAppBg = false,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
-  const { url: resolvedAvatar, isVideo } = useResolvedMedia(profileAvatar);
+  const { url: resolvedAvatar, isVideo, poster, savePoster } = useResolvedMedia(profileAvatar, {
+    cacheOffline: true,
+  });
 
   useEffect(() => {
     setImgFailed(false);
   }, [profileAvatar, resolvedAvatar]);
 
   const p = Math.min(1, Math.max(0, scrollProgress));
-  // Snappy ease-out curve so swiping up immediately shrinks the pic header fast
-  const fastP = 1 - Math.pow(1 - p, 2.35);
-  const safeWidth = Math.max(300, containerWidth);
-
-  const clipTop = ICON_TOP * fastP * 0.85;
-  const clipLeft = COLLAPSED_AVATAR_LEFT * Math.pow(fastP, 1.15);
-  const clipRight = Math.max(0, safeWidth - (COLLAPSED_AVATAR_LEFT + ICON_SIZE)) * Math.pow(fastP, 1.15);
-  const clipBottom = Math.max(0, HERO_HEIGHT - (ICON_TOP + ICON_SIZE)) * Math.pow(fastP, 0.92);
-  const clipRadius = 48 * fastP;
-
-  const imgScale = 1 - 0.22 * fastP;
-  const imgTranslateY = -36 * fastP;
-  const layerOpacity = Math.max(0, 1 - Math.max(0, (fastP - 0.32) / 0.44));
+  const fastP = 1 - Math.pow(1 - p, 2.25);
+  const heroScale = 1 - 0.16 * fastP;
+  const heroTranslateY = -56 * fastP;
+  const heroOpacity = Math.max(0, 1 - fastP * 1.18);
 
   return (
     <div
-      className="pointer-events-none absolute top-0 left-0 right-0 z-10 overflow-hidden will-change-[clip-path,opacity]"
+      ref={outerRef}
+      className="tz-hero-backdrop pointer-events-none absolute top-0 left-0 right-0 z-10 overflow-hidden will-change-[transform,opacity]"
       style={{
         height: `${HERO_HEIGHT}px`,
-        opacity: layerOpacity,
-        clipPath:
-          fastP > 0.004
-            ? `inset(${clipTop}px ${clipRight}px ${clipBottom}px ${clipLeft}px round ${clipRadius}px)`
-            : 'none',
-        WebkitClipPath:
-          fastP > 0.004
-            ? `inset(${clipTop}px ${clipRight}px ${clipBottom}px ${clipLeft}px round ${clipRadius}px)`
-            : 'none',
+        transformOrigin: '50% 18%',
+        opacity: heroOpacity,
+        transform: `translate3d(0, ${heroTranslateY}px, 0) scale(${heroScale})`,
       }}
     >
       {/* Pic header media with downward transparent fade */}
       <div
-        className="w-full h-full will-change-transform"
+        className="w-full h-full"
         style={{
-          transformOrigin: '50% 22%',
-          transform: `translate3d(0, ${imgTranslateY}px, 0) scale(${imgScale})`,
           maskImage:
             'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.95) 36%, rgba(0,0,0,0.52) 68%, rgba(0,0,0,0.14) 88%, rgba(0,0,0,0) 100%)',
           WebkitMaskImage:
             'linear-gradient(180deg, rgba(0,0,0,1) 0%, rgba(0,0,0,0.95) 36%, rgba(0,0,0,0.52) 68%, rgba(0,0,0,0.14) 88%, rgba(0,0,0,0) 100%)',
         }}
       >
-        {imgFailed || !resolvedAvatar ? (
+        {(imgFailed || !resolvedAvatar) && !poster ? (
           <div className="w-full h-full bg-gradient-to-br from-zinc-400 via-zinc-500 to-zinc-800 flex items-center justify-center">
             <span className="text-6xl font-semibold text-white/90">
               {profileName.slice(0, 1).toUpperCase()}
             </span>
           </div>
+        ) : (imgFailed || !resolvedAvatar) && poster ? (
+          <img
+            src={poster}
+            alt={`${profileName} profile picture`}
+            style={profileFrame ? frameStyle(profileFrame) : undefined}
+            className="w-full h-full object-cover object-[50%_18%] select-none"
+          />
         ) : isVideo ? (
           <video
             key={resolvedAvatar}
             src={resolvedAvatar}
+            poster={poster || undefined}
             autoPlay
             muted
             loop
@@ -108,6 +148,13 @@ export const HeroBackdrop: React.FC<HeroBackdropProps> = ({
             preload="auto"
             disablePictureInPicture
             style={profileFrame ? frameStyle(profileFrame) : undefined}
+            onLoadedData={(e) => {
+              savePoster(e.currentTarget);
+              e.currentTarget.play().catch(() => {});
+            }}
+            onCanPlay={(e) => {
+              e.currentTarget.play().catch(() => {});
+            }}
             onError={() => setImgFailed(true)}
             className="w-full h-full object-cover object-[50%_20%] select-none"
           />
@@ -137,7 +184,9 @@ export const HeroBackdrop: React.FC<HeroBackdropProps> = ({
 };
 
 interface TopActionBarProps {
-  scrollProgress: number;
+  scrollProgress?: number;
+  avatarRef?: React.RefObject<HTMLButtonElement | null>;
+  titleRef?: React.RefObject<HTMLButtonElement | null>;
   profileAvatar: string;
   profileName: string;
   unreadCount: number;
@@ -159,7 +208,9 @@ interface TopActionBarProps {
  * circular avatar matching the exact size & styling of the top action icons.
  */
 export const TopActionBar: React.FC<TopActionBarProps> = ({
-  scrollProgress,
+  scrollProgress = 0,
+  avatarRef,
+  titleRef,
   profileAvatar,
   profileName,
   unreadCount,
@@ -177,7 +228,9 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
-  const { url: resolvedAvatar, isVideo } = useResolvedMedia(profileAvatar);
+  const { url: resolvedAvatar, isVideo, poster, savePoster } = useResolvedMedia(profileAvatar, {
+    cacheOffline: true,
+  });
 
   useEffect(() => {
     setImgFailed(false);
@@ -205,26 +258,17 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
   const avatarTranslateY = 28 * (1 - easedAvatar);
   const avatarOpacity = Math.min(1, Math.max(0, (fastP - 0.14) / 0.28));
 
-  // Fast background scrim appearance on swipe-up
-  const barBackdropOpacity = Math.min(1, Math.pow(p, 0.62) * 1.45);
   const compactTitleOpacity = Math.min(1, Math.max(0, (fastP - 0.48) / 0.34));
 
   return (
     <div
-      className="pointer-events-none absolute top-0 left-0 right-0 z-30"
+      className="pointer-events-none absolute top-0 left-0 right-0 z-50"
       style={{ height: `${BAR_HEIGHT}px` }}
     >
-      {/* Fast transparent fade backdrop on swipe-up */}
-      <div
-        className="pointer-events-none absolute top-0 left-0 right-0 liquid-glass-scrim transition-opacity duration-100 ease-out"
-        style={{
-          height: '96px',
-          opacity: barBackdropOpacity,
-        }}
-      />
 
       {/* Resizing circular profile picture avatar right next to the top icons */}
       <button
+        ref={avatarRef}
         type="button"
         onClick={onOpenProfile}
         aria-label="Open profile settings"
@@ -246,14 +290,22 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
             boxShadow: '0 4px 18px rgba(0,0,0,0.45)',
           }}
         >
-          {imgFailed || !resolvedAvatar ? (
+          {(imgFailed || !resolvedAvatar) && !poster ? (
             <div className="w-full h-full bg-zinc-600 flex items-center justify-center text-white text-sm font-semibold">
               {profileName.slice(0, 1).toUpperCase()}
             </div>
+          ) : (imgFailed || !resolvedAvatar) && poster ? (
+            <img
+              src={poster}
+              alt={profileName}
+              style={profileFrame ? frameStyle(profileFrame) : undefined}
+              className="w-full h-full object-cover object-[50%_18%] scale-[1.08]"
+            />
           ) : isVideo ? (
             <video
               key={resolvedAvatar}
               src={resolvedAvatar}
+              poster={poster || undefined}
               autoPlay
               muted
               loop
@@ -261,6 +313,13 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
               preload="auto"
               disablePictureInPicture
               style={profileFrame ? frameStyle(profileFrame) : undefined}
+              onLoadedData={(e) => {
+                savePoster(e.currentTarget);
+                e.currentTarget.play().catch(() => {});
+              }}
+              onCanPlay={(e) => {
+                e.currentTarget.play().catch(() => {});
+              }}
               onError={() => setImgFailed(true)}
               className="w-full h-full object-cover object-center"
             />
@@ -285,6 +344,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
 
       {/* Compact "Chats" title sliding beside the collapsed circular avatar */}
       <button
+        ref={titleRef}
         type="button"
         onClick={onScrollToTop}
         className="absolute flex items-center gap-2 will-change-[opacity,transform]"
@@ -323,7 +383,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
           </button>
 
           {menuOpen && (
-            <div className="anim-pop-in origin-top-left absolute left-0 top-12 w-60 rounded-2xl liquid-glass-menu overflow-hidden py-1.5 z-50">
+            <div className="anim-pop-in origin-top-left absolute left-0 top-12 w-60 rounded-2xl liquid-glass-menu overflow-hidden py-1.5 z-[70]">
               <div className="flex items-center gap-2.5 px-3.5 py-2.5 border-b border-white/[0.06]">
                 <img
                   src={TALKZONE_LOGO_URL}

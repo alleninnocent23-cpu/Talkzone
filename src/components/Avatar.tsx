@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useResolvedMedia } from '../lib/useResolvedMedia';
 import { frameStyle, type AvatarFrame } from '../lib/appearance';
 
@@ -59,13 +59,20 @@ export const Avatar: React.FC<AvatarProps> = ({
   frame,
 }) => {
   const [failed, setFailed] = useState(false);
-  const { url: resolvedSrc, isVideo } = useResolvedMedia(src);
+  const [triedFallback, setTriedFallback] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const { url: resolvedSrc, isVideo, poster, remoteFallback, savePoster } = useResolvedMedia(src, {
+    cacheOffline: true,
+  });
 
   useEffect(() => {
     setFailed(false);
+    setTriedFallback(false);
   }, [src, resolvedSrc]);
 
-  const showFallback = !resolvedSrc || failed;
+  const activeVideoSrc = triedFallback && remoteFallback ? remoteFallback : resolvedSrc;
+  const showFallback = (!activeVideoSrc && !poster) || (failed && !poster);
+  const showPosterOnly = Boolean(poster) && (failed || (!activeVideoSrc && !isVideo) || (!activeVideoSrc && isVideo));
   const shouldZoom =
     !isVideo && zoomGeneratedCircle && !!resolvedSrc && resolvedSrc.includes('/avatar_');
 
@@ -80,18 +87,48 @@ export const Avatar: React.FC<AvatarProps> = ({
           <span className="font-semibold tracking-wide select-none">
             {getInitials(name)}
           </span>
+        ) : showPosterOnly ? (
+          <img
+            src={poster}
+            alt={name}
+            style={frame ? frameStyle(frame) : undefined}
+            className="w-full h-full object-cover object-center"
+          />
         ) : isVideo ? (
           <video
-            key={resolvedSrc}
-            src={resolvedSrc}
+            ref={videoRef}
+            key={activeVideoSrc}
+            src={activeVideoSrc}
+            poster={poster || undefined}
             autoPlay
             muted
             loop
             playsInline
             preload="auto"
             disablePictureInPicture
-            style={frame ? frameStyle(frame) : undefined}
-            onError={() => setFailed(true)}
+            style={{
+              ...(frame ? frameStyle(frame) : {}),
+              transform:
+                frame && frame.zoom > 1
+                  ? `${frameStyle(frame).transform} translateZ(0)`
+                  : 'translateZ(0)',
+              willChange: 'transform',
+              backfaceVisibility: 'hidden',
+            }}
+            onLoadedData={(e) => {
+              savePoster(e.currentTarget);
+              e.currentTarget.play().catch(() => {});
+            }}
+            onCanPlay={(e) => {
+              e.currentTarget.play().catch(() => {});
+            }}
+            onError={() => {
+              if (!triedFallback && remoteFallback && remoteFallback !== resolvedSrc && navigator.onLine) {
+                setTriedFallback(true);
+              } else {
+                setFailed(true);
+              }
+            }}
             className="w-full h-full object-cover object-center"
           />
         ) : (
@@ -100,7 +137,13 @@ export const Avatar: React.FC<AvatarProps> = ({
             alt={name}
             referrerPolicy="no-referrer"
             style={frame ? frameStyle(frame) : undefined}
-            onError={() => setFailed(true)}
+            onError={() => {
+              if (!triedFallback && remoteFallback && remoteFallback !== resolvedSrc && navigator.onLine) {
+                setTriedFallback(true);
+              } else {
+                setFailed(true);
+              }
+            }}
             className={`w-full h-full object-cover object-center ${
               !frame && shouldZoom ? 'scale-[1.12]' : ''
             }`}

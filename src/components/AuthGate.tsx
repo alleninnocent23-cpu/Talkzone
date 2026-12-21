@@ -30,6 +30,7 @@ interface AuthGateProps {
   error: string | null;
   onSignIn: () => Promise<void> | void;
   onClearError?: () => void;
+  onShowWelcome?: () => void;
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({
@@ -37,6 +38,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   error,
   onSignIn,
   onClearError,
+  onShowWelcome,
 }) => {
   const [signingIn, setSigningIn] = useState(false);
   const [mode, setMode] = useState<'main' | 'email' | 'phone' | 'otp'>('main');
@@ -211,6 +213,15 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           <p className="text-[13.5px] text-zinc-400 mt-1.5 max-w-[280px] leading-relaxed">
             Real-time private chats, group communities, status updates, videos, and live calling.
           </p>
+          {onShowWelcome && (
+            <button
+              type="button"
+              onClick={onShowWelcome}
+              className="mt-3 text-[12.5px] font-medium text-[#4ade80] hover:text-[#86efac] transition-colors underline underline-offset-4 decoration-[#25d366]/40 hover:decoration-[#86efac]"
+            >
+              Replay welcome tour
+            </button>
+          )}
         </div>
 
         <div className="relative z-10 space-y-3">

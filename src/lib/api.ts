@@ -511,9 +511,10 @@ export const api = {
     await jsonOrThrow(res);
   },
   async viewStatus(id: number, reaction?: string | null): Promise<void> {
+    const payload = reaction === undefined ? {} : { reaction };
     const res = await authFetch(`/api/statuses/${id}/view`, {
       method: 'POST',
-      body: JSON.stringify({ reaction: reaction ?? null }),
+      body: JSON.stringify(payload),
     });
     await jsonOrThrow(res);
   },

@@ -1,12 +1,28 @@
 const ICON_URL = '/assets/chathub-logo.jpg';
 const BADGE_URL = '/assets/chathub-notif-badge.png';
+const OFFLINE_ASSETS_CACHE = 'chathub-brand-assets-v1';
 
-self.addEventListener('install', () => {
-  self.skipWaiting();
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches
+      .open(OFFLINE_ASSETS_CACHE)
+      .then((cache) => cache.addAll([ICON_URL, BADGE_URL]))
+      .catch(() => undefined)
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('fetch', (event) => {
+  const url = event.request.url;
+  if (event.request.method === 'GET' && (url.endsWith(ICON_URL) || url.endsWith(BADGE_URL))) {
+    event.respondWith(
+      caches.match(event.request).then((cached) => cached || fetch(event.request))
+    );
+  }
 });
 
 async function showNotificationWithFallback(title, options) {
@@ -94,7 +110,11 @@ self.addEventListener('push', (event) => {
         }
       }
 
-      const actions = isChat
+      const isCall =
+        typeof payload.tag === 'string' &&
+        (payload.tag.startsWith('chathub-call-') || payload.tag.startsWith('chathub-group-call-'));
+
+      const actions = isChat && !isCall
         ? [
             {
               action: 'reply',
@@ -107,7 +127,14 @@ self.addEventListener('push', (event) => {
               title: 'Mark read',
             },
           ]
-        : undefined;
+        : isCall
+          ? [
+              {
+                action: 'open',
+                title: 'Answer',
+              },
+            ]
+          : undefined;
 
       await showNotificationWithFallback(displayTitle, {
         body: displayBody,
@@ -115,6 +142,9 @@ self.addEventListener('push', (event) => {
         badge: BADGE_URL,
         tag: payload.tag,
         renotify: true,
+        silent: false,
+        requireInteraction: isCall,
+        vibrate: isCall ? [300, 150, 300, 150, 300] : [140, 80, 140],
         timestamp: Date.now(),
         actions,
         data: {
@@ -123,6 +153,7 @@ self.addEventListener('push', (event) => {
           lines,
           count,
           baseTitle,
+          isCall,
         },
       });
     })()
