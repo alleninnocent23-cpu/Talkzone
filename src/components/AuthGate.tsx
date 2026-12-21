@@ -193,7 +193,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
   return (
     <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center p-0 md:py-6">
-      <div className="relative w-full md:max-w-[412px] h-[100dvh] md:h-[852px] bg-[#0c0d0c] md:rounded-[48px] overflow-hidden shadow-[0_32px_90px_rgba(0,0,0,0.85)] border-0 md:border-[7px] md:border-[#1c1d1c] flex flex-col justify-between px-7 py-10">
+      <div className="relative w-full md:max-w-[412px] min-h-[100dvh] max-h-[100dvh] md:min-h-0 md:h-[852px] bg-[#0c0d0c] md:rounded-[48px] overflow-y-auto no-scrollbar shadow-[0_32px_90px_rgba(0,0,0,0.85)] border-0 md:border-[7px] md:border-[#1c1d1c] flex flex-col justify-between gap-5 px-6 py-7 sm:px-7 sm:py-9">
         <div
           className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-80 h-80 rounded-full opacity-25 blur-3xl"
           style={{ background: 'radial-gradient(circle, #22c55e 0%, transparent 70%)' }}
@@ -201,30 +201,30 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
         <div id="tz-recaptcha-container" />
 
-        <div className="relative z-10 flex flex-col items-center text-center pt-6">
+        <div className="relative z-10 flex flex-col items-center text-center pt-2 sm:pt-4">
           <img
             src={TALKZONE_LOGO_URL}
             alt="ChatHub logo"
-            className="w-24 h-24 rounded-[26px] object-cover bg-black shadow-[0_18px_48px_rgba(34,197,94,0.28)] border border-white/[0.1]"
+            className="w-20 h-20 sm:w-24 sm:h-24 rounded-[24px] object-cover bg-black shadow-[0_18px_48px_rgba(34,197,94,0.28)] border border-white/[0.1]"
           />
-          <h1 className="text-[34px] font-semibold tracking-[-0.03em] text-white mt-5">
+          <h1 className="text-[30px] sm:text-[34px] font-semibold tracking-[-0.03em] text-white mt-3.5 sm:mt-4">
             ChatHub
           </h1>
-          <p className="text-[13.5px] text-zinc-400 mt-1.5 max-w-[280px] leading-relaxed">
+          <p className="text-[13px] sm:text-[13.5px] text-zinc-400 mt-1 max-w-[280px] leading-relaxed">
             Real-time private chats, group communities, status updates, videos, and live calling.
           </p>
           {onShowWelcome && (
             <button
               type="button"
               onClick={onShowWelcome}
-              className="mt-3 text-[12.5px] font-medium text-[#4ade80] hover:text-[#86efac] transition-colors underline underline-offset-4 decoration-[#25d366]/40 hover:decoration-[#86efac]"
+              className="mt-2.5 text-[12.5px] font-medium text-[#4ade80] hover:text-[#86efac] transition-colors underline underline-offset-4 decoration-[#25d366]/40 hover:decoration-[#86efac]"
             >
               Replay welcome tour
             </button>
           )}
         </div>
 
-        <div className="relative z-10 space-y-3">
+        <div className="relative z-10 space-y-2.5 pb-1">
           {mode === 'main' && (
             <>
               <div className="rounded-[24px] bg-[#161716] border border-white/[0.06] p-4 space-y-2.5">

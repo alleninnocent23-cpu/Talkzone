@@ -20,7 +20,7 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { checkServerHealth, resolveApiUrl } from './endpoints';
+import { getApiBaseUrl, resolveApiUrl, resolveLiveServerBase } from './endpoints';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -68,24 +68,27 @@ function createMobileSessionId(): string {
 }
 
 async function signInWithGoogleNative(): Promise<UserCredential> {
+  const health = await resolveLiveServerBase();
+  const baseUrl = health.url || getApiBaseUrl();
   const sessionId = createMobileSessionId();
-  const handoffPageUrl = resolveApiUrl(`/?mobileAuth=${encodeURIComponent(sessionId)}`);
+  const handoffPageUrl = baseUrl
+    ? `${baseUrl}/?mobileAuth=${encodeURIComponent(sessionId)}`
+    : resolveApiUrl(`/?mobileAuth=${encodeURIComponent(sessionId)}`);
+
   if (!/^https?:\/\//i.test(handoffPageUrl)) {
     throw new Error(
       'Mobile Google sign-in requires a configured HTTPS server URL. Set your live server URL below.'
     );
   }
 
-  // Verify the backend server & web handoff page are actually live before opening Chrome Custom Tabs
-  const health = await checkServerHealth();
   if (!health.ok) {
     if (health.status === 404) {
       throw new Error(
-        'ChatHub server URL returned 404 (not published yet). Publish your app to make it live, or enter your live server URL below.'
+        'ChatHub server URL returned 404 (not published yet). Publish your app first, or enter your live server URL below.'
       );
     }
     throw new Error(
-      'Cannot reach the ChatHub server right now. Make sure the app is published or update your server URL below.'
+      'Cannot reach the ChatHub server right now. Check your internet connection, publish your app, or update your server URL below.'
     );
   }
 
@@ -107,10 +110,12 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
     if (err instanceof Error && err.message.includes('404')) {
       throw err;
     }
-    // Non-404 pre-flight issues (e.g. redirect/auth header) still allow Custom Tabs attempt
+    // Non-404 pre-flight issues still allow Custom Tabs / default browser attempt
   }
 
-  const pollUrl = resolveApiUrl(`/api/auth/mobile-session/${encodeURIComponent(sessionId)}`);
+  const pollUrl = `${(baseUrl || getApiBaseUrl()).replace(/\/+$/, '')}/api/auth/mobile-session/${encodeURIComponent(
+    sessionId
+  )}`;
 
   return new Promise<UserCredential>((resolve, reject) => {
     let settled = false;

@@ -1,10 +1,31 @@
 // Resolves API and WebSocket URLs for both the web app and the Capacitor Android APK.
 // In the browser, requests use the current origin.
-// In an Android APK build, VITE_API_BASE_URL provides the default server URL,
-// and users can override it at runtime if they publish to a different live URL.
+// In an Android APK build, VITE_API_BASE_URL or the live ChatHub Cloud Run URL provides
+// the default server URL, and users can override it at runtime if needed.
 
 const SERVER_URL_STORAGE_KEY = 'chathub_server_url';
-const buildTimeBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const LEGACY_BROKEN_HOST = 'chathubl.ai.studio';
+export const DEFAULT_LIVE_SERVER_URL =
+  'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app';
+const FALLBACK_SERVER_URLS = [
+  DEFAULT_LIVE_SERVER_URL,
+  'https://ais-dev-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app',
+];
+
+const rawBuildBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const buildTimeBase =
+  rawBuildBase && !rawBuildBase.includes(LEGACY_BROKEN_HOST) ? rawBuildBase : '';
+
+function isNativeAppOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const origin = window.location?.origin || '';
+  return (
+    origin.startsWith('capacitor://') ||
+    origin === 'https://localhost' ||
+    origin === 'http://localhost' ||
+    origin === 'file://'
+  );
+}
 
 function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -12,6 +33,7 @@ function normalizeServerUrl(raw: string): string {
   if (!/^https?:\/\//i.test(trimmed)) return '';
   try {
     const parsed = new URL(trimmed);
+    if (parsed.hostname === LEGACY_BROKEN_HOST) return '';
     return parsed.origin + parsed.pathname.replace(/\/+$/, '');
   } catch {
     return '';
@@ -19,7 +41,9 @@ function normalizeServerUrl(raw: string): string {
 }
 
 export function getDefaultApiBaseUrl(): string {
-  return buildTimeBase;
+  if (buildTimeBase) return buildTimeBase;
+  if (isNativeAppOrigin()) return DEFAULT_LIVE_SERVER_URL;
+  return '';
 }
 
 export function getApiBaseUrl(): string {
@@ -28,11 +52,13 @@ export function getApiBaseUrl(): string {
     if (stored) {
       const normalized = normalizeServerUrl(stored);
       if (normalized) return normalized;
+      // Clear stale broken host automatically
+      localStorage.removeItem(SERVER_URL_STORAGE_KEY);
     }
   } catch {
     // ignore storage access issues
   }
-  return buildTimeBase;
+  return getDefaultApiBaseUrl();
 }
 
 export function setCustomApiBaseUrl(rawUrl: string): string {
@@ -125,4 +151,30 @@ export async function checkServerHealth(overrideBaseUrl?: string): Promise<{
   } finally {
     window.clearTimeout(timer);
   }
+}
+
+export async function resolveLiveServerBase(): Promise<{
+  ok: boolean;
+  status: number;
+  url: string;
+}> {
+  const candidates = Array.from(
+    new Set([getApiBaseUrl(), buildTimeBase, ...FALLBACK_SERVER_URLS].filter(Boolean))
+  );
+  let lastResult = { ok: false, status: 0, url: candidates[0] || '' };
+  for (const candidate of candidates) {
+    const result = await checkServerHealth(candidate);
+    if (result.ok) {
+      if (result.url && result.url !== getApiBaseUrl()) {
+        try {
+          localStorage.setItem(SERVER_URL_STORAGE_KEY, result.url);
+        } catch {
+          // ignore
+        }
+      }
+      return result;
+    }
+    lastResult = result;
+  }
+  return lastResult;
 }

@@ -1,3 +1,5 @@
+import { DEFAULT_LIVE_SERVER_URL, getApiBaseUrl } from './endpoints';
+
 export interface ParsedCallLink {
   conversationId: number;
   isVideo: boolean;
@@ -9,10 +11,14 @@ export function buildCallLink(
   isVideo: boolean,
   name: string
 ): string {
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : 'https://chathubl.ai.studio';
+  const configured = getApiBaseUrl();
+  const winOrigin =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  const isLocalShell =
+    !winOrigin ||
+    winOrigin.startsWith('capacitor://') ||
+    /^https?:\/\/localhost(?::\d+)?$/i.test(winOrigin);
+  const origin = configured || (!isLocalShell ? winOrigin : DEFAULT_LIVE_SERVER_URL);
   const params = new URLSearchParams({
     joinCall: String(conversationId),
     mode: isVideo ? 'video' : 'voice',
