@@ -84,11 +84,11 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
   if (!health.ok) {
     if (health.status === 404) {
       throw new Error(
-        'ChatHub server URL returned 404 (not published yet). Publish your app first, or enter your live server URL below.'
+        `ChatHub server (${baseUrl || 'configured URL'}) returned 404 because the app has not been published yet. Click Publish/Share in AI Studio first, or set another live server URL below.`
       );
     }
     throw new Error(
-      'Cannot reach the ChatHub server right now. Check your internet connection, publish your app, or update your server URL below.'
+      `Cannot reach the ChatHub server (${baseUrl || 'no URL'}) right now. Make sure the app is published and you have internet access, or update your server URL below.`
     );
   }
 

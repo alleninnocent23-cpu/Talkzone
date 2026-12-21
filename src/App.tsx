@@ -20,6 +20,7 @@ import {
 import {
   checkServerHealth,
   getApiBaseUrl,
+  resolveLiveServerBase,
   setCustomApiBaseUrl,
 } from './lib/endpoints';
 import { api, fileToDataUrl } from './lib/api';
@@ -619,6 +620,9 @@ export default function App() {
           break;
         } catch (err) {
           lastErr = err;
+          if (attempt === 0) {
+            await resolveLiveServerBase().catch(() => null);
+          }
         }
       }
       if (!loaded && !hasCachedProfile && navigator.onLine) {
@@ -1186,6 +1190,7 @@ export default function App() {
     setAuthError(null);
     setDataLoading(true);
     try {
+      await resolveLiveServerBase().catch(() => null);
       const profile = await api.getMe();
       setMe(profile);
       setPinUnlocked(!profile.hasAppLock);

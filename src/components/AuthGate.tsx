@@ -270,7 +270,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                         type="url"
                         value={serverUrlInput}
                         onChange={(e) => setServerUrlInput(e.target.value)}
-                        placeholder="https://your-live-chathub-url.run.app"
+                        placeholder="https://chathubapp.ai.studio"
                         className="w-full h-9 px-3 rounded-xl bg-black/40 border border-white/[0.14] text-[12px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
                       />
                       <button

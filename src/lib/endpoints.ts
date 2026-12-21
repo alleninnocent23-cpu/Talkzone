@@ -5,11 +5,10 @@
 
 const SERVER_URL_STORAGE_KEY = 'chathub_server_url';
 const LEGACY_BROKEN_HOST = 'chathubl.ai.studio';
-export const DEFAULT_LIVE_SERVER_URL =
-  'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app';
+export const DEFAULT_LIVE_SERVER_URL = 'https://chathubapp.ai.studio';
 const FALLBACK_SERVER_URLS = [
   DEFAULT_LIVE_SERVER_URL,
-  'https://ais-dev-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app',
+  'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app',
 ];
 
 const rawBuildBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -130,7 +129,7 @@ export async function checkServerHealth(overrideBaseUrl?: string): Promise<{
     return { ok: false, status: 0, url: '' };
   }
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 5000);
+  const timer = window.setTimeout(() => controller.abort(), 10000);
   try {
     const res = await fetch(`${base}/api/health`, {
       method: 'GET',
@@ -161,7 +160,7 @@ export async function resolveLiveServerBase(): Promise<{
   const candidates = Array.from(
     new Set([getApiBaseUrl(), buildTimeBase, ...FALLBACK_SERVER_URLS].filter(Boolean))
   );
-  let lastResult = { ok: false, status: 0, url: candidates[0] || '' };
+  let bestError = { ok: false, status: 0, url: candidates[0] || '' };
   for (const candidate of candidates) {
     const result = await checkServerHealth(candidate);
     if (result.ok) {
@@ -174,7 +173,9 @@ export async function resolveLiveServerBase(): Promise<{
       }
       return result;
     }
-    lastResult = result;
+    if (result.status > 0 || bestError.status === 0) {
+      bestError = result;
+    }
   }
-  return lastResult;
+  return bestError;
 }
