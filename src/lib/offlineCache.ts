@@ -25,9 +25,9 @@ export interface OfflineSnapshot {
   updatedAt?: number;
 }
 
-const SNAPSHOT_PREFIX = 'chathub_offline_v1:';
-const MSGS_PREFIX = 'chathub_msgs_v1:';
-const PENDING_CLEARS_KEY = 'chathub_pending_clears_v1';
+const SNAPSHOT_PREFIX = 'vibechat_offline_v1:';
+const MSGS_PREFIX = 'vibechat_msgs_v1:';
+const PENDING_CLEARS_KEY = 'vibechat_pending_clears_v1';
 const MAX_CACHED_MESSAGES_PER_CHAT = 250;
 
 export function filterActiveStatuses(list?: StatusItem[]): StatusItem[] {

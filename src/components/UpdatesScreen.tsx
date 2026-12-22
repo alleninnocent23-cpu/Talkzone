@@ -26,14 +26,14 @@ import {
   getDeviceMedia,
   isLocalMediaRef,
   pruneExpiredDeviceMedia,
-  registerRemoteLocalMediaAlias,
+  saveDeviceMedia,
 } from '../lib/deviceMedia';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
 import { StatusEditorModal } from './StatusEditorModal';
 import { StatusViewerModal } from './StatusViewerModal';
 
-const HIDDEN_STATUSES_KEY = 'chathub_hidden_status_ids_v1';
+const HIDDEN_STATUSES_KEY = 'vibechat_hidden_status_ids_v1';
 
 function loadHiddenStatusIds(): number[] {
   try {
@@ -109,64 +109,61 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
   const visibleStatuses = statuses.filter((s) => !hiddenIds.includes(s.id));
   const hiddenCount = statuses.length - visibleStatuses.length;
 
-  // Automatically sync any older status posted by me that still uses local:<id>
-  // so anyone else can view it from any phone or browser.
+  // Automatically prefetch incoming active status photos/videos to the receiver's phone
+  // (never stored permanently online) and keep own local:* statuses available via 24h relay.
   useEffect(() => {
     if (!navigator.onLine) return;
-    const mineLocal = statuses.filter(
-      (s) =>
-        s.userId === me.id &&
-        s.id > 0 &&
-        !syncingIdsRef.current.has(s.id) &&
-        parseStatusSlides(s).some((sl) => Boolean(sl.mediaUrl && isLocalMediaRef(sl.mediaUrl)))
-    );
-    if (mineLocal.length === 0) return;
-
-    for (const st of mineLocal) {
+    for (const st of statuses) {
+      if (st.id <= 0 || syncingIdsRef.current.has(st.id)) continue;
+      const slides = parseStatusSlides(st);
+      const hasLocalSlide = slides.some((sl) => Boolean(sl.mediaUrl && isLocalMediaRef(sl.mediaUrl)));
+      if (!hasLocalSlide) continue;
       syncingIdsRef.current.add(st.id);
+
       (async () => {
         try {
-          const slides = parseStatusSlides(st);
           const expiresAtMs = new Date(st.expiresAt).getTime();
           if (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()) {
             await cleanupLocalStatusMedia([st.mediaUrl, ...slides.map((sl) => sl.mediaUrl)]);
             return;
           }
-          let changed = false;
-          const updatedSlides = [];
           for (const sl of slides) {
-            if (sl.mediaUrl && isLocalMediaRef(sl.mediaUrl)) {
-              const mediaId = extractLocalMediaId(sl.mediaUrl);
-              const rec = await getDeviceMedia(mediaId);
-              if (rec) {
-                const uploaded = await api.uploadFile(
-                  rec.blob,
-                  rec.fileName || `status-${sl.type}`,
-                  rec.mime || sl.mime || (sl.type === 'video' ? 'video/mp4' : 'image/jpeg')
-                );
-                registerRemoteLocalMediaAlias(
-                  uploaded.url,
+            if (!sl.mediaUrl || !isLocalMediaRef(sl.mediaUrl)) continue;
+            const mediaId = extractLocalMediaId(sl.mediaUrl);
+            const localRec = await getDeviceMedia(mediaId);
+            if (st.userId === me.id) {
+              // Ensure own status media is pushed to temporary 24h relay if missing after update
+              if (localRec) {
+                await api
+                  .uploadStatusRelay(
+                    mediaId,
+                    localRec.blob,
+                    localRec.fileName || `status-${sl.type}`,
+                    localRec.mime || sl.mime || (sl.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+                    Number.isFinite(expiresAtMs) ? expiresAtMs : Date.now() + 24 * 60 * 60 * 1000
+                  )
+                  .catch(() => {});
+              }
+            } else if (!localRec) {
+              // Receiver phone: prefetch & save status media directly to device storage
+              try {
+                const fetched = await api.fetchStatusRelayMedia(mediaId);
+                await saveDeviceMedia(
                   mediaId,
-                  sl.type === 'video',
-                  Number.isFinite(expiresAtMs) ? expiresAtMs : undefined
+                  fetched.blob,
+                  fetched.mime || sl.mime || (sl.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+                  fetched.fileName || 'vibechat-status',
+                  {
+                    expiresAt: Number.isFinite(expiresAtMs)
+                      ? expiresAtMs
+                      : Date.now() + 24 * 60 * 60 * 1000,
+                  }
                 );
-                updatedSlides.push({
-                  ...sl,
-                  mediaUrl: uploaded.url,
-                  mime: uploaded.mime || rec.mime || sl.mime || null,
-                });
-                changed = true;
-                continue;
+              } catch {
+                // will retry when viewer opens or comes back online
+                syncingIdsRef.current.delete(st.id);
               }
             }
-            updatedSlides.push(sl);
-          }
-          if (changed) {
-            await api.updateStatusMedia(st.id, {
-              content: serializeStatusSlides(updatedSlides),
-              mediaUrl: updatedSlides[0]?.mediaUrl ?? null,
-            });
-            onRefresh();
           }
         } catch {
           syncingIdsRef.current.delete(st.id);

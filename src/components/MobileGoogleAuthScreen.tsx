@@ -32,7 +32,7 @@ declare global {
   }
 }
 
-const PENDING_SESSION_KEY = 'chathub_pending_mobile_auth';
+const PENDING_SESSION_KEY = 'vibechat_pending_mobile_auth';
 
 function isLikelyNonChromeMobileBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -60,10 +60,10 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
       }
     })();
 
-  const deepLinkUrl = `com.chathub.app://auth?session=${encodeURIComponent(effectiveSessionId)}`;
+  const deepLinkUrl = `com.vibechat.app://auth?session=${encodeURIComponent(effectiveSessionId)}`;
   const intentFallbackUrl = `intent://auth?session=${encodeURIComponent(
     effectiveSessionId
-  )}#Intent;scheme=com.chathub.app;package=com.chathub.app;end`;
+  )}#Intent;scheme=com.vibechat.app;package=com.vibechat.app;end`;
 
   const returnToApp = () => {
     try {
@@ -83,7 +83,7 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
         try {
           window.location.href = intentFallbackUrl;
         } catch {
-          // user can still tap Return to ChatHub
+          // user can still tap Return to VibeChat
         }
       }, 450);
     }
@@ -129,7 +129,7 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
   useEffect(() => {
     if (!GOOGLE_OAUTH_CLIENT_ID || !effectiveSessionId || status === 'done') return;
     let cancelled = false;
-    const scriptId = 'chathub-gsi-client';
+    const scriptId = 'vibechat-gsi-client';
 
     const initGsi = () => {
       if (cancelled || !gsiRef.current || !window.google?.accounts?.id) return;
@@ -230,15 +230,15 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
       <div className="w-full max-w-sm rounded-[32px] bg-[#161716] border border-white/[0.08] p-7 text-center shadow-2xl space-y-5">
         <img
           src={TALKZONE_LOGO_URL}
-          alt="ChatHub logo"
+          alt="VibeChat logo"
           className="w-20 h-20 rounded-[22px] object-cover mx-auto border border-white/[0.1]"
         />
         <div>
-          <h1 className="text-[24px] font-semibold tracking-tight">ChatHub</h1>
+          <h1 className="text-[24px] font-semibold tracking-tight">VibeChat</h1>
           <p className="text-[13.5px] text-zinc-400 mt-1">
             {status === 'done'
-              ? 'Signed in! Returning you to the ChatHub app…'
-              : 'Sign in with Google using any browser to continue in ChatHub.'}
+              ? 'Signed in! Returning you to the VibeChat app…'
+              : 'Sign in with Google using any browser to continue in VibeChat.'}
           </p>
         </div>
 
@@ -261,10 +261,10 @@ export const MobileGoogleAuthScreen: React.FC<MobileGoogleAuthScreenProps> = ({ 
               }}
               className="w-full h-12 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[14.5px] flex items-center justify-center gap-2 transition-colors"
             >
-              Return to ChatHub
+              Return to VibeChat
             </a>
             <p className="text-[11.5px] text-zinc-500">
-              If your browser stays open, tap Return to ChatHub or switch back to the app — sign-in completes automatically.
+              If your browser stays open, tap Return to VibeChat or switch back to the app — sign-in completes automatically.
             </p>
           </div>
         ) : (

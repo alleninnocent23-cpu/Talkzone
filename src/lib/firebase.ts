@@ -24,8 +24,8 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import { getApiBaseUrl, resolveApiUrl, resolveLiveServerBase } from './endpoints';
 
 const ACCOUNT_SLOTS = ['default', 'slot_2', 'slot_3', 'slot_4'] as const;
-const ACTIVE_SLOT_KEY = 'chathub_active_account_slot_v1';
-const SAVED_ACCOUNTS_KEY = 'chathub_saved_accounts_v1';
+const ACTIVE_SLOT_KEY = 'vibechat_active_account_slot_v1';
+const SAVED_ACCOUNTS_KEY = 'vibechat_saved_accounts_v1';
 
 export interface SavedAccountEntry {
   slotId: string;
@@ -213,11 +213,11 @@ async function signInWithGoogleNative(targetAuth: Auth = getActiveAuth()): Promi
   if (!health.ok) {
     if (health.status === 404) {
       throw new Error(
-        `ChatHub server (${baseUrl || 'configured URL'}) returned 404 because the app has not been published yet. Click Publish/Share in AI Studio first, or set another live server URL below.`
+        `VibeChat server (${baseUrl || 'configured URL'}) returned 404 because the app has not been published yet. Click Publish/Share in AI Studio first, or set another live server URL below.`
       );
     }
     throw new Error(
-      `Cannot reach the ChatHub server (${baseUrl || 'no URL'}) right now. Make sure the app is published and you have internet access, or update your server URL below.`
+      `Cannot reach the VibeChat server (${baseUrl || 'no URL'}) right now. Make sure the app is published and you have internet access, or update your server URL below.`
     );
   }
 
@@ -232,7 +232,7 @@ async function signInWithGoogleNative(targetAuth: Auth = getActiveAuth()): Promi
     window.clearTimeout(timer);
     if (pageCheck.status === 404) {
       throw new Error(
-        'ChatHub sign-in page returned 404 (not published yet). Publish your app or enter your live server URL below.'
+        'VibeChat sign-in page returned 404 (not published yet). Publish your app or enter your live server URL below.'
       );
     }
   } catch (err) {
@@ -311,7 +311,7 @@ async function signInWithGoogleNative(targetAuth: Auth = getActiveAuth()): Promi
 
     CapApp.addListener('appUrlOpen', async (event) => {
       if (settled) return;
-      if (event.url && event.url.startsWith('com.chathub.app://auth')) {
+      if (event.url && event.url.startsWith('com.vibechat.app://auth')) {
         await checkSession();
       }
     })
@@ -415,7 +415,7 @@ export async function completeMobileGoogleHandoff(
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Could not hand off Google sign-in to ChatHub app.');
+    throw new Error(data.error || 'Could not hand off Google sign-in to VibeChat app.');
   }
 }
 
@@ -438,7 +438,7 @@ export async function completeMobileGoogleIdTokenHandoff(
   });
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || 'Could not hand off Google sign-in to ChatHub app.');
+    throw new Error(data.error || 'Could not hand off Google sign-in to VibeChat app.');
   }
 }
 
@@ -472,7 +472,7 @@ export async function signInSlotWithGoogle(slotId: string): Promise<UserCredenti
       slotId,
       uid: res.user.uid,
       email: res.user.email || '',
-      displayName: res.user.displayName || res.user.email?.split('@')[0] || 'ChatHub User',
+      displayName: res.user.displayName || res.user.email?.split('@')[0] || 'VibeChat User',
       avatarUrl: res.user.photoURL || null,
     });
     await switchToAccountSlot(slotId);
@@ -491,7 +491,7 @@ export async function signInSlotWithEmail(
     slotId,
     uid: res.user.uid,
     email: res.user.email || email.trim(),
-    displayName: res.user.displayName || email.split('@')[0] || 'ChatHub User',
+    displayName: res.user.displayName || email.split('@')[0] || 'VibeChat User',
     avatarUrl: res.user.photoURL || null,
   });
   await switchToAccountSlot(slotId);
@@ -514,7 +514,7 @@ export async function registerSlotWithEmail(
     slotId,
     uid: res.user.uid,
     email: res.user.email || email.trim(),
-    displayName: cleanName || email.split('@')[0] || 'ChatHub User',
+    displayName: cleanName || email.split('@')[0] || 'VibeChat User',
     avatarUrl: res.user.photoURL || null,
   });
   await switchToAccountSlot(slotId);

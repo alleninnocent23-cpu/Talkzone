@@ -29,11 +29,11 @@ export function parseInvitePayload(raw: string): { type: 'user' | 'group'; value
     // not a full URL, try custom formats below
   }
 
-  if (text.startsWith('chathub:join:')) {
-    return { type: 'group', value: text.slice('chathub:join:'.length).trim() };
+  if (text.startsWith('vibechat:join:')) {
+    return { type: 'group', value: text.slice('vibechat:join:'.length).trim() };
   }
-  if (text.startsWith('chathub:user:')) {
-    return { type: 'user', value: text.slice('chathub:user:'.length).trim() };
+  if (text.startsWith('vibechat:user:')) {
+    return { type: 'user', value: text.slice('vibechat:user:'.length).trim() };
   }
   if (text.startsWith('@')) {
     return { type: 'user', value: text.slice(1).trim() };
@@ -178,7 +178,7 @@ export const QrInviteModal: React.FC<QrInviteModalProps> = ({
       }
       const parsed = parseInvitePayload(code.data);
       if (!parsed) {
-        onNotify('QR code is not a valid ChatHub invite');
+        onNotify('QR code is not a valid VibeChat invite');
         return;
       }
       onScannedPayload(parsed);

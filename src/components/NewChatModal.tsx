@@ -108,8 +108,8 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   const appUrl = typeof window !== 'undefined' ? window.location.origin : '';
   const buildInviteMessage = (target?: string) =>
     target
-      ? `Hey ${target}, join me on ChatHub so we can chat and call in real time: ${appUrl}`
-      : `Join me on ChatHub so we can chat and call in real time: ${appUrl}`;
+      ? `Hey ${target}, join me on VibeChat so we can chat and call in real time: ${appUrl}`
+      : `Join me on VibeChat so we can chat and call in real time: ${appUrl}`;
 
   const addInvitedRecord = (label: string, contact: string) => {
     const cleanContact = contact.trim();
@@ -145,11 +145,11 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
       try {
         await navigator.share({
-          title: 'Join me on ChatHub',
+          title: 'Join me on VibeChat',
           text: msg,
           url: appUrl,
         });
-        onNotify('Invite sent', `Invited ${label || contact} to ChatHub.`);
+        onNotify('Invite sent', `Invited ${label || contact} to VibeChat.`);
         return;
       } catch {
         // User cancelled or share unsupported — fall through to clipboard copy
@@ -171,7 +171,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
     setLoading(true);
     try {
-      // Check if they are already registered on ChatHub
+      // Check if they are already registered on VibeChat
       const matches = await api.searchUsers(contactVal);
       if (matches.length > 0) {
         const match = matches[0];
@@ -186,7 +186,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       setLoading(false);
     }
 
-    // Person is not on ChatHub yet -> add to invited contacts & offer invite
+    // Person is not on VibeChat yet -> add to invited contacts & offer invite
     await handleInvitePerson(labelVal, contactVal);
     setNewContactName('');
     setNewContactValue('');
@@ -407,11 +407,11 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                   <div>
                     <p className="text-[13.5px] font-semibold text-white">
                       {trimmedQuery
-                        ? `${trimmedQuery} isn't on ChatHub yet`
+                        ? `${trimmedQuery} isn't on VibeChat yet`
                         : 'No other accounts found yet'}
                     </p>
                     <p className="text-[12px] text-zinc-400 mt-0.5 leading-snug">
-                      Send an invite link so they can join ChatHub and message you in real time.
+                      Send an invite link so they can join VibeChat and message you in real time.
                     </p>
                   </div>
 
@@ -441,7 +441,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                     {isEmail && (
                       <a
                         href={`mailto:${encodeURIComponent(trimmedQuery)}?subject=${encodeURIComponent(
-                          'Join me on ChatHub'
+                          'Join me on VibeChat'
                         )}&body=${encodeURIComponent(buildInviteMessage())}`}
                         onClick={() => addInvitedRecord(trimmedQuery, trimmedQuery)}
                         className="h-9 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-white text-[12.5px] font-medium flex items-center gap-1.5"
@@ -627,7 +627,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         {mode === 'join' && (
           <form onSubmit={handleJoinInvite} className="space-y-3">
             <p className="text-[12.5px] text-zinc-400">
-              Paste a ChatHub invite code or link to join a group or channel.
+              Paste a VibeChat invite code or link to join a group or channel.
             </p>
             <input
               type="text"

@@ -139,13 +139,46 @@ export const api = {
     const blob = await res.blob();
     const mime = res.headers.get('Content-Type') || blob.type || 'application/octet-stream';
     const rawName = res.headers.get('X-File-Name');
-    const fileName = rawName ? decodeURIComponent(rawName) : 'chathub-media';
+    const fileName = rawName ? decodeURIComponent(rawName) : 'vibechat-media';
     return { blob, mime, fileName };
   },
   async ackRelayMedia(mediaId: string): Promise<void> {
     await authFetch(`/api/media/relay/${encodeURIComponent(mediaId)}/ack`, {
       method: 'POST',
     });
+  },
+  async uploadStatusRelay(
+    mediaId: string,
+    blob: Blob,
+    fileName: string,
+    mime: string,
+    expiresAt: number
+  ): Promise<{ mediaUrl: string; mime: string; fileName: string; size: number }> {
+    const resolvedMime = (mime || blob.type || 'application/octet-stream').split(';')[0].trim();
+    const res = await authFetch('/api/statuses/relay', {
+      method: 'POST',
+      headers: {
+        'Content-Type': resolvedMime || 'application/octet-stream',
+        'X-Media-Id': mediaId,
+        'X-File-Name': encodeURIComponent((fileName || 'status-media').slice(0, 120)),
+        'X-Expires-At': String(Math.floor(expiresAt)),
+      },
+      body: blob,
+    });
+    return jsonOrThrow(res);
+  },
+  async fetchStatusRelayMedia(
+    mediaId: string
+  ): Promise<{ blob: Blob; mime: string; fileName: string }> {
+    const res = await authFetch(`/api/statuses/relay/${encodeURIComponent(mediaId)}`);
+    if (!res.ok) {
+      throw new Error('Status media expired or unavailable');
+    }
+    const blob = await res.blob();
+    const mime = res.headers.get('Content-Type') || blob.type || 'application/octet-stream';
+    const rawName = res.headers.get('X-File-Name');
+    const fileName = rawName ? decodeURIComponent(rawName) : 'vibechat-status';
+    return { blob, mime, fileName };
   },
   async getConversations(): Promise<ConversationSummary[]> {
     const res = await authFetch('/api/conversations');

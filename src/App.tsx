@@ -39,14 +39,23 @@ import {
 import {
   decryptDirectText,
   getOrCreateIdentityKeyPair,
+  hydrateCryptoStore,
   isE2eeMetadata,
 } from './lib/crypto';
 import {
+  deleteDeviceMediaBatch,
   extractLocalMediaId,
   getDeviceMedia,
   isLocalMediaRef,
   pruneExpiredDeviceMedia,
+  saveDeviceMedia,
 } from './lib/deviceMedia';
+import {
+  checkForAppUpdate,
+  registerOfflineServiceWorker,
+  type UpdateCheckResult,
+} from './lib/appUpdate';
+import { AppUpdateModal } from './components/AppUpdateModal';
 import {
   clearConversationNotification,
   initOutsideNotifications,
@@ -55,6 +64,7 @@ import {
   sendOutsideNotification,
   unregisterBackgroundPush,
 } from './lib/notifications';
+import { hydrateReminders, popDueReminders } from './lib/reminders';
 import {
   addPendingClearChat,
   appendCachedMessage,
@@ -264,6 +274,9 @@ export default function App() {
   );
   const [profileFrame, setProfileFrame] = useState<AvatarFrame>(() => loadAvatarFrame());
   const [appBg, setAppBg] = useState<CustomBackgroundConfig | null>(() => loadAppBackground());
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const dismissedUpdateBuildRef = useRef<string | null>(null);
+  const prefetchedMediaIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     applyPersonalization(loadPersonalization(), frameRef.current);
@@ -388,6 +401,32 @@ export default function App() {
   }, []);
 
   const notifySimple = useCallback((msg: string) => showToast(msg, ''), [showToast]);
+
+  // Message reminders background scheduler (works offline & across chats)
+  useEffect(() => {
+    if (!me?.id || me.id <= 0) return;
+    let cancelled = false;
+    const checkDue = () => {
+      if (cancelled) return;
+      const due = popDueReminders();
+      for (const rem of due) {
+        showToast(`Reminder · ${rem.conversationName}`, rem.snippet);
+        if (pushEnabledRef.current) {
+          void sendOutsideNotification({
+            conversationId: rem.conversationId,
+            title: `Reminder · ${rem.conversationName}`,
+            body: rem.snippet,
+          });
+        }
+      }
+    };
+    void hydrateReminders().then(() => checkDue());
+    const id = window.setInterval(checkDue, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [me?.id, showToast]);
 
   const openChatGuarded = useCallback(
     (convId: number) => {
@@ -618,6 +657,77 @@ export default function App() {
     };
   }, []);
 
+  // Register offline-first Service Worker unconditionally and check for in-app updates
+  const runUpdateCheck = useCallback(async (manual = false) => {
+    const result = await checkForAppUpdate();
+    if (result.updateAvailable) {
+      if (manual || dismissedUpdateBuildRef.current !== result.latestBuildId) {
+        setAvailableUpdate(result);
+      }
+      return true;
+    }
+    if (manual) {
+      notifySimple(`VibeChat is up to date (v${result.currentVersion})`);
+    }
+    return false;
+  }, [notifySimple]);
+
+  useEffect(() => {
+    void registerOfflineServiceWorker();
+    const initialTimer = window.setTimeout(() => {
+      void runUpdateCheck(false);
+    }, 1800);
+    const onOnline = () => void runUpdateCheck(false);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void runUpdateCheck(false);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisible);
+    const interval = window.setInterval(() => {
+      if (navigator.onLine) void runUpdateCheck(false);
+    }, 5 * 60 * 1000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.clearInterval(interval);
+    };
+  }, [runUpdateCheck]);
+
+  // Helper: auto-download & permanently save incoming chat images/videos/voice notes to receiver's phone
+  const prefetchIncomingLocalMedia = useCallback((msgs: ChatMessage[]) => {
+    if (!navigator.onLine || msgs.length === 0) return;
+    for (const msg of msgs) {
+      if (msg.isDeletedEveryone) continue;
+      const url = msg.mediaUrl;
+      if (!url || !isLocalMediaRef(url)) continue;
+      const mediaId = extractLocalMediaId(url);
+      if (!mediaId || prefetchedMediaIdsRef.current.has(mediaId)) continue;
+      prefetchedMediaIdsRef.current.add(mediaId);
+      (async () => {
+        try {
+          const existing = await getDeviceMedia(mediaId);
+          if (existing) return;
+          const fetched = await api.fetchRelayMedia(mediaId);
+          await saveDeviceMedia(
+            mediaId,
+            fetched.blob,
+            fetched.mime || msg.mediaMime || 'application/octet-stream',
+            fetched.fileName || msg.mediaName || 'vibechat-media'
+          );
+          const verified = await getDeviceMedia(mediaId);
+          if (verified) {
+            api.ackRelayMedia(mediaId).catch(() => {});
+          }
+        } catch {
+          prefetchedMediaIdsRef.current.delete(mediaId);
+        }
+      })();
+    }
+  }, []);
+
   // Auto-prune expired 24-hour statuses from phone memory & offline snapshot
   useEffect(() => {
     const sweep = () => {
@@ -693,6 +803,9 @@ export default function App() {
         return;
       }
 
+      // 0. Hydrate permanent device E2EE keyring & unlimited plaintext cache BEFORE loading chats or syncing keys
+      await hydrateCryptoStore(user.uid);
+
       // 1. Hydrate immediately from device cache (localStorage + IndexedDB fallback) so account & messages load offline
       let cached = loadOfflineSnapshot(user.uid);
       if (!cached?.me) {
@@ -720,9 +833,9 @@ export default function App() {
           username: null,
           phone: user.phoneNumber || null,
           displayName:
-            user.displayName || user.email?.split('@')[0] || user.phoneNumber || 'ChatHub User',
+            user.displayName || user.email?.split('@')[0] || user.phoneNumber || 'VibeChat User',
           avatarUrl: user.photoURL || null,
-          bio: 'Hey there! I am using ChatHub.',
+          bio: 'Hey there! I am using VibeChat.',
           privacyLastSeen: 'everyone',
           privacyPhoto: 'everyone',
           privacyAbout: 'everyone',
@@ -777,10 +890,10 @@ export default function App() {
             setShowLanguageSetup({ firstSetup: true });
           }
 
-          // Sync local Web Crypto public identity key once per session
+          // Sync local Web Crypto public identity key once per session (after keyring hydration)
           if (!keySyncedRef.current) {
             keySyncedRef.current = true;
-            const kp = await getOrCreateIdentityKeyPair();
+            const kp = await getOrCreateIdentityKeyPair(user.uid);
             if (kp) {
               const jwkStr = JSON.stringify(kp.publicKeyJwk);
               if (profile.publicKeyJwk !== jwkStr) {
@@ -801,7 +914,7 @@ export default function App() {
         setAuthError(
           lastErr instanceof Error
             ? lastErr.message
-            : 'Could not reach ChatHub server. Check your connection and retry.'
+            : 'Could not reach VibeChat server. Check your connection and retry.'
         );
       }
       setDataLoading(false);
@@ -864,6 +977,7 @@ export default function App() {
         if (!alive) return;
         setActiveMessages(msgs);
         if (uid) saveCachedMessages(uid, activeChatId, msgs);
+        prefetchIncomingLocalMedia(msgs);
         setHasMoreMessages(msgs.length >= 80);
         api.markRead(activeChatId).catch(() => {});
         setConversations((prev) =>
@@ -878,7 +992,7 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [activeChatId, notifySimple]);
+  }, [activeChatId, notifySimple, prefetchIncomingLocalMedia]);
 
   // Persist active chat messages to device offline cache whenever they update
   useEffect(() => {
@@ -952,6 +1066,7 @@ export default function App() {
           if (!msg) break;
           const uid = fbUserRef.current?.uid;
           if (uid) appendCachedMessage(uid, msg.conversationId, msg);
+          prefetchIncomingLocalMedia([msg]);
           const isCurrent = activeChatIdRef.current === msg.conversationId;
           if (isCurrent) {
             setActiveMessages((prev) => {
@@ -1007,10 +1122,10 @@ export default function App() {
               const isLockedConv = lockedChatIdsRef.current.includes(msg.conversationId);
               if (isLockedConv) {
                 firePushNotification(
-                  'ChatHub',
+                  'VibeChat',
                   'Locked chat: 1 new message',
                   msg.conversationId,
-                  { tag: `chathub-locked-${msg.conversationId}` }
+                  { tag: `vibechat-locked-${msg.conversationId}` }
                 );
               } else {
                 const title = conv?.name || msg.senderName;
@@ -1026,6 +1141,8 @@ export default function App() {
                     body: msg.body,
                     peerPublicKeyJwk: conv?.otherUser?.publicKeyJwk,
                     cacheKey: msg.clientMsgId || `id:${msg.id}`,
+                    msgId: msg.id,
+                    clientMsgId: msg.clientMsgId,
                   }).then((dec) => {
                     firePushNotification(
                       title,
@@ -1149,7 +1266,7 @@ export default function App() {
             isVideo ? 'Incoming video call' : 'Incoming voice call',
             peerName,
             undefined,
-            { tag: `chathub-call-${peerUserId}` }
+            { tag: `vibechat-call-${peerUserId}` }
           );
           setActiveCall((prev) => {
             if (prev && !prev.isGroup && prev.peerUserId === peerUserId) return prev;
@@ -1200,7 +1317,7 @@ export default function App() {
             `${resolvedName} is in a ${callLabel}`,
             `${fromName} started a call — Join Now`,
             convId,
-            { tag: `chathub-group-call-${convId}` }
+            { tag: `vibechat-group-call-${convId}` }
           );
           setGroupCallBanner({
             conversationId: convId,
@@ -1277,7 +1394,7 @@ export default function App() {
           if (rec) {
             try {
               const dataUrl = await fileToDataUrl(
-                new File([rec.blob], rec.fileName || item.mediaName || 'chathub-media', {
+                new File([rec.blob], rec.fileName || item.mediaName || 'vibechat-media', {
                   type: rec.mime,
                 })
               );
@@ -1391,7 +1508,7 @@ export default function App() {
       await refreshAll();
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'Could not connect to ChatHub server.'
+        err instanceof Error ? err.message : 'Could not connect to VibeChat server.'
       );
     } finally {
       setDataLoading(false);
@@ -1422,7 +1539,7 @@ export default function App() {
   const handleTestNotification = async () => {
     playNotificationTone();
     const sent = await sendOutsideNotification({
-      title: 'ChatHub',
+      title: 'VibeChat',
       body: 'System notifications are active outside the app!',
     });
     if (!sent) {
@@ -1495,6 +1612,14 @@ export default function App() {
         setHasMoreMessages(false);
       }
       if (uid) {
+        // Also remove local device media blobs referenced by this cleared chat
+        const cachedToClear = await loadCachedMessagesAsync(uid, convId);
+        const mediaIdsToRemove = cachedToClear
+          .map((m) => (m.mediaUrl && isLocalMediaRef(m.mediaUrl) ? extractLocalMediaId(m.mediaUrl) : ''))
+          .filter(Boolean);
+        if (mediaIdsToRemove.length > 0) {
+          void deleteDeviceMediaBatch(mediaIdsToRemove);
+        }
         clearCachedMessages(uid, convId);
       }
       try {
@@ -1771,7 +1896,7 @@ export default function App() {
     const unreadConvs = conversations.filter(
       (c) => !c.isArchived && !lockedChatSet.has(c.id) && c.type !== 'channel' && c.unreadCount > 0
     );
-    if (unreadConvs.length === 0) return 'All caught up on ChatHub';
+    if (unreadConvs.length === 0) return 'All caught up on VibeChat';
     if (unreadConvs.length === 1) {
       return `${unreadConvs[0].unreadCount} unread from ${unreadConvs[0].name}`;
     }
@@ -1945,7 +2070,7 @@ export default function App() {
         <div className="flex flex-col items-center gap-5">
           <img
             src={TALKZONE_LOGO_URL}
-            alt="ChatHub"
+            alt="VibeChat"
             className="w-32 h-32 sm:w-36 sm:h-36 rounded-[32px] object-cover shadow-[0_22px_56px_rgba(34,197,94,0.22)] border border-white/[0.08] anim-splash-fade-in"
           />
           <Loader2 className="w-5 h-5 animate-spin text-[#25d366] anim-splash-spinner-in" />
@@ -1969,7 +2094,7 @@ export default function App() {
           setAuthError(
             health.status === 404
               ? 'That URL returned HTTP 404. Make sure the app is published and live first.'
-              : 'Could not reach ChatHub at that URL. Check the link and try again.'
+              : 'Could not reach VibeChat at that URL. Check the link and try again.'
           );
           return;
         }
@@ -1987,12 +2112,12 @@ export default function App() {
         <div className="w-full max-w-sm rounded-[32px] bg-[#141514] border border-white/[0.08] p-7 text-center space-y-4 shadow-2xl">
           <img
             src={TALKZONE_LOGO_URL}
-            alt="ChatHub"
+            alt="VibeChat"
             className="w-16 h-16 rounded-2xl object-cover mx-auto"
           />
           <h2 className="text-[20px] font-semibold">Connecting your account</h2>
           <p className="text-[13px] text-zinc-400">
-            {authError || 'Could not reach the ChatHub server yet. Tap retry to finish signing in.'}
+            {authError || 'Could not reach the VibeChat server yet. Tap retry to finish signing in.'}
           </p>
           <div className="space-y-2.5 pt-1">
             <button
@@ -2015,7 +2140,7 @@ export default function App() {
                   type="url"
                   value={fallbackServerInput}
                   onChange={(e) => setFallbackServerInput(e.target.value)}
-                  placeholder="https://your-live-chathub-url.run.app"
+                  placeholder="https://your-live-vibechat-url.run.app"
                   className="w-full h-10 px-3.5 rounded-2xl bg-white/[0.06] border border-white/[0.12] text-[12.5px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
                 />
                 <button
@@ -2155,7 +2280,7 @@ export default function App() {
             <div className="relative w-11 h-11 rounded-[14px] overflow-hidden border border-[#25d366]/35 bg-black shrink-0 shadow-[0_6px_18px_rgba(37,211,102,0.25)]">
               <img
                 src={TALKZONE_LOGO_URL}
-                alt="ChatHub"
+                alt="VibeChat"
                 className="w-full h-full object-cover"
               />
             </div>
@@ -2312,7 +2437,7 @@ export default function App() {
                             setAssistantInitialPrompt(searchQuery.trim() || undefined);
                             setShowAssistant(true);
                           }}
-                          aria-label="Open ChatHub AI assistant"
+                          aria-label="Open VibeChat AI assistant"
                           className="w-7.5 h-7.5 rounded-full liquid-glass-green-soft text-[#4ade80] flex items-center justify-center shrink-0 transition-transform active:scale-95"
                         >
                           <Sparkles className="w-3.5 h-3.5" />
@@ -2442,7 +2567,7 @@ export default function App() {
                   {globalUserHits.length > 0 && (
                     <div className="mx-3 mb-2 rounded-[22px] bg-[#181918]/95 border border-white/[0.06] p-2">
                       <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 px-2 py-1">
-                        People on ChatHub
+                        People on VibeChat
                       </p>
                       {globalUserHits.map((u) => (
                         <button
@@ -2586,6 +2711,7 @@ export default function App() {
                 savedAccountsCount={savedAccountsCount}
                 onOpenLanguagePicker={() => setShowLanguageSetup({ firstSetup: false })}
                 onOpenAccountSwitcher={() => setShowAccountSwitcher(true)}
+                onCheckUpdates={() => void runUpdateCheck(true)}
                 onNotify={notifySimple}
               />
             )}
@@ -2767,6 +2893,16 @@ export default function App() {
             currentUid={fbUser.uid}
             onClose={() => setShowAccountSwitcher(false)}
             onNotify={notifySimple}
+          />
+        )}
+
+        {availableUpdate && (
+          <AppUpdateModal
+            update={availableUpdate}
+            onDismiss={() => {
+              dismissedUpdateBuildRef.current = availableUpdate.latestBuildId;
+              setAvailableUpdate(null);
+            }}
           />
         )}
       </div>

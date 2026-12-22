@@ -185,10 +185,10 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   };
 
   const handleShare = async () => {
-    const text = `Connect with ${me.displayName} on ChatHub${me.username ? ` (@${me.username})` : ''}`;
+    const text = `Connect with ${me.displayName} on VibeChat${me.username ? ` (@${me.username})` : ''}`;
     if (navigator.share) {
       try {
-        await navigator.share({ title: 'ChatHub Profile', text });
+        await navigator.share({ title: 'VibeChat Profile', text });
         return;
       } catch {
         // User cancelled share
@@ -464,7 +464,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 onChange={(e) => setBio(e.target.value)}
                 maxLength={200}
                 rows={3}
-                placeholder="Hey there! I am using ChatHub."
+                placeholder="Hey there! I am using VibeChat."
                 className="w-full p-3.5 rounded-2xl bg-white/[0.05] border border-white/[0.08] text-[14px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]/60 resize-none"
               />
             </div>
@@ -504,7 +504,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
       {showQr && (
         <QrInviteModal
-          title="My ChatHub QR Code"
+          title="My VibeChat QR Code"
           subtitle="Let friends scan this to start chatting with you instantly."
           shareUrl={`${window.location.origin}/?addUser=${encodeURIComponent(
             me.username || String(me.id)

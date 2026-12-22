@@ -1,6 +1,6 @@
 {
-  "name": "ChatHub",
-  "description": "Next-gen messaging app with modern dark glassmorphic UI, real-time chats, voice & video calls, notifications, and custom ChatHub branding.",
+  "name": "VibeChat",
+  "description": "Next-gen messaging app with modern dark glassmorphic UI, real-time chats, voice & video calls, notifications, and custom VibeChat branding.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

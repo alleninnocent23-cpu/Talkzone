@@ -73,7 +73,7 @@ export const LanguageSetupModal: React.FC<LanguageSetupModalProps> = ({
                 {isFirstSetup ? 'Welcome! Choose your language' : 'Preferred language'}
               </h2>
               <p className="text-[12px] text-zinc-300 mt-0.5 leading-snug">
-                ChatHub uses this when translating incoming messages and voice transcripts for you.
+                VibeChat uses this when translating incoming messages and voice transcripts for you.
               </p>
             </div>
           </div>

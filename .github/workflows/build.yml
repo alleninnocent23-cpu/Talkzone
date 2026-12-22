@@ -1,4 +1,4 @@
-name: Build ChatHub Android APK
+name: Build VibeChat Android APK
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       server_url:
-        description: 'Backend API server URL (leave empty to use default ChatHub server)'
+        description: 'Backend API server URL (leave empty to use default VibeChat server)'
         required: false
         type: string
 
@@ -16,12 +16,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: chathub-apk-${{ github.ref }}
+  group: vibechat-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-apk:
-    name: Build ChatHub APK & Web Bundle
+    name: Build VibeChat APK & Web Bundle
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -54,7 +54,7 @@ jobs:
       - name: Verify & configure Firebase Auth for APK build
         env:
           FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
-          CHATHUB_SERVER_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubapp.ai.studio' }}
+          VIBECHAT_SERVER_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
         run: |
           if [ -n "$FIREBASE_CONFIG_JSON" ]; then
             echo "$FIREBASE_CONFIG_JSON" > firebase-applet-config.json
@@ -72,40 +72,45 @@ jobs:
           print(f"Firebase project: {cfg['projectId']}")
           print(f"Firebase authDomain: {cfg['authDomain']}")
           print(f"OAuth Client ID configured: {bool(cfg.get('oAuthClientId'))}")
-          print(f"API / Auth Handoff Server URL: {os.environ.get('CHATHUB_SERVER_URL')}")
+          print(f"API / Auth Handoff Server URL: {os.environ.get('VIBECHAT_SERVER_URL')}")
           PYEOF
 
-      - name: Build ChatHub web bundle with all features
+      - name: Build VibeChat web bundle with all features
         env:
-          VITE_API_BASE_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubapp.ai.studio' }}
+          VITE_API_BASE_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
         run: |
           npm run build
           test -f dist/index.html
           test -f dist/manifest.json
+          test -f dist/version.json
+          grep -q '"buildId"' dist/version.json
           test -f dist/sw.js
           grep -q "addEventListener('push'" dist/sw.js
-          test -f dist/assets/chathub-logo.jpg
-          test -f dist/assets/chathub-notif-badge.png
+          grep -q "SKIP_WAITING" dist/sw.js
+          grep -q "vibechat-shell" dist/sw.js
+          test -f dist/assets/vibechat-logo.jpg
+          test -f dist/assets/vibechat-notif-badge.png
           if find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) | grep -q .; then
             echo "Removing leaked source maps or TypeScript files from dist/..."
             find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) -delete
           fi
-          echo "Built hardened dist/ bundle (no source maps) targeting $VITE_API_BASE_URL"
+          echo "Built hardened dist/ bundle (offline SW + version.json, no source maps) targeting $VITE_API_BASE_URL"
 
-      - name: Smoke-test backend server startup & health endpoint
+      - name: Smoke-test backend server startup, health & app-version endpoints
         run: |
-          NODE_ENV=production PORT=3456 npx tsx server.ts > /tmp/chathub-server.log 2>&1 &
+          NODE_ENV=production PORT=3456 npx tsx server.ts > /tmp/vibechat-server.log 2>&1 &
           SERVER_PID=$!
           trap "kill $SERVER_PID 2>/dev/null || true" EXIT
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:3456/api/health 2>/dev/null | grep -q '"ok":true'; then
-              echo "Backend server ESM startup & /api/health passed."
+              curl -fsS http://127.0.0.1:3456/api/app-version | grep -q '"buildId"'
+              echo "Backend server ESM startup, /api/health, and /api/app-version passed."
               exit 0
             fi
             sleep 0.5
           done
-          cat /tmp/chathub-server.log
-          echo "ERROR: Backend server failed to start or pass /api/health." >&2
+          cat /tmp/vibechat-server.log
+          echo "ERROR: Backend server failed to start or pass /api/health and /api/app-version." >&2
           exit 1
 
       - name: Prepare & sync Capacitor Android project
@@ -121,15 +126,15 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Generate ChatHub app launcher & notification icons
+      - name: Generate VibeChat app launcher & notification icons
         run: |
           mkdir -p android/app/src/main/res/drawable
-          if [ -f "public/assets/chathub-notif-badge.png" ]; then
-            cp "public/assets/chathub-notif-badge.png" "android/app/src/main/res/drawable/ic_stat_chathub.png"
-            echo "Installed crisp monochrome ic_stat_chathub.png status-bar notification icon."
+          if [ -f "public/assets/vibechat-notif-badge.png" ]; then
+            cp "public/assets/vibechat-notif-badge.png" "android/app/src/main/res/drawable/ic_stat_vibechat.png"
+            echo "Installed crisp monochrome ic_stat_vibechat.png status-bar notification icon."
           fi
 
-          LOGO="public/assets/chathub-logo.jpg"
+          LOGO="public/assets/vibechat-logo.jpg"
           if [ -f "$LOGO" ]; then
             if ! python3 -c "import PIL" 2>/dev/null; then
               sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil || python3 -m pip install --break-system-packages -q Pillow || true
@@ -143,7 +148,7 @@ jobs:
               raise SystemExit(0)
 
           LANCZOS = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-          src = Image.open("public/assets/chathub-logo.jpg").convert("RGBA")
+          src = Image.open("public/assets/vibechat-logo.jpg").convert("RGBA")
           res_root = "android/app/src/main/res"
 
           def crop_square(img):
@@ -200,7 +205,7 @@ jobs:
               round_icon.save(os.path.join(out_dir, "ic_launcher_round.png"))
 
           # Generate bold, tightly-cropped multi-density status-bar notification icons so the glyph appears larger & crisper
-          badge_path = "public/assets/chathub-notif-badge.png"
+          badge_path = "public/assets/vibechat-notif-badge.png"
           if os.path.exists(badge_path):
               badge_src = Image.open(badge_path).convert("RGBA")
               alpha_bbox = badge_src.split()[-1].getbbox()
@@ -224,10 +229,10 @@ jobs:
               for folder, sz in notif_densities.items():
                   out_dir = os.path.join(res_root, folder)
                   os.makedirs(out_dir, exist_ok=True)
-                  bold_badge.resize((sz, sz), LANCZOS).save(os.path.join(out_dir, "ic_stat_chathub.png"))
+                  bold_badge.resize((sz, sz), LANCZOS).save(os.path.join(out_dir, "ic_stat_vibechat.png"))
               # Also overwrite fallback drawable copy with the larger bold glyph
-              bold_badge.resize((96, 96), LANCZOS).save(os.path.join(res_root, "drawable", "ic_stat_chathub.png"))
-              print("Generated bold, tightly-cropped multi-density ic_stat_chathub.png notification icons.")
+              bold_badge.resize((96, 96), LANCZOS).save(os.path.join(res_root, "drawable", "ic_stat_vibechat.png"))
+              print("Generated bold, tightly-cropped multi-density ic_stat_vibechat.png notification icons.")
 
           # Larger 256px circular large icon for Android notification cards with tight emblem framing
           notif_dir = os.path.join(res_root, "drawable")
@@ -240,14 +245,14 @@ jobs:
           large_round.paste(large_sq, (0, 0), mask_l)
           large_round.save(os.path.join(notif_dir, "ic_notif_large.png"))
 
-          # ChatHub emerald accent color for Android notification small icon tint
+          # VibeChat emerald accent color for Android notification small icon tint
           values_dir = os.path.join(res_root, "values")
           os.makedirs(values_dir, exist_ok=True)
-          with open(os.path.join(values_dir, "chathub_colors.xml"), "w", encoding="utf-8") as cf:
+          with open(os.path.join(values_dir, "vibechat_colors.xml"), "w", encoding="utf-8") as cf:
               cf.write(
                   '<?xml version="1.0" encoding="utf-8"?>\n'
                   '<resources>\n'
-                  '    <color name="chathub_notif_color">#25D366</color>\n'
+                  '    <color name="vibechat_notif_color">#25D366</color>\n'
                   '</resources>\n'
               )
           # Match adaptive icon background to pure black without duplicating existing resource name
@@ -260,7 +265,7 @@ jobs:
                       '    <color name="ic_launcher_background">#000000</color>\n'
                       '</resources>\n'
                   )
-          print("Generated ChatHub launcher, adaptive foreground, ic_notif_large icons, and chathub_colors.xml.")
+          print("Generated VibeChat launcher, adaptive foreground, ic_notif_large icons, and vibechat_colors.xml.")
           PYEOF
           else
             echo "Logo file not found at $LOGO — keeping default launcher icons."
@@ -354,7 +359,7 @@ jobs:
               app.set(f"{ANDROID}fullBackupContent", "false")
 
               # Default notification icon & accent tint if generated
-              if os.path.exists("android/app/src/main/res/drawable/ic_stat_chathub.png"):
+              if os.path.exists("android/app/src/main/res/drawable/ic_stat_vibechat.png"):
                   meta_name = "com.google.firebase.messaging.default_notification_icon"
                   found = any(
                       m.attrib.get(f"{ANDROID}name") == meta_name
@@ -363,10 +368,10 @@ jobs:
                   if not found:
                       ET.SubElement(app, "meta-data", {
                           f"{ANDROID}name": meta_name,
-                          f"{ANDROID}resource": "@drawable/ic_stat_chathub",
+                          f"{ANDROID}resource": "@drawable/ic_stat_vibechat",
                       })
 
-              if os.path.exists("android/app/src/main/res/values/chathub_colors.xml"):
+              if os.path.exists("android/app/src/main/res/values/vibechat_colors.xml"):
                   color_meta = "com.google.firebase.messaging.default_notification_color"
                   found_color = any(
                       m.attrib.get(f"{ANDROID}name") == color_meta
@@ -375,7 +380,7 @@ jobs:
                   if not found_color:
                       ET.SubElement(app, "meta-data", {
                           f"{ANDROID}name": color_meta,
-                          f"{ANDROID}resource": "@color/chathub_notif_color",
+                          f"{ANDROID}resource": "@color/vibechat_notif_color",
                       })
 
               # Keep singleTask launchMode so Chrome Custom Tabs OAuth deep-link returns straight to active WebView
@@ -385,7 +390,7 @@ jobs:
                       act.set(f"{ANDROID}windowSoftInputMode", "adjustResize")
                       act.set(f"{ANDROID}hardwareAccelerated", "true")
                       has_auth_scheme = any(
-                          data.attrib.get(f"{ANDROID}scheme") == "com.chathub.app"
+                          data.attrib.get(f"{ANDROID}scheme") == "com.vibechat.app"
                           for flt in act.findall("intent-filter")
                           for data in flt.findall("data")
                       )
@@ -395,12 +400,12 @@ jobs:
                           ET.SubElement(flt, "category", {f"{ANDROID}name": "android.intent.category.DEFAULT"})
                           ET.SubElement(flt, "category", {f"{ANDROID}name": "android.intent.category.BROWSABLE"})
                           ET.SubElement(flt, "data", {
-                              f"{ANDROID}scheme": "com.chathub.app",
+                              f"{ANDROID}scheme": "com.vibechat.app",
                               f"{ANDROID}host": "auth",
                           })
 
           tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
-          print("Updated AndroidManifest.xml with full ChatHub permissions, singleTask OAuth deep link, and Custom Tabs queries.")
+          print("Updated AndroidManifest.xml with full VibeChat permissions, singleTask OAuth deep link, and Custom Tabs queries.")
           PYEOF
 
       - name: Configure Android WebView for auth cookies, local storage, media & autoplay
@@ -418,7 +423,7 @@ jobs:
               src = f.read()
 
           if "setAcceptThirdPartyCookies" in src:
-              print("MainActivity.java already configured for ChatHub auth and media.")
+              print("MainActivity.java already configured for VibeChat auth and media.")
               raise SystemExit(0)
 
           # Replace earlier template or fresh BridgeActivity cleanly
@@ -511,13 +516,13 @@ jobs:
                       f.write(g)
                   print("Enabled R8 minifyEnabled & shrinkResources on release buildType.")
           proguard_path = "app/proguard-rules.pro"
-          marker = "# ChatHub Capacitor keep rules"
+          marker = "# VibeChat Capacitor keep rules"
           existing = open(proguard_path, "r", encoding="utf-8").read() if os.path.exists(proguard_path) else ""
           if marker not in existing:
               rules = (
                   f"\n{marker}\n"
                   "-keep class com.getcapacitor.** { *; }\n"
-                  "-keep class com.chathub.app.** { *; }\n"
+                  "-keep class com.vibechat.app.** { *; }\n"
                   "-keepattributes JavascriptInterface\n"
                   "-keepclassmembers class * {\n"
                   "    @android.webkit.JavascriptInterface <methods>;\n"
@@ -538,59 +543,48 @@ jobs:
 
       - name: Verify APK output & write build summary
         env:
-          CHATHUB_SERVER_URL: ${{ inputs.server_url || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubapp.ai.studio' }}
+          VIBECHAT_SERVER_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
         run: |
           DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
           RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
           test -f "$DEBUG_APK"
           SIZE=$(du -h "$DEBUG_APK" | cut -f1)
           APK_SHA1=$(keytool -printcert -jarfile "$DEBUG_APK" 2>/dev/null | grep -m1 "SHA1:" | awk '{print $2}' || echo "unavailable")
+          APP_VER=$(python3 -c "import json; d=json.load(open('dist/version.json')); print(f\"{d.get('version','')} ({d.get('buildId','')})\")" 2>/dev/null || echo "unknown")
           {
-            echo "## ChatHub Android APK Build Ready"
+            echo "## VibeChat Android APK Build Ready"
             echo ""
+            echo "- **Build Version**: \`$APP_VER\`"
             echo "- **Debug APK**: \`app-debug.apk\` ($SIZE)"
             if [ -f "$RELEASE_APK" ]; then
               REL_SIZE=$(du -h "$RELEASE_APK" | cut -f1)
               echo "- **Signed Release APK**: \`app-release.apk\` ($REL_SIZE)"
             fi
-            echo "- **Auth / API Server URL**: \`$CHATHUB_SERVER_URL\` (must be published/live and listed in Firebase Auth Authorized domains — can also be updated in-app if Google Sign-In reports 404)"
-            echo "- **Deep Link Callback**: \`com.chathub.app://auth\` (\`singleTask\`)"
+            echo "- **Auth / API Server URL**: \`$VIBECHAT_SERVER_URL\` (must be published/live and listed in Firebase Auth Authorized domains — can also be updated in-app if Google Sign-In reports 404)"
+            echo "- **Deep Link Callback**: \`com.vibechat.app://auth\` (\`singleTask\`)"
             echo "- **APK Signing SHA-1**: \`$APK_SHA1\`"
-            echo "- **Artifact**: Download \`ChatHub-APK\` below to install on Android"
+            echo "- **Artifact**: Download \`VibeChat-APK\` below to install on Android"
             echo "- **Included Features**:"
-            echo "  - Instant compositor-thread Search + All/Unread bar docking (zero-lag CSS scroll-timeline with JS fallback), unmasked hardware scroll container, lighter scroll blur & crisp zero-peek hide cutoff"
-            echo "  - Top header controls & settings menu layered above the Search + All/Unread bar, chats & hero backdrop"
-            echo "  - Layered glass chat bubbles with color-matched border, shimmer sweep & luminous afterglow across all global and per-chat colors, grouped tails & spring animations"
-            echo "  - Clear Voice vs Video call log badges, caller/group details & smooth callback actions"
-            echo "  - Larger fade-in loading logo & offline-ready Welcome Screen that ALWAYS plays on app open until signed in (live animated phone mockups, pop-out notifications, overlaid copy & voice/video split-screen previews)"
-            echo "  - Worldwide 120fps Voice & Video Calling (lossless FIFO call signaling, WebSocket keep-alive + pending offer/ICE buffering, global STUN/TURN discovery + automatic WSS Cloud Relay fallback across any firewall or distance, 120fps camera ladder with RTT-adaptive bitrate & GPU-composited split-screen/PiP)"
-            echo "  - Upgraded notifications with larger bold status-bar & 256px large notification icons, enlarged glass toast logo & Group Call alert badge"
-            echo "  - Persistent voice note mini-player that keeps playing when leaving chats, plus 1× / 1.5× / 2× playback speed"
-            echo "  - Video and photo profile pictures permanently pinned in on-device storage with instant cached poster frames so they always display online & offline everywhere"
-            echo "  - Online 24-hour statuses with rising floating emoji reaction bursts, working reply-to-status bar with chat quote cards, automatic server/device expiry cleanup & viewer list"
-            echo "  - Fixed high-priority VAPID Web Push background notifications so alerts arrive even when the app is closed"
+            echo "  - Offline-first Service Worker app shell (\`vibechat-shell-v2\`) with in-app Auto Update popup modal (\`dist/version.json\` + \`/api/app-version\`)"
+            echo "  - Permanent on-device E2EE keyring (active + archived ECDH P-256 keys) and unlimited decrypted plaintext cache so messages never show as encrypted after relogins or updates"
+            echo "  - Device-only media & status storage relay (photos, videos, voice notes & statuses saved on sender/receiver phones until cleared; temporary disk-backed server relay deletes on delivery ack or 24h status TTL)"
+            echo "  - QR & PIN-encrypted key transfer / device linking inside Settings"
+            echo "  - Voice & live camera video notes inside Status editor and animated waveform playback in Status viewer"
+            echo "  - Per-chat Storage Manager with visual breakdown bar, selective chat clear & expired status pruning"
+            echo "  - Live Location sharing (15 min / 1 hour / 8 hours) with live \`watchPosition\` updates, countdown badge & Stop button"
+            echo "  - Group call Raise Hand WebSocket signaling, yellow hand badges & Speaker Spotlight view toggle"
+            echo "  - Local message reminders via tap popup menu, Settings manager & background notification scheduler"
+            echo "  - Instant compositor-thread Search + All/Unread bar docking, layered glass chat bubbles, grouped tails & spring animations"
+            echo "  - Worldwide 120fps Voice & Video Calling with lossless FIFO signaling, global STUN/TURN & WSS Cloud Relay fallback"
+            echo "  - Upgraded notifications with bold status-bar & 256px large icons, grouped threads & inline Reply / Mark read actions"
             echo "  - Build hardening: source maps disabled, minified web bundle, Android backup extraction disabled, and R8 shrinking/obfuscation on signed release builds"
-            echo "  - Redesigned minimalist bubble-with-three-dots ChatHub logo, launcher icon & tightly-cropped bold multi-density notification icon"
-            echo "  - Single-tap floating overlay popup menu on messages and videos with side-by-side Reply & Forward to options (plus Forward to in reply bar)"
-            echo "  - Status viewer Save button & 3-dots menu (Save photo/video/text card, Forward to chats, Hide with restore option in Updates)"
-            echo "  - Grouped notifications (single thread per chat with message count) & inline Reply / Mark read actions without opening the app"
-            echo "  - Universal link handling (https, www, bare domains, mailto, tel, sms) opening reliably via Chrome Custom Tabs on Android and smart in-app YouTube/Vimeo/image/video/webview viewer with fallback on web"
-            echo "  - Personalization settings (accent & outgoing bubble colors, Liquid Glass vs Normal Blur switcher, GPU-smooth image/video wallpapers with cached poster frames, smooth fade-in, auto-resume & opacity dim slider), per-chat themes & custom notification tones"
-            echo "  - View-once photos & videos, scheduled messages, saved drafts, QR friend & group invites, and chat export/backup (.txt, .html & full backup)"
-            echo "  - Universal cross-browser authentication: Google Sign-In works in Chrome, Firefox, Brave, Edge, Samsung Internet, Opera, DuckDuckGo & Safari (direct redirect fallback, Android intent:// deep-link return, appStateChange resume polling & Google Identity Services button), plus Email sign-in/sign-up, Phone OTP & live Server URL switcher"
-            echo "  - End-to-end encrypted direct text messages (ECDH P-256 + HKDF + AES-256-GCM)"
-            echo "  - Disappearing messages, Clear Chat, Message Forwarding, Starred Messages & Shared Media/Files/Links browser"
-            echo "  - Custom chat folder organization & offline IndexedDB caching for accounts, messages, statuses, stickers & backgrounds"
-            echo "  - Hold-to-record voice notes with signature Ding chime, live animated waveform bars, slide-left cancel, listen-before-send preview & speech-synced text"
-            echo "  - Real-time chats, groups, communities, creator channels stored in Updates with notifications and alerts (excluded from main chats inbox) & live typing bubbles"
-            echo "  - Synced multi-slide photo, video & text statuses with automatic 24-hour online and local expiry"
-            echo "  - Custom sticker creator, sound stickers & reactions"
+            echo "  - Real-time chats, groups, communities & creator channels stored in Updates with notifications and alerts (excluded from main chats inbox)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload ChatHub Debug APK
+      - name: Upload VibeChat Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: ChatHub-APK
+          name: VibeChat-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
 
@@ -598,13 +592,13 @@ jobs:
         if: hashFiles('android/app/build/outputs/apk/release/app-release.apk') != ''
         uses: actions/upload-artifact@v4
         with:
-          name: ChatHub-APK-Release
+          name: VibeChat-APK-Release
           path: android/app/build/outputs/apk/release/app-release.apk
           retention-days: 30
 
       - name: Upload Web Build
         uses: actions/upload-artifact@v4
         with:
-          name: chathub-dist
+          name: vibechat-dist
           path: dist/
           retention-days: 14

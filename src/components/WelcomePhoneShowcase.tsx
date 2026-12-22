@@ -19,7 +19,7 @@ import {
   WifiOff,
   Globe,
 } from 'lucide-react';
-import chathubLogo from '../assets/images/chathub_logo_1797774586860.jpg';
+import vibechatLogo from '../assets/images/vibechat_logo_1797774586860.jpg';
 
 export type WelcomeSlideId = 'chats' | 'calls' | 'status' | 'groups' | 'privacy';
 
@@ -663,8 +663,8 @@ const PrivacyPhone: React.FC<{ paused: boolean }> = ({ paused }) => {
         {/* App logo + lock badge */}
         <div className="relative">
           <img
-            src={chathubLogo}
-            alt="ChatHub logo"
+            src={vibechatLogo}
+            alt="VibeChat logo"
             className="w-16 h-16 rounded-2xl object-cover border border-white/[0.14] shadow-[0_16px_40px_rgba(34,197,94,0.22)]"
           />
           <span

@@ -7,7 +7,8 @@ export interface StatusSlide {
   mime?: string | null;
   caption?: string;
   backgroundColor?: string;
-  /** Playback duration in milliseconds (images/text default 5000ms; videos use actual length) */
+  isVoice?: boolean;
+  /** Playback duration in milliseconds (images/text default 5000ms; videos/voice use actual length) */
   durationMs: number;
 }
 
@@ -29,6 +30,7 @@ export function serializeStatusSlides(slides: StatusSlide[]): string {
       mime: s.mime || null,
       caption: s.caption || '',
       backgroundColor: s.backgroundColor || '#14532d',
+      ...(s.isVoice ? { isVoice: true } : {}),
       durationMs: clampDurationMs(s.durationMs, s.type),
     })),
   };
@@ -55,6 +57,7 @@ export function parseStatusSlides(status: StatusItem): StatusSlide[] {
           mime: s.mime ?? null,
           caption: typeof s.caption === 'string' ? s.caption : '',
           backgroundColor: s.backgroundColor || status.backgroundColor || '#14532d',
+          ...(s.isVoice ? { isVoice: true } : {}),
           durationMs: clampDurationMs(s.durationMs, s.type === 'video' || s.type === 'image' ? s.type : 'text'),
         }));
       }

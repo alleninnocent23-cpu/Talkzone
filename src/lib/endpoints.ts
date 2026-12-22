@@ -1,11 +1,11 @@
 // Resolves API and WebSocket URLs for both the web app and the Capacitor Android APK.
 // In the browser, requests use the current origin.
-// In an Android APK build, VITE_API_BASE_URL or the live ChatHub Cloud Run URL provides
+// In an Android APK build, VITE_API_BASE_URL or the live VibeChat Cloud Run URL provides
 // the default server URL, and users can override it at runtime if needed.
 
-const SERVER_URL_STORAGE_KEY = 'chathub_server_url';
-const LEGACY_BROKEN_HOST = 'chathubl.ai.studio';
-export const DEFAULT_LIVE_SERVER_URL = 'https://chathubapp.ai.studio';
+const SERVER_URL_STORAGE_KEY = 'vibechat_server_url';
+const LEGACY_BROKEN_HOST = 'vibechatl.ai.studio';
+export const DEFAULT_LIVE_SERVER_URL = 'https://vibechatapp.ai.studio';
 const FALLBACK_SERVER_URLS = [
   DEFAULT_LIVE_SERVER_URL,
   'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app',

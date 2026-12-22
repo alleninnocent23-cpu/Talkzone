@@ -3,10 +3,10 @@ import { App as CapApp } from '@capacitor/app';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { TALKZONE_LOGO_URL } from '../data';
 
-const ANDROID_CHANNEL_ID = 'chathub_messages';
-const CHAT_ACTION_TYPE_ID = 'chathub_chat_reply';
-const BADGE_LOGO_URL = '/assets/chathub-notif-badge.png';
-const NOTIF_STACK_KEY = 'chathub_notif_stack_v1';
+const ANDROID_CHANNEL_ID = 'vibechat_messages';
+const CHAT_ACTION_TYPE_ID = 'vibechat_chat_reply';
+const BADGE_LOGO_URL = '/assets/vibechat-notif-badge.png';
+const NOTIF_STACK_KEY = 'vibechat_notif_stack_v1';
 
 let channelReady = false;
 let actionTypesReady = false;
@@ -32,7 +32,7 @@ function getConvNotificationId(conversationId?: number, tag?: string): number {
   if (conversationId && Number.isInteger(conversationId) && conversationId > 0) {
     return 100_000 + (Math.abs(conversationId) % 900_000);
   }
-  const source = tag || 'chathub-alert';
+  const source = tag || 'vibechat-alert';
   let hash = 0;
   for (let i = 0; i < source.length; i++) {
     hash = ((hash << 5) - hash + source.charCodeAt(i)) | 0;
@@ -113,8 +113,8 @@ export async function initOutsideNotifications(): Promise<boolean> {
         channelReady = true;
         await LocalNotifications.createChannel({
           id: ANDROID_CHANNEL_ID,
-          name: 'ChatHub Messages',
-          description: 'Incoming messages and calls from ChatHub',
+          name: 'VibeChat Messages',
+          description: 'Incoming messages and calls from VibeChat',
           importance: 5,
           visibility: 1,
           vibration: true,
@@ -270,7 +270,7 @@ export async function clearConversationNotification(conversationId: number): Pro
     if ('serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.getRegistration('/');
       if (reg && typeof reg.getNotifications === 'function') {
-        const list = await reg.getNotifications({ tag: `chathub-conv-${conversationId}` });
+        const list = await reg.getNotifications({ tag: `vibechat-conv-${conversationId}` });
         for (const n of list) {
           n.close();
         }
@@ -299,13 +299,13 @@ export async function sendOutsideNotification(opts: {
   isGroup?: boolean;
   tag?: string;
 }): Promise<boolean> {
-  const title = opts.title || 'ChatHub';
+  const title = opts.title || 'VibeChat';
   const body = opts.body || '';
   const convId =
     opts.conversationId && Number.isInteger(opts.conversationId) && opts.conversationId > 0
       ? opts.conversationId
       : undefined;
-  const tag = opts.tag || (convId ? `chathub-conv-${convId}` : 'chathub-alert');
+  const tag = opts.tag || (convId ? `vibechat-conv-${convId}` : 'vibechat-alert');
 
   const line =
     convId && opts.isGroup && opts.senderName
@@ -336,7 +336,7 @@ export async function sendOutsideNotification(opts: {
             summaryText: isMulti && stack ? `${stack.totalCount} new messages` : undefined,
             badge: stack?.totalCount,
             channelId: ANDROID_CHANNEL_ID,
-            smallIcon: 'ic_stat_chathub',
+            smallIcon: 'ic_stat_vibechat',
             largeIcon: 'ic_notif_large',
             iconColor: '#25d366',
             autoCancel: true,
@@ -500,20 +500,20 @@ export function listenNotificationActions(
       const convId = Number(data.conversationId);
       if (!Number.isInteger(convId) || convId <= 0) return;
 
-      if (data.type === 'chathub:openChat') {
+      if (data.type === 'vibechat:openChat') {
         clearStackEntry(convId);
         handlers.onOpenConversation(convId);
-      } else if (data.type === 'chathub:quickReply') {
+      } else if (data.type === 'vibechat:quickReply') {
         const text = typeof data.text === 'string' ? data.text.trim() : '';
         clearStackEntry(convId);
         if (text) {
           handlers.onQuickReply?.(convId, text, { fromNative: false });
         }
-      } else if (data.type === 'chathub:quickReplySent') {
+      } else if (data.type === 'vibechat:quickReplySent') {
         const text = typeof data.text === 'string' ? data.text.trim() : '';
         clearStackEntry(convId);
         handlers.onQuickReplySent?.(convId, text);
-      } else if (data.type === 'chathub:markRead') {
+      } else if (data.type === 'vibechat:markRead') {
         clearStackEntry(convId);
         handlers.onMarkRead?.(convId, { fromNative: false });
       }

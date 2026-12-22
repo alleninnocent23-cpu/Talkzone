@@ -30,7 +30,7 @@ export function buildCallLink(
 export function parseCallLink(text?: string | null): ParsedCallLink | null {
   if (!text) return null;
   const match = text.match(
-    /(?:https?:\/\/[^\s]*|chathub:\/\/[^\s]*)\?[^\s]*\bjoinCall=(\d+)[^\s]*/i
+    /(?:https?:\/\/[^\s]*|vibechat:\/\/[^\s]*)\?[^\s]*\bjoinCall=(\d+)[^\s]*/i
   );
   const rawUrl = match ? match[0] : null;
   if (!rawUrl) {

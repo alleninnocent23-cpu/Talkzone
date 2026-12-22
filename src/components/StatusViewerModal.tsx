@@ -239,7 +239,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
           activeSlide.backgroundColor || '#14532d'
         );
         if (blob) {
-          triggerBlobDownload(blob, `chathub-status-${safeUser}-${Date.now()}.png`);
+          triggerBlobDownload(blob, `vibechat-status-${safeUser}-${Date.now()}.png`);
           onNotify?.('Saved', 'Status image saved to your device.');
         } else {
           onNotify?.('Error', 'Could not save this text status.');
@@ -248,7 +248,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
       }
 
       const ext = activeSlide.type === 'video' ? 'mp4' : 'jpg';
-      const fileName = `chathub-status-${safeUser}-${Date.now()}.${ext}`;
+      const fileName = `vibechat-status-${safeUser}-${Date.now()}.${ext}`;
 
       if (activeSlide.mediaUrl && isLocalMediaRef(activeSlide.mediaUrl)) {
         const mediaId = extractLocalMediaId(activeSlide.mediaUrl);
@@ -406,13 +406,20 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
         return;
       }
       try {
-        const fetched = await api.fetchRelayMedia(mediaId);
+        let fetched: { blob: Blob; mime: string; fileName: string };
+        try {
+          fetched = await api.fetchStatusRelayMedia(mediaId);
+        } catch {
+          fetched = await api.fetchRelayMedia(mediaId);
+        }
         if (!alive) return;
+        const expMs = new Date(status.expiresAt).getTime();
         await saveDeviceMedia(
           mediaId,
           fetched.blob,
           fetched.mime || activeSlide.mime || (activeSlide.type === 'video' ? 'video/mp4' : 'image/jpeg'),
-          fetched.fileName || 'chathub-status'
+          fetched.fileName || 'vibechat-status',
+          { expiresAt: Number.isFinite(expMs) ? expMs : Date.now() + 24 * 60 * 60 * 1000 }
         );
         const saved = await getDeviceMediaUrl(mediaId);
         if (!alive) return;
@@ -567,7 +574,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
           <div className="flex flex-col items-center gap-3 text-center px-8 text-zinc-300">
             <HardDrive className="w-8 h-8 text-zinc-400" />
             <p className="text-[13.5px] leading-snug max-w-xs">
-              This status is still syncing from {status.userName}&apos;s device. Ask them to open ChatHub once, or try again.
+              This status is still syncing from {status.userName}&apos;s device. Ask them to open VibeChat once, or try again.
             </p>
             <button
               type="button"
@@ -602,7 +609,52 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
           />
         )}
 
-        {mediaState === 'ready' && activeSlide.type === 'video' && resolvedUrl && (
+        {mediaState === 'ready' && activeSlide.type === 'video' && resolvedUrl && activeSlide.isVoice && (
+          <div
+            className="w-full h-full flex flex-col items-center justify-center gap-5 px-8 text-center"
+            style={{ backgroundColor: activeSlide.backgroundColor || '#14532d' }}
+          >
+            <div className="w-24 h-24 rounded-full bg-white/15 border-2 border-[#25d366] flex items-center justify-center shadow-[0_0_40px_rgba(37,211,102,0.4)] animate-pulse">
+              <Volume2 className="w-10 h-10 text-[#25d366]" />
+            </div>
+            <div className="flex items-end gap-1.5 h-10">
+              {[18, 32, 24, 38, 22, 34, 28, 16, 30, 20].map((h, i) => (
+                <div
+                  key={i}
+                  className="w-1.5 rounded-full bg-[#25d366]/85 animate-pulse"
+                  style={{ height: `${h}px`, animationDelay: `${i * 110}ms` }}
+                />
+              ))}
+            </div>
+            <p className="text-[14px] font-medium text-white/85">
+              Voice status · {muted ? 'Tap speaker to unmute' : 'Playing'}
+            </p>
+            <video
+              ref={videoRef}
+              key={`${activeSlide.id}-${resolvedUrl}`}
+              src={resolvedUrl}
+              playsInline
+              autoPlay
+              muted={muted}
+              onLoadedMetadata={(e) => {
+                const dur = e.currentTarget.duration;
+                if (Number.isFinite(dur) && dur > 0) {
+                  setVideoDurationMs(Math.round(dur * 1000));
+                }
+              }}
+              onEnded={() => {
+                if (!advancedRef.current) {
+                  advancedRef.current = true;
+                  setProgress(1);
+                  goNext();
+                }
+              }}
+              className="w-0 h-0 opacity-0 pointer-events-none"
+            />
+          </div>
+        )}
+
+        {mediaState === 'ready' && activeSlide.type === 'video' && resolvedUrl && !activeSlide.isVoice && (
           <video
             ref={videoRef}
             key={`${activeSlide.id}-${resolvedUrl}`}

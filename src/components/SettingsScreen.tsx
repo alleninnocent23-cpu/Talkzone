@@ -32,6 +32,7 @@ import {
   RotateCw,
   Users,
   Globe,
+  AlarmClock,
 } from 'lucide-react';
 import { loadPreferredLanguage } from '../lib/language';
 import type {
@@ -101,6 +102,14 @@ import { TALKZONE_LOGO_URL } from '../data';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
 import { QrInviteModal } from './QrInviteModal';
+import { KeyTransferModal } from './KeyTransferModal';
+import { StorageManagerModal } from './StorageManagerModal';
+import {
+  loadReminders,
+  onRemindersChange,
+  removeMessageReminder,
+  type MessageReminder,
+} from '../lib/reminders';
 
 interface SettingsScreenProps {
   me: DbUser;
@@ -125,6 +134,7 @@ interface SettingsScreenProps {
   savedAccountsCount?: number;
   onOpenLanguagePicker?: () => void;
   onOpenAccountSwitcher?: () => void;
+  onCheckUpdates?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -147,6 +157,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   savedAccountsCount = 1,
   onOpenLanguagePicker,
   onOpenAccountSwitcher,
+  onCheckUpdates,
   onNotify,
 }) => {
   const [sessions, setSessions] = useState<SessionEntry[]>([]);
@@ -164,6 +175,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [exportConvId, setExportConvId] = useState<string>('all');
   const [exporting, setExporting] = useState(false);
   const [showQr, setShowQr] = useState(false);
+  const [showKeyTransfer, setShowKeyTransfer] = useState(false);
+  const [showStorageManager, setShowStorageManager] = useState(false);
+  const [reminders, setReminders] = useState<MessageReminder[]>(() => loadReminders());
   const [appBg, setAppBg] = useState<CustomBackgroundConfig | null>(() => loadAppBackground());
   const [personalization, setPersonalization] = useState<PersonalizationConfig>(() => loadPersonalization());
   const [biometricSupported, setBiometricSupported] = useState(false);
@@ -201,6 +215,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
       glassMode: next.glassMode,
     });
   };
+
+  useEffect(() => {
+    setReminders(loadReminders());
+    return onRemindersChange(() => setReminders(loadReminders()));
+  }, []);
 
   useEffect(() => {
     api.getSessions().then(setSessions).catch(() => {});
@@ -494,7 +513,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     <p className="text-[11.5px] text-zinc-400 truncate">
                       {savedAccountsCount > 1
                         ? `${savedAccountsCount} accounts signed in · Switch instantly`
-                        : 'Add another ChatHub account (up to 4)'}
+                        : 'Add another VibeChat account (up to 4)'}
                     </p>
                   </div>
                 </div>
@@ -1023,7 +1042,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   {biometricEnabled
                     ? 'Fingerprint / Face ID active for app & locked chats'
                     : biometricSupported
-                    ? 'Use device fingerprint or Face ID to unlock ChatHub & secret chats'
+                    ? 'Use device fingerprint or Face ID to unlock VibeChat & secret chats'
                     : 'Not available in this browser — uses App Lock PIN fallback'}
                 </p>
               </div>
@@ -1061,6 +1080,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             <p className="text-[11px] text-zinc-500">
               Private key stays on this device; direct text chats are end-to-end encrypted with AES-256-GCM over ECDH P-256.
             </p>
+            <button
+              type="button"
+              onClick={() => setShowKeyTransfer(true)}
+              className="mt-1.5 w-full h-9 rounded-full bg-[#25d366]/14 hover:bg-[#25d366]/22 border border-[#25d366]/25 text-[#25d366] text-[12.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <QrCode className="w-3.5 h-3.5" />
+              Transfer keys / Link device
+            </button>
           </div>
         </div>
 
@@ -1116,6 +1143,51 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           )}
         </div>
 
+        {/* Upcoming Message Reminders */}
+        <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
+              <AlarmClock className="w-3.5 h-3.5 text-[#25d366]" />
+              Upcoming reminders ({reminders.length})
+            </div>
+          </div>
+          {reminders.length === 0 ? (
+            <p className="text-[12px] text-zinc-500">
+              Tap any message in a chat and choose Remind me to get notified later.
+            </p>
+          ) : (
+            <div className="divide-y divide-white/[0.05] max-h-60 overflow-y-auto no-scrollbar">
+              {reminders.map((rem) => (
+                <div key={rem.id} className="flex items-start justify-between gap-2 py-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenConversation?.(rem.conversationId, rem.messageId)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <p className="text-[12px] font-semibold text-[#25d366] truncate">
+                      {rem.conversationName} · {new Date(rem.remindAt).toLocaleString()}
+                    </p>
+                    <p className="text-[12.5px] text-zinc-200 line-clamp-2 mt-0.5">
+                      {rem.snippet}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      removeMessageReminder(rem.id);
+                      onNotify('Reminder removed');
+                    }}
+                    aria-label="Remove reminder"
+                    className="p-1.5 rounded-full text-zinc-400 hover:text-red-400 hover:bg-red-500/10 shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
         {/* Device Media Storage (this phone only) */}
         <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -1130,19 +1202,28 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <p className="text-[11.5px] text-zinc-400 leading-relaxed">
             Photos, videos, voice notes, files, custom stickers, custom backgrounds, and offline messages are stored directly on this device. Clearing cached chat media keeps your custom stickers safe.
           </p>
-          <button
-            type="button"
-            disabled={deviceUsage.count === 0}
-            onClick={async () => {
-              await clearDeviceMedia(false);
-              const nextUsage = await getDeviceStorageUsage();
-              setDeviceUsage(nextUsage);
-              onNotify('Cleared cached chat media (custom stickers kept)');
-            }}
-            className="w-full h-9 rounded-full bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-40 text-[12.5px] font-medium text-zinc-200 transition-colors"
-          >
-            Clear cached chat media
-          </button>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setShowStorageManager(true)}
+              className="flex-1 h-9 rounded-full bg-[#25d366]/14 hover:bg-[#25d366]/22 border border-[#25d366]/25 text-[12.5px] font-semibold text-[#25d366] transition-colors"
+            >
+              Manage storage
+            </button>
+            <button
+              type="button"
+              disabled={deviceUsage.count === 0}
+              onClick={async () => {
+                await clearDeviceMedia(false);
+                const nextUsage = await getDeviceStorageUsage();
+                setDeviceUsage(nextUsage);
+                onNotify('Cleared cached chat media (custom stickers kept)');
+              }}
+              className="flex-1 h-9 rounded-full bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-40 text-[12.5px] font-medium text-zinc-200 transition-colors"
+            >
+              Clear cached
+            </button>
+          </div>
         </div>
 
         {/* Linked devices / Active sessions */}
@@ -1391,15 +1472,33 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           >
             <img
               src={TALKZONE_LOGO_URL}
-              alt="ChatHub"
+              alt="VibeChat"
               className="w-9 h-9 rounded-xl object-cover bg-black shrink-0"
             />
             <div className="flex-1 min-w-0">
-              <p className="text-[14px] font-medium">ChatHub logo & design</p>
+              <p className="text-[14px] font-medium">VibeChat logo & design</p>
               <p className="text-[11.5px] text-zinc-400">View app identity & brand assets</p>
             </div>
             <ChevronRight className="w-4 h-4 text-zinc-500" />
           </button>
+          {onCheckUpdates && (
+            <button
+              type="button"
+              onClick={onCheckUpdates}
+              className="w-full flex items-center gap-3 px-4 py-3 text-left border-b border-white/[0.06] hover:bg-white/[0.03] transition-colors"
+            >
+              <div className="w-9 h-9 rounded-xl bg-[#25d366]/15 text-[#25d366] flex items-center justify-center shrink-0">
+                <RefreshCw className="w-4 h-4" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <p className="text-[14px] font-medium">Check for updates</p>
+                <p className="text-[11.5px] text-zinc-400">
+                  Update VibeChat safely without losing chats or media
+                </p>
+              </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500" />
+            </button>
+          )}
           <div className="flex items-start gap-2.5 px-4 py-3 text-[11.5px] text-zinc-400">
             <Info className="w-4 h-4 text-zinc-500 shrink-0 mt-0.5" />
             <span>
@@ -1425,6 +1524,35 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           />
         )}
 
+        {showKeyTransfer && (
+          <KeyTransferModal
+            uid={uid}
+            onImported={(pubJwk) => {
+              onUpdated({ ...me, publicKeyJwk: JSON.stringify(pubJwk) });
+              setShowKeyTransfer(false);
+              getOrCreateIdentityKeyPair(uid)
+                .then((kp) => {
+                  if (kp) setFingerprint(kp.fingerprint);
+                })
+                .catch(() => {});
+            }}
+            onClose={() => setShowKeyTransfer(false)}
+            onNotify={onNotify}
+          />
+        )}
+
+        {showStorageManager && (
+          <StorageManagerModal
+            uid={uid}
+            conversations={conversations}
+            onChanged={() => {
+              getDeviceStorageUsage().then(setDeviceUsage).catch(() => {});
+            }}
+            onClose={() => setShowStorageManager(false)}
+            onNotify={onNotify}
+          />
+        )}
+
         {/* Account actions */}
         <div className="space-y-2 pb-4">
           <button
@@ -1446,7 +1574,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           ) : (
             <div className="rounded-2xl bg-red-500/10 border border-red-500/25 p-3.5 text-center space-y-2.5">
               <p className="text-[12.5px] text-red-200">
-                Permanently delete your ChatHub account and messages?
+                Permanently delete your VibeChat account and messages?
               </p>
               <div className="flex gap-2">
                 <button

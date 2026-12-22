@@ -392,12 +392,12 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
               <div className="flex items-center gap-2.5 px-3.5 py-2.5 border-b border-white/[0.06]">
                 <img
                   src={TALKZONE_LOGO_URL}
-                  alt="ChatHub logo"
+                  alt="VibeChat logo"
                   className="w-8 h-8 rounded-lg object-cover bg-black shrink-0"
                 />
                 <div className="min-w-0">
                   <p className="text-[13px] font-semibold text-white truncate">
-                    ChatHub
+                    VibeChat
                   </p>
                   <p className="text-[11px] text-zinc-400 truncate">
                     {pushEnabled ? 'Push alerts on' : 'Push alerts off'}
@@ -477,7 +477,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
                 className="w-full flex items-center gap-3 px-3.5 py-2.5 text-[13px] text-zinc-100 hover:bg-white/[0.06] transition-colors text-left"
               >
                 <Info className="w-4 h-4 text-zinc-300 shrink-0" />
-                <span>About ChatHub & logo</span>
+                <span>About VibeChat & logo</span>
               </button>
             </div>
           )}

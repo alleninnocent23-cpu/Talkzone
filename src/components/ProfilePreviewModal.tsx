@@ -26,7 +26,7 @@ export const ProfilePreviewModal: React.FC<ProfilePreviewModalProps> = ({
   const subtitle =
     conversation.otherUser?.bio ||
     conversation.description ||
-    (isOnline ? 'Online now' : conversation.type === 'group' ? `${conversation.memberCount} members` : 'ChatHub contact');
+    (isOnline ? 'Online now' : conversation.type === 'group' ? `${conversation.memberCount} members` : 'VibeChat contact');
 
   return (
     <div

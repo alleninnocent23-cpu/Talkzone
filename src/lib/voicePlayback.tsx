@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 
 export type PlaybackSpeed = 1 | 1.5 | 2;
 
-const SPEED_KEY = 'chathub_voice_speed_v1';
+const SPEED_KEY = 'vibechat_voice_speed_v1';
 const SPEEDS: PlaybackSpeed[] = [1, 1.5, 2];
 
 export interface VoiceTrack {

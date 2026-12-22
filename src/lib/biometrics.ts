@@ -79,19 +79,19 @@ export async function registerPlatformBiometric(params: {
   }
 
   const challenge = window.crypto.getRandomValues(new Uint8Array(32));
-  const userIdBytes = new TextEncoder().encode(`chathub:${params.userId}`);
+  const userIdBytes = new TextEncoder().encode(`vibechat:${params.userId}`);
 
   const credential = (await navigator.credentials.create({
     publicKey: {
       challenge,
       rp: {
-        name: 'ChatHub',
+        name: 'VibeChat',
         id: window.location.hostname || undefined,
       },
       user: {
         id: userIdBytes,
-        name: params.email || `user-${params.userId}@chathub.app`,
-        displayName: params.displayName || 'ChatHub User',
+        name: params.email || `user-${params.userId}@vibechat.app`,
+        displayName: params.displayName || 'VibeChat User',
       },
       pubKeyCredParams: [
         { alg: -7, type: 'public-key' },

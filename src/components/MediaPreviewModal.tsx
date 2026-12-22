@@ -68,7 +68,7 @@ interface CropRect {
 
 const COLORS = [
   '#fde047', // Neon highlighter yellow
-  '#25d366', // ChatHub emerald
+  '#25d366', // VibeChat emerald
   '#fb7185', // Coral rose
   '#38bdf8', // Sky blue
   '#c084fc', // Violet

@@ -89,7 +89,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         setFormError(
           check.status === 404
             ? 'That URL returned HTTP 404. Make sure the app is published and live first.'
-            : 'Could not reach ChatHub at that URL. Check the link and try again.'
+            : 'Could not reach VibeChat at that URL. Check the link and try again.'
         );
         return;
       }
@@ -204,11 +204,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         <div className="relative z-10 flex flex-col items-center text-center pt-2 sm:pt-4">
           <img
             src={TALKZONE_LOGO_URL}
-            alt="ChatHub logo"
+            alt="VibeChat logo"
             className="w-20 h-20 sm:w-24 sm:h-24 rounded-[24px] object-cover bg-black shadow-[0_18px_48px_rgba(34,197,94,0.28)] border border-white/[0.1]"
           />
           <h1 className="text-[30px] sm:text-[34px] font-semibold tracking-[-0.03em] text-white mt-3.5 sm:mt-4">
-            ChatHub
+            VibeChat
           </h1>
           <p className="text-[13px] sm:text-[13.5px] text-zinc-400 mt-1 max-w-[280px] leading-relaxed">
             Real-time private chats, group communities, status updates, videos, and live calling.
@@ -270,7 +270,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                         type="url"
                         value={serverUrlInput}
                         onChange={(e) => setServerUrlInput(e.target.value)}
-                        placeholder="https://chathubapp.ai.studio"
+                        placeholder="https://vibechatapp.ai.studio"
                         className="w-full h-9 px-3 rounded-xl bg-black/40 border border-white/[0.14] text-[12px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
                       />
                       <button

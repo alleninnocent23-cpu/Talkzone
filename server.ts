@@ -263,7 +263,7 @@ async function getOrCreateVapidKeys(): Promise<{ publicKey: string; privateKey: 
         }
       }
 
-      const contact = process.env['VAPID_SUBJECT']?.trim() || 'mailto:notifications@chathub.app';
+      const contact = process.env['VAPID_SUBJECT']?.trim() || 'mailto:notifications@vibechat.app';
       webPush.setVapidDetails(contact, keys.publicKey, keys.privateKey);
       cachedVapidKeys = keys;
       return keys;
@@ -358,7 +358,7 @@ async function sendBackgroundPushToUsers(
       senderName: payload.senderName ?? null,
       conversationName: payload.conversationName ?? null,
       isGroup: Boolean(payload.isGroup),
-      tag: payload.tag || (payload.conversationId ? `chathub-conv-${payload.conversationId}` : 'chathub-alert'),
+      tag: payload.tag || (payload.conversationId ? `vibechat-conv-${payload.conversationId}` : 'vibechat-alert'),
     };
     const replyExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
 
@@ -406,7 +406,46 @@ async function sendBackgroundPushToUsers(
 
 // Health check
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'chathub' });
+  res.json({ ok: true, service: 'vibechat' });
+});
+
+// App version manifest for in-app auto-updater
+const SERVER_BOOT_BUILD_ID = `boot-${Date.now().toString(36)}`;
+app.get('/api/app-version', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const distVersionPath = path.resolve(process.cwd(), 'dist', 'version.json');
+    if (fs.existsSync(distVersionPath)) {
+      const manifest = JSON.parse(fs.readFileSync(distVersionPath, 'utf-8')) as {
+        version?: string;
+        buildId?: string;
+        builtAt?: string;
+      };
+      res.json({
+        version: manifest.version || '2.5.0',
+        buildId: manifest.buildId || SERVER_BOOT_BUILD_ID,
+        builtAt: manifest.builtAt || new Date().toISOString(),
+        notes: [
+          'Messages stay decrypted across relogins & updates with permanent device key backup',
+          'Photos, videos & statuses save directly on sender and receiver phones',
+          'Offline-ready in-app updater keeps all data safe on your device',
+        ],
+      });
+      return;
+    }
+  } catch {
+    // fall through to startup manifest
+  }
+  res.json({
+    version: '2.5.0',
+    buildId: SERVER_BOOT_BUILD_ID,
+    builtAt: new Date().toISOString(),
+    notes: [
+      'Messages stay decrypted across relogins & updates with permanent device key backup',
+      'Photos, videos & statuses save directly on sender and receiver phones',
+      'Offline-ready in-app updater keeps all data safe on your device',
+    ],
+  });
 });
 
 // Background Web Push endpoints
@@ -1440,16 +1479,128 @@ interface RelayMediaEntry {
   mediaId: string;
   conversationId: number;
   senderId: number;
-  buffer: Buffer;
+  buffer?: Buffer;
+  filePath?: string;
+  size: number;
   mime: string;
   fileName: string;
   pendingRecipients: Set<number>;
   expiresAt: number;
+  isStatus?: boolean;
 }
 
-const RELAY_TTL_MS = 15 * 60 * 1000;
-const RELAY_MAX_TOTAL_BYTES = 80 * 1024 * 1024;
+const RELAY_DIR = path.resolve(UPLOAD_DIR, 'relay');
+if (!fs.existsSync(RELAY_DIR)) {
+  fs.mkdirSync(RELAY_DIR, { recursive: true });
+}
+const RELAY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max for undelivered chat media; wiped immediately on ack
+const STATUS_RELAY_TTL_MS = 24 * 60 * 60 * 1000; // 24h max for statuses
+const RELAY_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
 const mediaRelayStore = new Map<string, RelayMediaEntry>();
+
+function relayMetaPath(mediaId: string): string {
+  return path.join(RELAY_DIR, `${mediaId}.meta.json`);
+}
+function relayBinPath(mediaId: string): string {
+  return path.join(RELAY_DIR, `${mediaId}.bin`);
+}
+
+function removeRelayFiles(mediaId: string): void {
+  try {
+    const mp = relayMetaPath(mediaId);
+    if (fs.existsSync(mp)) fs.unlinkSync(mp);
+  } catch {
+    // ignore
+  }
+  try {
+    const bp = relayBinPath(mediaId);
+    if (fs.existsSync(bp)) fs.unlinkSync(bp);
+  } catch {
+    // ignore
+  }
+}
+
+function persistRelayEntry(entry: RelayMediaEntry, buffer: Buffer): void {
+  try {
+    const bp = relayBinPath(entry.mediaId);
+    const mp = relayMetaPath(entry.mediaId);
+    fs.writeFileSync(bp, buffer);
+    fs.writeFileSync(
+      mp,
+      JSON.stringify({
+        mediaId: entry.mediaId,
+        conversationId: entry.conversationId,
+        senderId: entry.senderId,
+        size: buffer.length,
+        mime: entry.mime,
+        fileName: entry.fileName,
+        pendingRecipients: Array.from(entry.pendingRecipients),
+        expiresAt: entry.expiresAt,
+        isStatus: Boolean(entry.isStatus),
+      }),
+      'utf-8'
+    );
+    entry.filePath = bp;
+  } catch (err) {
+    console.warn('Could not persist temp relay file to disk:', (err as Error)?.message);
+  }
+}
+
+function loadRelayEntryFromDisk(mediaId: string): RelayMediaEntry | null {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(mediaId)) return null;
+  const existing = mediaRelayStore.get(mediaId);
+  if (existing) return existing;
+  try {
+    const mp = relayMetaPath(mediaId);
+    const bp = relayBinPath(mediaId);
+    if (!fs.existsSync(mp) || !fs.existsSync(bp)) return null;
+    const meta = JSON.parse(fs.readFileSync(mp, 'utf-8')) as {
+      mediaId: string;
+      conversationId: number;
+      senderId: number;
+      size: number;
+      mime: string;
+      fileName: string;
+      pendingRecipients: number[];
+      expiresAt: number;
+      isStatus?: boolean;
+    };
+    if (!meta || meta.expiresAt <= Date.now()) {
+      removeRelayFiles(mediaId);
+      return null;
+    }
+    const entry: RelayMediaEntry = {
+      mediaId: meta.mediaId,
+      conversationId: meta.conversationId,
+      senderId: meta.senderId,
+      filePath: bp,
+      size: meta.size || 0,
+      mime: meta.mime,
+      fileName: meta.fileName,
+      pendingRecipients: new Set(Array.isArray(meta.pendingRecipients) ? meta.pendingRecipients : []),
+      expiresAt: meta.expiresAt,
+      isStatus: Boolean(meta.isStatus),
+    };
+    mediaRelayStore.set(mediaId, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+// Re-index any undelivered temporary relay files after server restart/update
+try {
+  if (fs.existsSync(RELAY_DIR)) {
+    for (const file of fs.readdirSync(RELAY_DIR)) {
+      if (file.endsWith('.meta.json')) {
+        const id = file.slice(0, -'.meta.json'.length);
+        loadRelayEntryFromDisk(id);
+      }
+    }
+  }
+} catch {
+  // ignore
+}
 
 function pruneRelayStore() {
   const now = Date.now();
@@ -1457,8 +1608,9 @@ function pruneRelayStore() {
   for (const [id, entry] of mediaRelayStore.entries()) {
     if (entry.expiresAt <= now) {
       mediaRelayStore.delete(id);
+      removeRelayFiles(id);
     } else {
-      totalBytes += entry.buffer.length;
+      totalBytes += entry.size;
     }
   }
   if (totalBytes > RELAY_MAX_TOTAL_BYTES) {
@@ -1467,13 +1619,14 @@ function pruneRelayStore() {
     );
     for (const entry of entries) {
       mediaRelayStore.delete(entry.mediaId);
-      totalBytes -= entry.buffer.length;
+      removeRelayFiles(entry.mediaId);
+      totalBytes -= entry.size;
       if (totalBytes <= RELAY_MAX_TOTAL_BYTES) break;
     }
   }
 }
 
-setInterval(pruneRelayStore, 2 * 60 * 1000).unref();
+setInterval(pruneRelayStore, 10 * 60 * 1000).unref();
 
 app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
   const schema = z.object({
@@ -1518,16 +1671,18 @@ app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest
     const memberIds = await getConversationMemberIds(parsed.data.conversationId);
     const pendingRecipients = new Set(memberIds.filter((id) => id !== me.id));
     if (pendingRecipients.size > 0) {
-      mediaRelayStore.set(parsed.data.mediaId, {
+      const entry: RelayMediaEntry = {
         mediaId: parsed.data.mediaId,
         conversationId: parsed.data.conversationId,
         senderId: me.id,
-        buffer,
+        size: buffer.length,
         mime,
         fileName: parsed.data.fileName || `media.${MIME_EXT[mime]}`,
         pendingRecipients,
         expiresAt: Date.now() + RELAY_TTL_MS,
-      });
+      };
+      persistRelayEntry(entry, buffer);
+      mediaRelayStore.set(parsed.data.mediaId, entry);
       pruneRelayStore();
     }
     res.json({
@@ -1544,23 +1699,37 @@ app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest
 
 app.get('/api/media/relay/:mediaId', requireAuth, async (req: AuthRequest, res) => {
   const mediaId = String(req.params.mediaId || '');
-  const entry = mediaRelayStore.get(mediaId);
+  const entry = loadRelayEntryFromDisk(mediaId);
   if (!entry || entry.expiresAt <= Date.now()) {
-    if (entry) mediaRelayStore.delete(mediaId);
+    if (entry) {
+      mediaRelayStore.delete(mediaId);
+      removeRelayFiles(mediaId);
+    }
     res.status(404).json({ error: 'Media no longer cached on relay' });
     return;
   }
   try {
     const me = await resolveDbUser(req);
-    const member = await getMemberRecord(entry.conversationId, me.id);
-    if (!member || member.status !== 'active') {
-      res.status(403).json({ error: 'Not authorized for this media' });
+    if (!entry.isStatus) {
+      const member = await getMemberRecord(entry.conversationId, me.id);
+      if (!member || member.status !== 'active') {
+        res.status(403).json({ error: 'Not authorized for this media' });
+        return;
+      }
+    }
+    const buf =
+      entry.buffer ||
+      (entry.filePath && fs.existsSync(entry.filePath) ? fs.readFileSync(entry.filePath) : null);
+    if (!buf) {
+      mediaRelayStore.delete(mediaId);
+      removeRelayFiles(mediaId);
+      res.status(404).json({ error: 'Media no longer cached on relay' });
       return;
     }
     res.setHeader('Content-Type', entry.mime);
     res.setHeader('X-File-Name', encodeURIComponent(entry.fileName));
     res.setHeader('Cache-Control', 'no-store');
-    res.send(entry.buffer);
+    res.send(buf);
   } catch (err) {
     console.error('GET /api/media/relay error:', err);
     res.status(500).json({ error: 'Could not retrieve relayed media' });
@@ -1569,9 +1738,14 @@ app.get('/api/media/relay/:mediaId', requireAuth, async (req: AuthRequest, res) 
 
 app.post('/api/media/relay/:mediaId/ack', requireAuth, async (req: AuthRequest, res) => {
   const mediaId = String(req.params.mediaId || '');
-  const entry = mediaRelayStore.get(mediaId);
+  const entry = loadRelayEntryFromDisk(mediaId);
   if (!entry) {
     res.json({ cleared: true });
+    return;
+  }
+  if (entry.isStatus) {
+    // Status relays stay available for other viewers until the 24h status expiry
+    res.json({ cleared: false });
     return;
   }
   try {
@@ -1584,12 +1758,140 @@ app.post('/api/media/relay/:mediaId/ack', requireAuth, async (req: AuthRequest, 
     entry.pendingRecipients.delete(me.id);
     if (entry.pendingRecipients.size === 0) {
       mediaRelayStore.delete(mediaId);
+      removeRelayFiles(mediaId);
       res.json({ cleared: true });
       return;
+    }
+    // Persist updated pendingRecipients set so restarts don't forget acks
+    try {
+      const mp = relayMetaPath(mediaId);
+      if (fs.existsSync(mp)) {
+        fs.writeFileSync(
+          mp,
+          JSON.stringify({
+            mediaId: entry.mediaId,
+            conversationId: entry.conversationId,
+            senderId: entry.senderId,
+            size: entry.size,
+            mime: entry.mime,
+            fileName: entry.fileName,
+            pendingRecipients: Array.from(entry.pendingRecipients),
+            expiresAt: entry.expiresAt,
+            isStatus: false,
+          }),
+          'utf-8'
+        );
+      }
+    } catch {
+      // ignore
     }
     res.json({ cleared: false, remaining: entry.pendingRecipients.size });
   } catch {
     res.status(500).json({ error: 'Ack failed' });
+  }
+});
+
+// Temporary status media relay (auto-deleted after 24h; viewers cache directly on their phone)
+app.post(
+  '/api/statuses/relay',
+  requireAuth,
+  rateLimit(30),
+  express.raw({
+    type: ['image/*', 'video/*', 'audio/*', 'application/octet-stream'],
+    limit: '16mb',
+  }),
+  async (req: AuthRequest, res) => {
+    const mediaId = String(req.headers['x-media-id'] || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(mediaId)) {
+      res.status(400).json({ error: 'Invalid status mediaId' });
+      return;
+    }
+    const rawNameHeader = String(req.headers['x-file-name'] || 'status-media').slice(0, 160);
+    let fileName = 'status-media';
+    try {
+      fileName = decodeURIComponent(rawNameHeader);
+    } catch {
+      fileName = rawNameHeader;
+    }
+    let mime = String(req.headers['content-type'] || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (!MIME_EXT[mime]) {
+      const ext = path.extname(fileName).replace(/^\./, '').toLowerCase();
+      if (EXT_TO_MIME[ext]) mime = EXT_TO_MIME[ext];
+    }
+    if (!MIME_EXT[mime]) {
+      res.status(400).json({ error: 'Unsupported status media type' });
+      return;
+    }
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (buffer.length === 0 || buffer.length > 15 * 1024 * 1024) {
+      res.status(400).json({ error: 'Status media empty or exceeds 15 MB limit' });
+      return;
+    }
+    try {
+      const me = await resolveDbUser(req);
+      const expHeader = Number(req.headers['x-expires-at'] || 0);
+      const expiresAt =
+        Number.isFinite(expHeader) && expHeader > Date.now()
+          ? Math.min(expHeader, Date.now() + STATUS_RELAY_TTL_MS)
+          : Date.now() + STATUS_RELAY_TTL_MS;
+      const entry: RelayMediaEntry = {
+        mediaId,
+        conversationId: 0,
+        senderId: me.id,
+        size: buffer.length,
+        mime,
+        fileName,
+        pendingRecipients: new Set(),
+        expiresAt,
+        isStatus: true,
+      };
+      persistRelayEntry(entry, buffer);
+      mediaRelayStore.set(mediaId, entry);
+      pruneRelayStore();
+      res.json({
+        mediaUrl: `local:${mediaId}`,
+        mime,
+        fileName,
+        size: buffer.length,
+      });
+    } catch (err) {
+      console.error('POST /api/statuses/relay error:', err);
+      res.status(500).json({ error: 'Status relay failed' });
+    }
+  }
+);
+
+app.get('/api/statuses/relay/:mediaId', requireAuth, async (req: AuthRequest, res) => {
+  const mediaId = String(req.params.mediaId || '');
+  const entry = loadRelayEntryFromDisk(mediaId);
+  if (!entry || !entry.isStatus || entry.expiresAt <= Date.now()) {
+    if (entry && entry.expiresAt <= Date.now()) {
+      mediaRelayStore.delete(mediaId);
+      removeRelayFiles(mediaId);
+    }
+    res.status(404).json({ error: 'Status media expired or unavailable' });
+    return;
+  }
+  try {
+    const buf =
+      entry.buffer ||
+      (entry.filePath && fs.existsSync(entry.filePath) ? fs.readFileSync(entry.filePath) : null);
+    if (!buf) {
+      mediaRelayStore.delete(mediaId);
+      removeRelayFiles(mediaId);
+      res.status(404).json({ error: 'Status media expired or unavailable' });
+      return;
+    }
+    res.setHeader('Content-Type', entry.mime);
+    res.setHeader('X-File-Name', encodeURIComponent(entry.fileName));
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(buf);
+  } catch (err) {
+    console.error('GET /api/statuses/relay error:', err);
+    res.status(500).json({ error: 'Could not retrieve status media' });
   }
 });
 
@@ -4181,7 +4483,7 @@ app.post('/api/ai/assistant', requireAuth, rateLimit(25), async (req: AuthReques
       model: 'gemini-helium',
       input: fullInput,
       system_instruction:
-        'You are the helpful, concise in-app AI Assistant inside ChatHub, a modern messaging app. Respond clearly and helpfully in plain text.',
+        'You are the helpful, concise in-app AI Assistant inside VibeChat, a modern messaging app. Respond clearly and helpfully in plain text.',
       store: false,
     });
     res.json({ reply: interaction.output_text ?? 'Sorry, I could not generate a reply.' });
@@ -4324,7 +4626,7 @@ memoryPruneTimer.unref();
 
 wss.on('connection', async (ws, req) => {
   let authedUserId: number | null = null;
-  let authedName = 'ChatHub User';
+  let authedName = 'VibeChat User';
   let authedAvatar: string | null = null;
 
   try {
@@ -4408,7 +4710,8 @@ wss.on('connection', async (ws, req) => {
       } else if (
         eventType === 'call:relay:audio' ||
         eventType === 'call:relay:video' ||
-        eventType === 'call:relay:ready'
+        eventType === 'call:relay:ready' ||
+        eventType === 'call:hand'
       ) {
         const convId = Number(data['conversationId']);
         const toUserId = Number(data['toUserId']);
@@ -4471,8 +4774,8 @@ wss.on('connection', async (ws, req) => {
           const isVideo = Boolean(data['isVideo']);
           void sendBackgroundPushToUsers([toUserId], {
             title: isVideo ? 'Incoming video call' : 'Incoming voice call',
-            body: `${authedName} is calling you on ChatHub`,
-            tag: `chathub-call-${authedUserId}`,
+            body: `${authedName} is calling you on VibeChat`,
+            tag: `vibechat-call-${authedUserId}`,
           });
         }
       } else if (
@@ -4535,7 +4838,7 @@ wss.on('connection', async (ws, req) => {
                 : `${convName} is in a Voice call`,
               body: `${authedName} started a call — Join Now`,
               conversationId: convId,
-              tag: `chathub-group-call-${convId}`,
+              tag: `vibechat-group-call-${convId}`,
             });
           }
         }
@@ -4589,11 +4892,11 @@ async function start() {
   }, 15_000).unref();
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`ChatHub server listening on http://0.0.0.0:${PORT}`);
+    console.log(`VibeChat server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
 start().catch((err) => {
-  console.error('Failed to start ChatHub server:', err);
+  console.error('Failed to start VibeChat server:', err);
   process.exit(1);
 });

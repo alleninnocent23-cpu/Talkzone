@@ -95,7 +95,7 @@ export async function getOrCreateUser(params: {
       params.displayName?.trim() ||
       (params.phone ? params.phone : '') ||
       safeEmail.split('@')[0]?.replace(/[._-]+/g, ' ') ||
-      'ChatHub User';
+      'VibeChat User';
 
     const rawSlug = params.phone
       ? `tz${params.phone.replace(/\D/g, '').slice(-6)}`
@@ -115,7 +115,7 @@ export async function getOrCreateUser(params: {
         username: uniqueUsername,
         displayName: baseName.slice(0, 60),
         avatarUrl: params.avatarUrl || null,
-        bio: 'Available on ChatHub',
+        bio: 'Available on VibeChat',
       })
       .onConflictDoUpdate({
         target: users.uid,

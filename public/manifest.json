@@ -1,6 +1,6 @@
 {
-  "name": "ChatHub",
-  "short_name": "ChatHub",
+  "name": "VibeChat",
+  "short_name": "VibeChat",
   "description": "Real-time messaging, groups, communities, status updates, and live calling.",
   "start_url": "/",
   "display": "standalone",
@@ -8,7 +8,7 @@
   "theme_color": "#0c0d0c",
   "icons": [
     {
-      "src": "/assets/chathub-logo.jpg",
+      "src": "/assets/vibechat-logo.jpg",
       "sizes": "512x512",
       "type": "image/jpeg",
       "purpose": "any maskable"

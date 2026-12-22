@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Camera,
   Film,
   Image as ImageIcon,
   Loader2,
+  Mic,
   Plus,
+  RefreshCw,
+  Square,
   Trash2,
   Type,
   X,
@@ -15,8 +19,6 @@ import {
   createLocalMediaId,
   dataUrlToBlob,
   deleteDeviceMedia,
-  registerRemoteLocalMediaAlias,
-  removeRemoteLocalMediaAlias,
   saveDeviceMedia,
 } from '../lib/deviceMedia';
 import {
@@ -33,6 +35,7 @@ interface DraftSlide {
   file?: File;
   previewUrl?: string;
   mime?: string;
+  isVoice?: boolean;
   caption: string;
   backgroundColor: string;
   durationMs: number;
@@ -64,14 +67,164 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
   const [activeIdx, setActiveIdx] = useState(0);
   const [posting, setPosting] = useState(false);
   const [addingMedia, setAddingMedia] = useState(false);
+  const [recordMode, setRecordMode] = useState<'voice' | 'video' | null>(null);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSec, setRecordSec] = useState(0);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const mediaInputRef = useRef<HTMLInputElement>(null);
   const previewUrlsRef = useRef<string[]>([]);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recStreamRef = useRef<MediaStream | null>(null);
+  const recChunksRef = useRef<Blob[]>([]);
+  const recTimerRef = useRef<number | null>(null);
+  const camPreviewRef = useRef<HTMLVideoElement>(null);
+  const recordStartedAtRef = useRef<number>(0);
+
+  const stopRecorderStreams = () => {
+    if (recTimerRef.current !== null) {
+      window.clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      try {
+        recorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    recorderRef.current = null;
+    if (recStreamRef.current) {
+      recStreamRef.current.getTracks().forEach((t) => t.stop());
+      recStreamRef.current = null;
+    }
+    setIsRecording(false);
+    setRecordSec(0);
+  };
 
   useEffect(() => {
     return () => {
+      stopRecorderStreams();
       previewUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
     };
   }, []);
+
+  const appendRecordedSlide = (blob: Blob, mode: 'voice' | 'video', elapsedMs: number) => {
+    const mime =
+      blob.type || (mode === 'voice' ? 'audio/webm' : 'video/webm');
+    const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+    const file = new File([blob], `status-${mode}-${Date.now()}.${ext}`, { type: mime });
+    const previewUrl = URL.createObjectURL(file);
+    previewUrlsRef.current.push(previewUrl);
+    const slide: DraftSlide = {
+      id: createLocalMediaId(),
+      type: 'video',
+      isVoice: mode === 'voice',
+      file,
+      previewUrl,
+      mime,
+      caption: '',
+      backgroundColor: mode === 'voice' ? STATUS_COLORS[0] : '#000000',
+      durationMs: Math.max(2000, Math.min(mode === 'voice' ? 60_000 : 30_000, elapsedMs)),
+    };
+    setSlides((prev) => {
+      const isOnlyEmptyStarter =
+        prev.length === 1 && prev[0].type === 'text' && !prev[0].caption.trim();
+      const next = isOnlyEmptyStarter ? [slide] : [...prev, slide];
+      setActiveIdx(isOnlyEmptyStarter ? 0 : prev.length);
+      return next;
+    });
+  };
+
+  const openVoiceRecorder = async () => {
+    stopRecorderStreams();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recStreamRef.current = stream;
+      setRecordMode('voice');
+      recChunksRef.current = [];
+      const mr = new MediaRecorder(stream);
+      recorderRef.current = mr;
+      mr.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) recChunksRef.current.push(e.data);
+      };
+      mr.onstop = () => {
+        const chunks = recChunksRef.current;
+        const elapsed = Date.now() - recordStartedAtRef.current;
+        if (chunks.length > 0 && elapsed > 400) {
+          const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+          appendRecordedSlide(blob, 'voice', elapsed);
+        }
+        recChunksRef.current = [];
+        setRecordMode(null);
+      };
+      recordStartedAtRef.current = Date.now();
+      mr.start();
+      setIsRecording(true);
+      setRecordSec(0);
+      recTimerRef.current = window.setInterval(() => {
+        const s = Math.floor((Date.now() - recordStartedAtRef.current) / 1000);
+        setRecordSec(s);
+        if (s >= 60) {
+          stopRecorderStreams();
+        }
+      }, 250);
+    } catch {
+      onNotify('Microphone blocked', 'Allow microphone access to record a voice status.');
+    }
+  };
+
+  const openVideoRecorder = async (nextFacing: 'user' | 'environment' = facingMode) => {
+    stopRecorderStreams();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: nextFacing },
+        audio: true,
+      });
+      recStreamRef.current = stream;
+      setFacingMode(nextFacing);
+      setRecordMode('video');
+      window.setTimeout(() => {
+        if (camPreviewRef.current) {
+          camPreviewRef.current.srcObject = stream;
+          void camPreviewRef.current.play().catch(() => {});
+        }
+      }, 80);
+    } catch {
+      onNotify('Camera blocked', 'Allow camera & microphone access to record a video status.');
+    }
+  };
+
+  const startVideoCapture = () => {
+    const stream = recStreamRef.current;
+    if (!stream || isRecording) return;
+    recChunksRef.current = [];
+    const mr = new MediaRecorder(stream);
+    recorderRef.current = mr;
+    mr.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) recChunksRef.current.push(e.data);
+    };
+    mr.onstop = () => {
+      const chunks = recChunksRef.current;
+      const elapsed = Date.now() - recordStartedAtRef.current;
+      if (chunks.length > 0 && elapsed > 400) {
+        const blob = new Blob(chunks, { type: mr.mimeType || 'video/webm' });
+        appendRecordedSlide(blob, 'video', elapsed);
+      }
+      recChunksRef.current = [];
+      setRecordMode(null);
+    };
+    recordStartedAtRef.current = Date.now();
+    mr.start();
+    setIsRecording(true);
+    setRecordSec(0);
+    recTimerRef.current = window.setInterval(() => {
+      const s = Math.floor((Date.now() - recordStartedAtRef.current) / 1000);
+      setRecordSec(s);
+      if (s >= 30) {
+        stopRecorderStreams();
+      }
+    }, 250);
+  };
 
   const current = slides[Math.min(activeIdx, slides.length - 1)];
 
@@ -168,7 +321,6 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
 
     setPosting(true);
     const savedTempIds: string[] = [];
-    const savedAliases: string[] = [];
     try {
       const finalSlides: StatusSlide[] = [];
       const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
@@ -176,11 +328,11 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
       for (const s of valid) {
         if ((s.type === 'image' || s.type === 'video') && s.file) {
           if (!navigator.onLine) {
-            throw new Error('Connect to the internet to share photo or video statuses with everyone.');
+            throw new Error('Connect to the internet to share status updates with everyone.');
           }
           const mediaId = `sts-${createLocalMediaId()}`;
-          const rawMime = s.mime || s.file.type || (s.type === 'video' ? 'video/mp4' : 'image/jpeg');
-          const fileName = s.file.name || `status-${s.type}.${s.type === 'video' ? 'mp4' : 'jpg'}`;
+          const rawMime = s.mime || s.file.type || (s.isVoice ? 'audio/webm' : s.type === 'video' ? 'video/mp4' : 'image/jpeg');
+          const fileName = s.file.name || `status-${s.isVoice ? 'voice' : s.type}.${s.isVoice ? 'webm' : s.type === 'video' ? 'mp4' : 'jpg'}`;
 
           let uploadBlob: Blob = s.file;
           let uploadMime = rawMime;
@@ -201,17 +353,22 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
 
           await saveDeviceMedia(mediaId, uploadBlob, uploadMime, fileName, { expiresAt });
           savedTempIds.push(mediaId);
-          const uploaded = await api.uploadFile(uploadBlob, fileName, uploadMime);
-          registerRemoteLocalMediaAlias(uploaded.url, mediaId, s.type === 'video', expiresAt);
-          savedAliases.push(uploaded.url);
+          const relayed = await api.uploadStatusRelay(
+            mediaId,
+            uploadBlob,
+            fileName,
+            uploadMime,
+            expiresAt
+          );
 
           finalSlides.push({
             id: s.id,
             type: s.type,
-            mediaUrl: uploaded.url,
-            mime: uploaded.mime || uploadMime,
+            ...(s.isVoice ? { isVoice: true } : {}),
+            mediaUrl: relayed.mediaUrl,
+            mime: relayed.mime || uploadMime,
             caption: s.caption.trim(),
-            backgroundColor: '#000000',
+            backgroundColor: s.isVoice ? s.backgroundColor || STATUS_COLORS[0] : '#000000',
             durationMs: s.durationMs,
           });
         } else {
@@ -239,13 +396,10 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
       onNotify(
         'Status posted',
         finalSlides.length > 1
-          ? `${finalSlides.length} slides shared · auto-deletes everywhere after 24h.`
-          : 'Shared · auto-deletes online and on your phone after 24h.'
+          ? `${finalSlides.length} slides saved on device · auto-deletes after 24h.`
+          : 'Saved on sender & viewer phones · auto-deletes after 24h.'
       );
     } catch (err) {
-      for (const url of savedAliases) {
-        removeRemoteLocalMediaAlias(url);
-      }
       for (const id of savedTempIds) {
         await deleteDeviceMedia(id).catch(() => {});
       }
@@ -264,23 +418,111 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
     >
       {/* Full-screen active slide preview */}
       <div className="absolute inset-0 flex items-center justify-center">
-        {current.type === 'image' && current.previewUrl && (
-          <img
-            src={current.previewUrl}
-            alt="Status slide preview"
-            className="w-full h-full object-contain"
-          />
-        )}
-        {current.type === 'video' && current.previewUrl && (
-          <video
-            key={current.previewUrl}
-            src={current.previewUrl}
-            playsInline
-            autoPlay
-            loop
-            muted
-            className="w-full h-full object-contain bg-black"
-          />
+        {recordMode === 'video' ? (
+          <div className="relative w-full h-full bg-black">
+            <video
+              ref={camPreviewRef}
+              playsInline
+              autoPlay
+              muted
+              className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''}`}
+            />
+            <div className="absolute bottom-24 inset-x-0 flex items-center justify-center gap-6 z-30">
+              <button
+                type="button"
+                onClick={() => void openVideoRecorder(facingMode === 'user' ? 'environment' : 'user')}
+                className="w-12 h-12 rounded-full bg-black/60 border border-white/25 flex items-center justify-center text-white"
+              >
+                <RefreshCw className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (isRecording) stopRecorderStreams();
+                  else startVideoCapture();
+                }}
+                className={`w-18 h-18 rounded-full border-4 border-white flex items-center justify-center shadow-2xl ${
+                  isRecording ? 'bg-red-500 animate-pulse' : 'bg-red-600/90'
+                }`}
+                aria-label={isRecording ? 'Stop recording' : 'Start recording video'}
+              >
+                {isRecording ? (
+                  <Square className="w-6 h-6 fill-white text-white" />
+                ) : (
+                  <div className="w-7 h-7 rounded-full bg-white" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopRecorderStreams();
+                  setRecordMode(null);
+                }}
+                className="w-12 h-12 rounded-full bg-black/60 border border-white/25 flex items-center justify-center text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {isRecording && (
+              <div className="absolute top-20 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1 rounded-full bg-red-600 text-white text-[12px] font-bold tabular-nums flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-white animate-ping" />
+                REC 0:{String(recordSec).padStart(2, '0')} / 0:30
+              </div>
+            )}
+          </div>
+        ) : recordMode === 'voice' ? (
+          <div
+            className="w-full h-full flex flex-col items-center justify-center gap-6 px-6"
+            style={{ backgroundColor: STATUS_COLORS[0] }}
+          >
+            <div className="w-24 h-24 rounded-full bg-[#25d366]/25 border-2 border-[#25d366] flex items-center justify-center animate-pulse">
+              <Mic className="w-10 h-10 text-[#25d366]" />
+            </div>
+            <p className="text-[28px] font-bold tabular-nums">
+              0:{String(recordSec).padStart(2, '0')}
+            </p>
+            <p className="text-[13px] text-white/80">Recording voice status (max 60s)…</p>
+            <button
+              type="button"
+              onClick={() => stopRecorderStreams()}
+              className="px-6 h-12 rounded-full bg-[#25d366] text-[#052e16] font-bold text-[14px] flex items-center gap-2 shadow-lg"
+            >
+              <Square className="w-4 h-4 fill-current" /> Done recording
+            </button>
+          </div>
+        ) : (
+          <>
+            {current.type === 'image' && current.previewUrl && (
+              <img
+                src={current.previewUrl}
+                alt="Status slide preview"
+                className="w-full h-full object-contain"
+              />
+            )}
+            {current.type === 'video' && current.isVoice && current.previewUrl && (
+              <div
+                className="w-full h-full flex flex-col items-center justify-center gap-4 px-8"
+                style={{ backgroundColor: current.backgroundColor || STATUS_COLORS[0] }}
+              >
+                <div className="w-20 h-20 rounded-full bg-white/15 border border-white/25 flex items-center justify-center">
+                  <Mic className="w-9 h-9 text-[#25d366]" />
+                </div>
+                <p className="text-[15px] font-semibold">Voice Status · {formatDurationBadge(current.durationMs)}</p>
+                <audio src={current.previewUrl} controls className="w-full max-w-xs" />
+              </div>
+            )}
+            {current.type === 'video' && !current.isVoice && current.previewUrl && (
+              <video
+                key={current.previewUrl}
+                src={current.previewUrl}
+                playsInline
+                autoPlay
+                loop
+                muted
+                className="w-full h-full object-contain bg-black"
+              />
+            )}
+          </>
         )}
       </div>
 
@@ -310,6 +552,26 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
                 aria-label="Pick background color"
               />
             ))}
+
+          <button
+            type="button"
+            onClick={() => void openVoiceRecorder()}
+            aria-label="Record voice status"
+            title="Record voice status"
+            className="w-9 h-9 rounded-full liquid-glass-btn text-white flex items-center justify-center"
+          >
+            <Mic className="w-4 h-4 text-[#25d366]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void openVideoRecorder()}
+            aria-label="Record video status"
+            title="Record video status"
+            className="w-9 h-9 rounded-full liquid-glass-btn text-white flex items-center justify-center"
+          >
+            <Camera className="w-4 h-4 text-sky-300" />
+          </button>
 
           <button
             type="button"
@@ -402,7 +664,11 @@ export const StatusEditorModal: React.FC<StatusEditorModalProps> = ({
                   )}
                   {s.type === 'video' && (
                     <div className="w-full h-full flex items-center justify-center bg-zinc-900">
-                      <Film className="w-4 h-4 text-[#25d366]" />
+                      {s.isVoice ? (
+                        <Mic className="w-4 h-4 text-[#25d366]" />
+                      ) : (
+                        <Film className="w-4 h-4 text-[#25d366]" />
+                      )}
                     </div>
                   )}
                   {s.type === 'text' && (

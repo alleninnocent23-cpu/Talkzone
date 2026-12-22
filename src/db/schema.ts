@@ -19,7 +19,7 @@ export const users = pgTable(
     username: text('username').unique(),
     displayName: text('display_name').notNull(),
     phone: text('phone'),
-    bio: text('bio').notNull().default('Available on ChatHub'),
+    bio: text('bio').notNull().default('Available on VibeChat'),
     avatarUrl: text('avatar_url'),
     isOnline: boolean('is_online').notNull().default(false),
     lastSeenAt: timestamp('last_seen_at').defaultNow(),

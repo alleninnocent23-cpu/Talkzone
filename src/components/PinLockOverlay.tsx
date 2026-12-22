@@ -84,12 +84,12 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
       <div className="flex flex-col items-center text-center">
         <img
           src={TALKZONE_LOGO_URL}
-          alt="ChatHub"
+          alt="VibeChat"
           className="w-16 h-16 rounded-2xl object-cover bg-black mb-5"
         />
         <div className="flex items-center gap-2 text-zinc-200 font-semibold text-[18px]">
           <Lock className="w-4 h-4 text-[#25d366]" />
-          <span>ChatHub locked</span>
+          <span>VibeChat locked</span>
         </div>
         <p className="text-[13px] text-zinc-400 mt-1">
           {biometricEnabled && !hasAppLock

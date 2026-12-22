@@ -44,7 +44,7 @@ function formatMessageText(msg: ChatMessage): string {
 export function exportConversationAsText(convName: string, messages: ChatMessage[]): void {
   const dateTag = new Date().toISOString().slice(0, 10);
   const lines = [
-    `ChatHub Transcript — ${convName}`,
+    `VibeChat Transcript — ${convName}`,
     `Exported on ${new Date().toLocaleString()}`,
     `Messages: ${messages.length}`,
     '------------------------------------------------------------',
@@ -58,7 +58,7 @@ export function exportConversationAsText(convName: string, messages: ChatMessage
 
   triggerDownload(
     lines.join('\n'),
-    `chathub-${safeFileSlug(convName)}-${dateTag}.txt`,
+    `vibechat-${safeFileSlug(convName)}-${dateTag}.txt`,
     'text/plain;charset=utf-8'
   );
 }
@@ -79,7 +79,7 @@ export function exportConversationAsHtml(convName: string, messages: ChatMessage
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ChatHub Archive — ${escapeHtml(convName)}</title>
+<title>VibeChat Archive — ${escapeHtml(convName)}</title>
 <style>
   body { background:#0c0d0c; color:#f4f5f4; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; margin:0; padding:24px; line-height:1.45; }
   .wrap { max-width:760px; margin:0 auto; }
@@ -102,7 +102,7 @@ export function exportConversationAsHtml(convName: string, messages: ChatMessage
 
   triggerDownload(
     html,
-    `chathub-${safeFileSlug(convName)}-${dateTag}.html`,
+    `vibechat-${safeFileSlug(convName)}-${dateTag}.html`,
     'text/html;charset=utf-8'
   );
 }
@@ -138,7 +138,7 @@ export async function exportAllChatsBackup(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ChatHub Full Backup — ${dateTag}</title>
+<title>VibeChat Full Backup — ${dateTag}</title>
 <style>
   body { background:#0c0d0c; color:#f4f5f4; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; margin:0; padding:24px; line-height:1.45; }
   .wrap { max-width:800px; margin:0 auto; }
@@ -154,13 +154,13 @@ export async function exportAllChatsBackup(
 </head>
 <body>
   <div class="wrap">
-    <h1>ChatHub Full Backup</h1>
+    <h1>VibeChat Full Backup</h1>
     <div class="sub">Exported ${escapeHtml(new Date().toLocaleString())} · ${conversations.length} chats · ${totalMessages} messages</div>
     ${sections.join('\n')}
   </div>
 </body>
 </html>`;
 
-  triggerDownload(html, `chathub-backup-${dateTag}.html`, 'text/html;charset=utf-8');
+  triggerDownload(html, `vibechat-backup-${dateTag}.html`, 'text/html;charset=utf-8');
   return totalMessages;
 }

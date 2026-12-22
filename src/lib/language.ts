@@ -32,9 +32,9 @@ export const SUPPORTED_LANGUAGES: LanguageOption[] = [
   { code: 'pl', name: 'Polish', nativeName: 'Polski', regionHint: 'Poland' },
 ];
 
-const LANG_KEY = 'chathub_preferred_lang_v1';
-const SETUP_DONE_KEY = 'chathub_lang_setup_done_v1';
-const AUTO_OFFER_KEY = 'chathub_auto_translate_hint_v1';
+const LANG_KEY = 'vibechat_preferred_lang_v1';
+const SETUP_DONE_KEY = 'vibechat_lang_setup_done_v1';
+const AUTO_OFFER_KEY = 'vibechat_auto_translate_hint_v1';
 
 const listeners = new Set<() => void>();
 

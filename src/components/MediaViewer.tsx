@@ -44,7 +44,7 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
           {!viewOnce && (
             <a
               href={resolvedUrl}
-              download={name || 'chathub-media'}
+              download={name || 'vibechat-media'}
               className="w-10 h-10 rounded-full liquid-glass-btn text-white flex items-center justify-center"
               aria-label="Download media"
             >

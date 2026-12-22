@@ -161,7 +161,7 @@ export async function saveDeviceMedia(
     mediaId,
     blob: stableBlob,
     mime: normalizedMime,
-    fileName: fileName || 'chathub-media',
+    fileName: fileName || 'vibechat-media',
     size: stableBlob.size,
     savedAt: Date.now(),
     ...(opts?.expiresAt ? { expiresAt: opts.expiresAt } : {}),
@@ -227,9 +227,16 @@ export async function deleteDeviceMedia(mediaId: string): Promise<void> {
   }
 }
 
+export async function deleteDeviceMediaBatch(mediaIds: string[]): Promise<void> {
+  const unique = Array.from(new Set(mediaIds.filter(Boolean)));
+  for (const id of unique) {
+    await deleteDeviceMedia(id);
+  }
+}
+
 export async function downloadDeviceMedia(
   mediaId: string,
-  fallbackName = 'chathub-media'
+  fallbackName = 'vibechat-media'
 ): Promise<boolean> {
   const record = await getDeviceMedia(mediaId);
   if (!record) return false;
@@ -260,6 +267,41 @@ export async function getDeviceStorageUsage(): Promise<{
     });
   } catch {
     return { count: 0, totalBytes: 0 };
+  }
+}
+
+export async function listAllDeviceMedia(): Promise<
+  Array<{
+    mediaId: string;
+    mime: string;
+    fileName: string;
+    size: number;
+    savedAt: number;
+    expiresAt?: number;
+  }>
+> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as StoredDeviceMedia[]) || [];
+        resolve(
+          items.map((item) => ({
+            mediaId: item.mediaId,
+            mime: item.mime || 'application/octet-stream',
+            fileName: item.fileName || 'media',
+            size: item.size || item.blob?.size || 0,
+            savedAt: item.savedAt || 0,
+            ...(item.expiresAt ? { expiresAt: item.expiresAt } : {}),
+          }))
+        );
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
   }
 }
 
@@ -308,7 +350,7 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-const LOCAL_ALIAS_KEY = 'chathub_local_media_aliases_v1';
+const LOCAL_ALIAS_KEY = 'vibechat_local_media_aliases_v1';
 
 const STATUS_MEDIA_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -319,7 +361,7 @@ interface LocalAliasEntry {
   pinned?: boolean;
 }
 
-const AVATAR_POSTERS_KEY = 'chathub_avatar_posters_v1';
+const AVATAR_POSTERS_KEY = 'vibechat_avatar_posters_v1';
 
 function readAliasMap(): Record<string, LocalAliasEntry> {
   try {

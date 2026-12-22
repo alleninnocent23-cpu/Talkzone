@@ -63,13 +63,13 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
           mediaId,
           fetched.blob,
           fetched.mime || mime || (mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
-          fetched.fileName || fileName || 'chathub-media'
+          fetched.fileName || fileName || 'vibechat-media'
         );
-        // Tell server this phone has saved its copy so relay can wipe it immediately
-        api.ackRelayMedia(mediaId).catch(() => {});
         const savedUrl = await getDeviceMediaUrl(mediaId);
         if (!alive) return;
         if (savedUrl) {
+          // Only tell the temporary relay to wipe its copy AFTER this phone confirms save
+          api.ackRelayMedia(mediaId).catch(() => {});
           setResolvedUrl(savedUrl);
           setStatus('ready');
         } else {
@@ -155,11 +155,11 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
             onClick={(e) => {
               e.stopPropagation();
               if (localRef) {
-                downloadDeviceMedia(mediaId, fileName || 'chathub-video.mp4');
+                downloadDeviceMedia(mediaId, fileName || 'vibechat-video.mp4');
               } else {
                 const a = document.createElement('a');
                 a.href = resolvedUrl;
-                a.download = fileName || 'chathub-video.mp4';
+                a.download = fileName || 'vibechat-video.mp4';
                 a.click();
               }
             }}
@@ -192,7 +192,7 @@ export const LocalMedia: React.FC<LocalMediaProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => downloadDeviceMedia(mediaId, fileName || 'chathub-photo.jpg')}
+            onClick={() => downloadDeviceMedia(mediaId, fileName || 'vibechat-photo.jpg')}
             className="inline-flex items-center gap-1 hover:text-white"
           >
             <Download className="w-2.5 h-2.5" /> Save

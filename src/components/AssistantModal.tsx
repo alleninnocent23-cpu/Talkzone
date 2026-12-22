@@ -54,7 +54,7 @@ export const AssistantModal: React.FC<AssistantModalProps> = ({ initialPrompt, o
               <Sparkles className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="text-[15px] font-semibold text-white">ChatHub AI</h3>
+              <h3 className="text-[15px] font-semibold text-white">VibeChat AI</h3>
               <p className="text-[11.5px] text-zinc-400">Draft replies, summarize, or ask anything</p>
             </div>
           </div>

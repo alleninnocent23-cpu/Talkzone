@@ -526,7 +526,7 @@ export const LinkActionModal: React.FC<{
               className="w-full min-h-[48px] rounded-2xl liquid-glass-active text-[#0d0e0d] font-semibold text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
             >
               <Play className="w-4 h-4" />
-              <span>Play inside ChatHub</span>
+              <span>Play inside VibeChat</span>
             </button>
           ) : null}
 
@@ -749,7 +749,7 @@ export const InAppLinkViewerModal: React.FC<{
         ) : mediaFailed ? (
           <div className="p-6 text-center max-w-xs space-y-3">
             <Globe className="w-10 h-10 text-zinc-500 mx-auto" />
-            <p className="text-[14px] font-semibold text-white">Couldn’t load inside ChatHub</p>
+            <p className="text-[14px] font-semibold text-white">Couldn’t load inside VibeChat</p>
             <p className="text-[12px] text-zinc-400">
               This site blocks embedded viewing. Open it directly in your browser instead.
             </p>
@@ -809,7 +809,7 @@ export const InAppLinkViewerModal: React.FC<{
       <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 bg-[#121312] border-t border-white/[0.1] text-[12px]">
         <span className="text-zinc-400 truncate">
           {isEmbeddableMedia
-            ? 'Playing inside ChatHub'
+            ? 'Playing inside VibeChat'
             : 'Sites like Google block embeds'}
         </span>
         <a

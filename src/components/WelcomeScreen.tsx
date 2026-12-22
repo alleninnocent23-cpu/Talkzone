@@ -5,7 +5,7 @@ import {
   Pause,
   Play,
 } from 'lucide-react';
-import chathubLogo from '../assets/images/chathub_logo_1797774586860.jpg';
+import vibechatLogo from '../assets/images/vibechat_logo_1797774586860.jpg';
 import {
   WelcomePhoneShowcase,
   type WelcomeSlideId,
@@ -259,12 +259,12 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({ onComplete }) => {
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5 min-w-0">
               <img
-                src={chathubLogo}
-                alt="ChatHub logo"
+                src={vibechatLogo}
+                alt="VibeChat logo"
                 className="w-8 h-8 rounded-[10px] object-cover shrink-0 border border-white/[0.14]"
               />
               <span className="text-[16px] font-semibold tracking-[-0.02em] text-white whitespace-nowrap shrink-0 drop-shadow">
-                ChatHub
+                VibeChat
               </span>
             </div>
 

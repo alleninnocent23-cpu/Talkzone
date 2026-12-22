@@ -63,7 +63,7 @@ export const ChatList: React.FC<ChatListProps> = ({
   onAvatarClick,
   onAction,
   emptyTitle = 'No chats yet',
-  emptyHint = 'Tap + above to find someone on ChatHub or start a group.',
+  emptyHint = 'Tap + above to find someone on VibeChat or start a group.',
 }) => {
   const [menuId, setMenuId] = useState<number | null>(null);
   const [folderMenuId, setFolderMenuId] = useState<number | null>(null);
@@ -94,6 +94,7 @@ export const ChatList: React.FC<ChatListProps> = ({
           body: msg.body,
           peerPublicKeyJwk: c.otherUser?.publicKeyJwk,
           cacheKey: `msg:${msg.id}`,
+          msgId: msg.id,
         });
         return [key, res.text] as const;
       })

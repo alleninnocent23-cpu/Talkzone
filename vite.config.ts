@@ -5,10 +5,45 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const pkgPath = path.resolve(__dirname, 'package.json');
+  let appVersion = '2.5.0';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: string };
+    if (pkg.version && pkg.version !== '0.0.0') appVersion = pkg.version;
+  } catch {
+    // use default version
+  }
+  const builtAt = new Date().toISOString();
+  const buildId = `${appVersion}-${Date.now().toString(36)}`;
+
   return {
+    define: {
+      __VIBECHAT_VERSION__: JSON.stringify(appVersion),
+      __VIBECHAT_BUILD_ID__: JSON.stringify(buildId),
+    },
     plugins: [
       react(),
       tailwindcss(),
+      // Writes dist/version.json on every build so clients detect updates automatically
+      {
+        name: 'vibechat-version-manifest',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const distDir = path.resolve(__dirname, 'dist');
+          if (!fs.existsSync(distDir)) return;
+          const manifest = {
+            version: appVersion,
+            buildId,
+            builtAt,
+          };
+          fs.writeFileSync(
+            path.join(distDir, 'version.json'),
+            JSON.stringify(manifest, null, 2),
+            'utf-8'
+          );
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

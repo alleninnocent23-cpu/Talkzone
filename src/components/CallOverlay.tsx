@@ -18,6 +18,7 @@ import {
   Globe,
   Aperture,
   Sparkles,
+  Hand,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { api } from '../lib/api';
@@ -305,7 +306,10 @@ const VoiceWaveBars: React.FC<{ active: boolean; barCount?: number }> = ({
 const RemoteStreamView: React.FC<{
   peer: RemotePeerMedia;
   isVideo: boolean;
-}> = ({ peer, isVideo }) => {
+  handRaised?: boolean;
+  isSpotlight?: boolean;
+  onSelect?: () => void;
+}> = ({ peer, isVideo, handRaised, isSpotlight, onSelect }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const isSpeaking = useIsSpeaking(peer.stream, Boolean(peer.stream));
@@ -327,13 +331,24 @@ const RemoteStreamView: React.FC<{
 
   return (
     <div
+      onClick={onSelect}
       className={`relative rounded-[26px] overflow-hidden flex flex-col items-center justify-center min-h-[160px] transition-[border-color,box-shadow] duration-150 ${
-        isSpeaking
+        onSelect ? 'cursor-pointer' : ''
+      } ${
+        handRaised
+          ? 'bg-gradient-to-b from-amber-950/60 via-[#151713] to-[#0a0f0c] border border-amber-400/80 ring-2 ring-amber-400/60 shadow-[0_0_24px_rgba(251,191,36,0.3)]'
+          : isSpeaking || isSpotlight
           ? 'bg-gradient-to-b from-emerald-950/75 via-[#111915] to-[#0a0f0c] border border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_26px_rgba(37,211,102,0.45)]'
           : 'bg-gradient-to-b from-[#171b18] to-[#0d110e] border border-white/[0.1]'
       }`}
       style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
     >
+      {handRaised && (
+        <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-[#1a1302] text-[10.5px] font-bold shadow-lg">
+          <Hand className="w-3 h-3" />
+          <span>Hand raised</span>
+        </div>
+      )}
       {hasLiveVideoTrack ? (
         <video
           ref={videoRef}
@@ -414,6 +429,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const [remotePeers, setRemotePeers] = useState<RemotePeerMedia[]>([]);
   const [bgBlurOn, setBgBlurOn] = useState(false);
   const [beautyLightOn, setBeautyLightOn] = useState(false);
+  const [handRaised, setHandRaised] = useState(false);
+  const [raisedHands, setRaisedHands] = useState<Map<number, string>>(() => new Map());
+  const [handNotice, setHandNotice] = useState<string | null>(null);
+  const [spotlightMode, setSpotlightMode] = useState(false);
+  const [spotlightPeerId, setSpotlightPeerId] = useState<number | null>(null);
+  const handNoticeTimerRef = useRef<number | null>(null);
 
   const screenStreamRef = useRef<MediaStream | null>(null);
   const canShareScreen =
@@ -1227,6 +1248,22 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         const convId = Number(signal['conversationId']);
         if (convId !== call.conversationId) return;
 
+        if (type === 'call:hand' && fromId) {
+          const isRaised = Boolean(signal['raised']);
+          setRaisedHands((prev) => {
+            const next = new Map(prev);
+            if (isRaised) next.set(fromId, fromName);
+            else next.delete(fromId);
+            return next;
+          });
+          if (isRaised) {
+            if (handNoticeTimerRef.current) window.clearTimeout(handNoticeTimerRef.current);
+            setHandNotice(`${fromName} raised their hand`);
+            handNoticeTimerRef.current = window.setTimeout(() => setHandNotice(null), 3500);
+          }
+          return;
+        }
+
         if (type === 'call:relay:ready' && fromId) {
           setRemotePeers((prev) => {
             if (prev.some((p) => p.userId === fromId)) return prev;
@@ -1780,7 +1817,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     try {
       if (navigator.share) {
         await navigator.share({
-          title: `Join ${call.peerName} on ChatHub`,
+          title: `Join ${call.peerName} on VibeChat`,
           text: `Tap to join my ${call.isVideo ? 'video' : 'voice'} call: ${call.peerName}`,
           url: link,
         });
@@ -1997,6 +2034,25 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               {linkCopied ? <Check className="w-4 h-4" /> : <Link2 className="w-4 h-4" />}
             </button>
           ) : null}
+          {call.isGroup && (
+            <button
+              type="button"
+              onClick={() => {
+                setSpotlightMode((v) => {
+                  const next = !v;
+                  if (!next) setSpotlightPeerId(null);
+                  return next;
+                });
+              }}
+              aria-label={spotlightMode ? 'Exit spotlight view' : 'Speaker spotlight view'}
+              title={spotlightMode ? 'Grid view' : 'Speaker spotlight'}
+              className={`w-10 h-10 rounded-full flex items-center justify-center active:scale-95 transition-all ${
+                spotlightMode ? 'liquid-glass-green text-[#07130a]' : 'liquid-glass-btn text-white'
+              }`}
+            >
+              {spotlightMode ? <Columns2 className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+            </button>
+          )}
           {!call.isGroup ? (
             <button
               type="button"
@@ -2014,6 +2070,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           ) : null}
         </div>
       </div>
+      {handNotice && (
+        <div className="relative z-20 mx-auto mt-1 flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-400 text-[#1a1302] text-[12px] font-semibold shadow-lg">
+          <Hand className="w-3.5 h-3.5" />
+          <span>{handNotice}</span>
+        </div>
+      )}
 
       {useGroupSplitGrid ? (
         <div className="relative z-10 flex-1 min-h-0 my-3 flex flex-col gap-2.5 overflow-y-auto no-scrollbar">
@@ -2024,25 +2086,83 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             </p>
           </div>
           <div
-            className={`flex-1 min-h-0 grid gap-2.5 transition-all duration-200 ease-out ${
-              remotePeers.length === 0
-                ? 'grid-rows-1'
-                : remotePeers.length === 1
-                ? 'grid-rows-2'
-                : 'grid-cols-2 auto-rows-fr'
+            className={`flex-1 min-h-0 gap-2.5 transition-all duration-200 ease-out ${
+              spotlightMode && remotePeers.length > 0
+                ? 'flex flex-col'
+                : `grid ${
+                    remotePeers.length === 0
+                      ? 'grid-rows-1'
+                      : remotePeers.length === 1
+                      ? 'grid-rows-2'
+                      : 'grid-cols-2 auto-rows-fr'
+                  }`
             }`}
           >
-            {remotePeers.map((peer) => (
-              <RemoteStreamView key={peer.userId} peer={peer} isVideo={call.isVideo} />
-            ))}
+            {(() => {
+              const spotPeer =
+                spotlightMode && remotePeers.length > 0
+                  ? remotePeers.find((p) => p.userId === spotlightPeerId) || remotePeers[0]
+                  : null;
+              if (spotPeer) {
+                const restPeers = remotePeers.filter((p) => p.userId !== spotPeer.userId);
+                return (
+                  <>
+                    <div className="flex-1 min-h-[240px] flex flex-col">
+                      <RemoteStreamView
+                        peer={spotPeer}
+                        isVideo={call.isVideo}
+                        handRaised={raisedHands.has(spotPeer.userId)}
+                        isSpotlight
+                      />
+                    </div>
+                    {restPeers.length > 0 && (
+                      <div className="flex gap-2 overflow-x-auto no-scrollbar h-[120px] shrink-0">
+                        {restPeers.map((peer) => (
+                          <div key={peer.userId} className="w-[120px] h-full shrink-0 [&>div]:min-h-0 [&>div]:h-full">
+                            <RemoteStreamView
+                              peer={peer}
+                              isVideo={call.isVideo}
+                              handRaised={raisedHands.has(peer.userId)}
+                              onSelect={() => setSpotlightPeerId(peer.userId)}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              }
+              return remotePeers.map((peer) => (
+                <RemoteStreamView
+                  key={peer.userId}
+                  peer={peer}
+                  isVideo={call.isVideo}
+                  handRaised={raisedHands.has(peer.userId)}
+                  onSelect={() => {
+                    setSpotlightPeerId(peer.userId);
+                    setSpotlightMode(true);
+                  }}
+                />
+              ));
+            })()}
             <div
-              className={`relative rounded-[26px] overflow-hidden flex flex-col items-center justify-center min-h-[160px] transition-[border-color,box-shadow] duration-150 ${
-                localSpeaking
+              className={`relative rounded-[26px] overflow-hidden flex flex-col items-center justify-center ${
+                spotlightMode && remotePeers.length > 0 ? 'h-[112px] shrink-0' : 'min-h-[160px]'
+              } transition-[border-color,box-shadow] duration-150 ${
+                handRaised
+                  ? 'bg-gradient-to-b from-amber-950/60 via-[#151713] to-[#0a0f0c] border border-amber-400/80 ring-2 ring-amber-400/60 shadow-[0_0_24px_rgba(251,191,36,0.3)]'
+                  : localSpeaking
                   ? 'bg-gradient-to-b from-emerald-950/75 via-[#111915] to-[#0a0f0c] border border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_26px_rgba(37,211,102,0.45)]'
                   : 'bg-gradient-to-b from-[#171b18] to-[#0d110e] border border-white/[0.12]'
               }`}
               style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
             >
+              {handRaised && (
+                <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-[#1a1302] text-[10.5px] font-bold shadow-lg">
+                  <Hand className="w-3 h-3" />
+                  <span>Hand raised</span>
+                </div>
+              )}
               {call.isVideo ? (
                 <>
                   <video
@@ -2441,6 +2561,31 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                     </button>
                   )}
                 </>
+              )}
+              {call.isGroup && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !handRaised;
+                    setHandRaised(next);
+                    if (call.conversationId) {
+                      wsSend({
+                        type: 'call:hand',
+                        conversationId: call.conversationId,
+                        raised: next,
+                      });
+                    }
+                  }}
+                  aria-label={handRaised ? 'Lower hand' : 'Raise hand'}
+                  title={handRaised ? 'Lower hand' : 'Raise hand'}
+                  className={`w-13 h-13 rounded-full flex items-center justify-center transition-colors ${
+                    handRaised
+                      ? 'bg-amber-400 text-[#1a1302] shadow-[0_0_18px_rgba(251,191,36,0.45)]'
+                      : 'liquid-glass-btn text-white'
+                  }`}
+                >
+                  <Hand className="w-5 h-5" />
+                </button>
               )}
               <button
                 type="button"

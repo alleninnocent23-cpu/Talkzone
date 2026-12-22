@@ -55,6 +55,7 @@ import {
   XCircle,
   BarChart3,
   Ban,
+  AlarmClock,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -98,6 +99,7 @@ import {
 } from '../lib/appearance';
 import { collectAllChatThemes } from '../lib/cloudBackup';
 import { clearDraft, loadDraft, saveDraft } from '../lib/drafts';
+import { addMessageReminder } from '../lib/reminders';
 import { stickerHasSound, type StickerItem } from '../lib/stickers';
 import {
   NOTIFICATION_TONES,
@@ -234,7 +236,7 @@ const LocalFileAttachment: React.FC<{
       const resolved = resolveMediaUrl(mediaUrl);
       const a = document.createElement('a');
       a.href = resolved;
-      a.download = fileName || 'chathub-file';
+      a.download = fileName || 'vibechat-file';
       a.click();
       return;
     }
@@ -242,13 +244,13 @@ const LocalFileAttachment: React.FC<{
     const mediaId = extractLocalMediaId(mediaUrl);
     setDownloading(true);
     try {
-      const ok = await downloadDeviceMedia(mediaId, fileName || 'chathub-file');
+      const ok = await downloadDeviceMedia(mediaId, fileName || 'vibechat-file');
       if (ok) return;
 
       const relayed = await api.fetchRelayMedia(mediaId);
       await saveDeviceMedia(mediaId, relayed.blob, relayed.mime, relayed.fileName || fileName);
       api.ackRelayMedia(mediaId).catch(() => {});
-      await downloadDeviceMedia(mediaId, fileName || relayed.fileName || 'chathub-file');
+      await downloadDeviceMedia(mediaId, fileName || relayed.fileName || 'vibechat-file');
     } catch {
       onNotify('File is saved only on sender’s device right now');
     } finally {
@@ -405,6 +407,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [showScheduledList, setShowScheduledList] = useState(false);
   const [showGroupQr, setShowGroupQr] = useState(false);
+  const [showLocationSheet, setShowLocationSheet] = useState(false);
+  const [remindingMsg, setRemindingMsg] = useState<ChatMessage | null>(null);
+  const [remindCustomAt, setRemindCustomAt] = useState('');
+  const [liveNowTs, setLiveNowTs] = useState(() => Date.now());
+  const liveShareRef = useRef<{
+    messageId: number;
+    watchId: number;
+    expiresAt: number;
+    lastSentAt: number;
+    stopTimerId: number;
+  } | null>(null);
   const [activeLink, setActiveLink] = useState<{
     url: string;
     preview?: LinkPreviewData | null;
@@ -564,6 +577,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           body: m.body,
           peerPublicKeyJwk: conversation.otherUser?.publicKeyJwk,
           cacheKey: key,
+          msgId: m.id,
+          clientMsgId: m.clientMsgId,
         });
         return [key, res.text] as const;
       })
@@ -1836,8 +1851,85 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
-  const handleShareLocation = () => {
-    setShowAttach(false);
+  const stopLiveLocationWatch = (notifyStop = false) => {
+    const active = liveShareRef.current;
+    if (!active) return;
+    if (navigator.geolocation && active.watchId >= 0) {
+      navigator.geolocation.clearWatch(active.watchId);
+    }
+    window.clearTimeout(active.stopTimerId);
+    liveShareRef.current = null;
+    if (notifyStop) {
+      onNotify('Live location sharing ended');
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopLiveLocationWatch(false);
+    };
+  }, []);
+
+  const hasActiveLiveLocation = useMemo(
+    () =>
+      messages.some((m) => {
+        if (m.type !== 'location' || !m.metadata) return false;
+        const meta = m.metadata as { isLive?: boolean; liveActive?: boolean; expiresAt?: number };
+        return Boolean(meta.isLive && meta.liveActive && Number(meta.expiresAt) > Date.now());
+      }),
+    [messages]
+  );
+
+  useEffect(() => {
+    if (!hasActiveLiveLocation) return;
+    const id = window.setInterval(() => setLiveNowTs(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, [hasActiveLiveLocation]);
+
+  const formatLiveCountdown = (expiresAt: number) => {
+    const remMs = Math.max(0, expiresAt - liveNowTs);
+    const totalMin = Math.ceil(remMs / 60000);
+    if (totalMin >= 60) {
+      const h = Math.floor(totalMin / 60);
+      const m = totalMin % 60;
+      return `${h}h ${m}m left`;
+    }
+    return `${totalMin}m left`;
+  };
+
+  const handleStopLiveLocation = async (msg: ChatMessage) => {
+    const locMeta = (msg.metadata || {}) as {
+      lat?: number;
+      lng?: number;
+      expiresAt?: number;
+    };
+    const lat = Number(locMeta.lat) || 0;
+    const lng = Number(locMeta.lng) || 0;
+    if (liveShareRef.current?.messageId === msg.id) {
+      stopLiveLocationWatch(false);
+    }
+    const nextMeta = {
+      lat,
+      lng,
+      isLive: true,
+      liveActive: false,
+      expiresAt: locMeta.expiresAt || Date.now(),
+      updatedAt: Date.now(),
+    };
+    const nextBody = `Live location ended (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+    try {
+      await api.editMessage(msg.id, nextBody, nextMeta);
+      onMessagesChange((prev) =>
+        prev.map((m) => (m.id === msg.id ? { ...m, body: nextBody, metadata: nextMeta } : m))
+      );
+      onNotify('Stopped sharing live location');
+    } catch {
+      onNotify('Could not stop live location');
+    }
+  };
+
+  const sendLocationChoice = (liveMinutes: number | null) => {
+    setShowLocationSheet(false);
     if (!navigator.geolocation) {
       onNotify('Location is unavailable on this device.');
       return;
@@ -1847,21 +1939,85 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         try {
           const lat = pos.coords.latitude;
           const lng = pos.coords.longitude;
+          const isLive = Boolean(liveMinutes && liveMinutes > 0);
+          const now = Date.now();
+          const expiresAt = isLive ? now + (liveMinutes as number) * 60 * 1000 : undefined;
+          const meta: Record<string, unknown> = isLive
+            ? { lat, lng, isLive: true, liveActive: true, expiresAt, updatedAt: now }
+            : { lat, lng };
+          const bodyText = isLive
+            ? `Live location (${lat.toFixed(4)}, ${lng.toFixed(4)})`
+            : `Shared location (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
           const saved = await api.sendMessage(conversation.id, {
             type: 'location',
-            body: `Shared location (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
-            metadata: { lat, lng },
+            body: bodyText,
+            metadata: meta,
           });
           playChatSound('send');
           onMessagesChange((prev) =>
             prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
           );
+          if (isLive && expiresAt) {
+            stopLiveLocationWatch(false);
+            const stopTimerId = window.setTimeout(() => {
+              void handleStopLiveLocation({ ...saved, metadata: meta });
+            }, (liveMinutes as number) * 60 * 1000);
+            const watchId = navigator.geolocation.watchPosition(
+              (nextPos) => {
+                const state = liveShareRef.current;
+                if (!state || state.messageId !== saved.id) return;
+                const ts = Date.now();
+                if (ts >= state.expiresAt) {
+                  void handleStopLiveLocation({ ...saved, metadata: { ...meta, lat: nextPos.coords.latitude, lng: nextPos.coords.longitude } });
+                  return;
+                }
+                if (ts - state.lastSentAt < 15000) return;
+                state.lastSentAt = ts;
+                const nLat = nextPos.coords.latitude;
+                const nLng = nextPos.coords.longitude;
+                const nMeta = {
+                  lat: nLat,
+                  lng: nLng,
+                  isLive: true,
+                  liveActive: true,
+                  expiresAt: state.expiresAt,
+                  updatedAt: ts,
+                };
+                const nBody = `Live location (${nLat.toFixed(4)}, ${nLng.toFixed(4)})`;
+                void api
+                  .editMessage(saved.id, nBody, nMeta)
+                  .then(() => {
+                    onMessagesChange((prev) =>
+                      prev.map((m) =>
+                        m.id === saved.id ? { ...m, body: nBody, metadata: nMeta } : m
+                      )
+                    );
+                  })
+                  .catch(() => {});
+              },
+              () => {},
+              { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
+            );
+            liveShareRef.current = {
+              messageId: saved.id,
+              watchId,
+              expiresAt,
+              lastSentAt: now,
+              stopTimerId,
+            };
+            onNotify(`Sharing live location for ${liveMinutes === 60 ? '1 hour' : liveMinutes === 480 ? '8 hours' : `${liveMinutes} min`}`);
+          }
         } catch {
           onNotify('Could not share location.');
         }
       },
       () => onNotify('Location permission denied.')
     );
+  };
+
+  const handleShareLocation = () => {
+    setShowAttach(false);
+    setShowLocationSheet(true);
   };
 
   const handleCreatePoll = async (e: React.FormEvent) => {
@@ -2595,7 +2751,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           const totalVotes = pollOptions.reduce((sum, o) => sum + (o.votes?.length || 0), 0);
           const loc =
             msg.type === 'location' && msg.metadata
-              ? (msg.metadata as { lat?: number; lng?: number })
+              ? (msg.metadata as {
+                  lat?: number;
+                  lng?: number;
+                  isLive?: boolean;
+                  liveActive?: boolean;
+                  expiresAt?: number;
+                  updatedAt?: number;
+                })
               : null;
 
           const isSticker = Boolean(
@@ -2859,15 +3022,61 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       onNotify={onNotify}
                     />
                   ) : msg.type === 'location' && loc?.lat != null && loc?.lng != null ? (
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-1.5 text-[13px] font-medium">
-                        <MapPin className="w-4 h-4 text-[#25d366] shrink-0" />
-                        <span>Location pinned</span>
-                      </div>
-                      <p className="text-[11.5px] text-zinc-300 tabular-nums">
-                        {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
-                      </p>
-                    </div>
+                    (() => {
+                      const isLiveActive = Boolean(
+                        loc.isLive && loc.liveActive && Number(loc.expiresAt) > liveNowTs
+                      );
+                      const mapsUrl = `https://maps.google.com/?q=${loc.lat},${loc.lng}`;
+                      return (
+                        <div className="space-y-1.5 min-w-[195px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 text-[13px] font-semibold">
+                              <MapPin
+                                className={`w-4 h-4 shrink-0 ${
+                                  isLiveActive ? 'text-[#25d366] animate-pulse' : 'text-[#25d366]'
+                                }`}
+                              />
+                              <span>
+                                {loc.isLive
+                                  ? isLiveActive
+                                    ? 'Live location'
+                                    : 'Live location ended'
+                                  : 'Location pinned'}
+                              </span>
+                            </div>
+                            {isLiveActive && loc.expiresAt && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#25d366]/20 text-[#6ef7a2] text-[10px] font-semibold tabular-nums shrink-0">
+                                {formatLiveCountdown(Number(loc.expiresAt))}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11.5px] text-zinc-300 tabular-nums">
+                            {loc.lat.toFixed(5)}, {loc.lng.toFixed(5)}
+                          </p>
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <a
+                              href={mapsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/[0.1] hover:bg-white/[0.16] text-[11px] font-medium text-white transition-colors"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Open in Maps
+                            </a>
+                            {mine && isLiveActive && (
+                              <button
+                                type="button"
+                                onClick={() => void handleStopLiveLocation(msg)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-500/20 hover:bg-rose-500/30 text-[11px] font-semibold text-rose-300 transition-colors"
+                              >
+                                <Square className="w-2.5 h-2.5 fill-current" />
+                                Stop
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()
                   ) : msg.type === 'poll' ? (
                     <div className="min-w-[210px] space-y-2">
                       <div className="flex items-center gap-1.5 text-[13.5px] font-semibold">
@@ -3043,7 +3252,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                                   {callLink.name}
                                 </p>
                                 <p className="text-[11px] text-zinc-300">
-                                  ChatHub {callLink.isVideo ? 'video' : 'voice'} call link
+                                  VibeChat {callLink.isVideo ? 'video' : 'voice'} call link
                                 </p>
                               </div>
                             </div>
@@ -3276,6 +3485,18 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     >
                       <Star className="w-3.5 h-3.5 text-amber-400" />
                       {msg.isStarred ? 'Unstar' : 'Star message'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemindingMsg(msg);
+                        setRemindCustomAt('');
+                        setActiveMsgMenu(null);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-[12.5px] hover:bg-white/[0.06]"
+                    >
+                      <AlarmClock className="w-3.5 h-3.5 text-[#25d366]" />
+                      Remind me
                     </button>
                     <button
                       type="button"
@@ -4975,6 +5196,169 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           onClose={() => setInAppLink(null)}
           onNotify={onNotify}
         />
+      )}
+
+      {/* Location Sharing Sheet (Current or Live 15m / 1h / 8h) */}
+      {showLocationSheet && (
+        <div
+          className="fixed inset-0 z-[85] bg-black/65 backdrop-blur-md flex items-end sm:items-center justify-center p-3"
+          onClick={() => setShowLocationSheet(false)}
+        >
+          <div
+            className="w-full max-w-[380px] rounded-[28px] bg-[#161916] border border-white/[0.1] p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <MapPin className="w-4 h-4 text-[#25d366]" />
+                <h3 className="text-[16px] font-semibold text-white">Share location</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLocationSheet(false)}
+                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => sendLocationChoice(null)}
+              className="w-full rounded-2xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] px-4 py-3 text-left transition-colors"
+            >
+              <p className="text-[13.5px] font-semibold text-white">Send current location</p>
+              <p className="text-[11.5px] text-zinc-400">One-time pinned coordinates</p>
+            </button>
+            <div className="space-y-1.5 pt-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 px-1">
+                Share live location
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { label: '15 min', mins: 15 },
+                  { label: '1 hour', mins: 60 },
+                  { label: '8 hours', mins: 480 },
+                ].map((opt) => (
+                  <button
+                    key={opt.mins}
+                    type="button"
+                    onClick={() => sendLocationChoice(opt.mins)}
+                    className="h-10 rounded-full bg-[#25d366]/16 hover:bg-[#25d366]/25 border border-[#25d366]/30 text-[#6ef7a2] text-[12.5px] font-semibold transition-colors"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Message Reminder Picker Modal */}
+      {remindingMsg && (
+        <div
+          className="fixed inset-0 z-[85] bg-black/65 backdrop-blur-md flex items-end sm:items-center justify-center p-3"
+          onClick={() => setRemindingMsg(null)}
+        >
+          <div
+            className="w-full max-w-[380px] rounded-[28px] bg-[#161916] border border-white/[0.1] p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlarmClock className="w-4 h-4 text-[#25d366]" />
+                <h3 className="text-[16px] font-semibold text-white">Remind me</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRemindingMsg(null)}
+                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[12px] text-zinc-400 line-clamp-2 bg-white/[0.04] rounded-xl px-3 py-2">
+              {getDisplayBody(remindingMsg) || remindingMsg.mediaName || `[${remindingMsg.type}]`}
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              {[
+                { label: 'In 15 min', ts: () => Date.now() + 15 * 60 * 1000 },
+                { label: 'In 1 hour', ts: () => Date.now() + 60 * 60 * 1000 },
+                { label: 'In 3 hours', ts: () => Date.now() + 3 * 60 * 60 * 1000 },
+                {
+                  label: 'Tomorrow 9:00 AM',
+                  ts: () => {
+                    const d = new Date();
+                    d.setDate(d.getDate() + 1);
+                    d.setHours(9, 0, 0, 0);
+                    return d.getTime();
+                  },
+                },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    const at = preset.ts();
+                    addMessageReminder({
+                      conversationId: conversation.id,
+                      conversationName: conversation.name,
+                      messageId: remindingMsg.id,
+                      snippet:
+                        getDisplayBody(remindingMsg) ||
+                        remindingMsg.mediaName ||
+                        `[${remindingMsg.type}]`,
+                      remindAt: at,
+                    });
+                    onNotify(`Reminder set for ${new Date(at).toLocaleString()}`);
+                    setRemindingMsg(null);
+                  }}
+                  className="h-10 rounded-full bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.08] text-[12.5px] font-medium text-white transition-colors"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <div className="space-y-2 pt-1 border-t border-white/[0.06]">
+              <label className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Custom date & time
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="datetime-local"
+                  value={remindCustomAt}
+                  onChange={(e) => setRemindCustomAt(e.target.value)}
+                  className="flex-1 h-10 px-3 rounded-xl bg-white/[0.06] border border-white/[0.1] text-[12.5px] text-white focus:outline-none focus:border-[#25d366]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const parsed = Date.parse(remindCustomAt);
+                    if (!Number.isFinite(parsed) || parsed <= Date.now()) {
+                      onNotify('Pick a future date and time');
+                      return;
+                    }
+                    addMessageReminder({
+                      conversationId: conversation.id,
+                      conversationName: conversation.name,
+                      messageId: remindingMsg.id,
+                      snippet:
+                        getDisplayBody(remindingMsg) ||
+                        remindingMsg.mediaName ||
+                        `[${remindingMsg.type}]`,
+                      remindAt: parsed,
+                    });
+                    onNotify(`Reminder set for ${new Date(parsed).toLocaleString()}`);
+                    setRemindingMsg(null);
+                  }}
+                  className="px-4 h-10 rounded-full bg-[#25d366] text-[#07130a] text-[12.5px] font-semibold"
+                >
+                  Set
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Pre-Send Media Preview & Editor (Crop, Highlight, Text, Caption, View-once) */}

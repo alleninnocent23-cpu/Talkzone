@@ -29,7 +29,7 @@ export interface StickerItem {
 }
 
 const CUSTOM_STICKERS_KEY = 'tz_custom_stickers_v1';
-const STICKERS_KV_KEY = 'chathub_custom_stickers_v1';
+const STICKERS_KV_KEY = 'vibechat_custom_stickers_v1';
 const STICKERS_EVENT = 'tz-stickers-changed';
 
 export function onStickersChange(listener: () => void): () => void {
