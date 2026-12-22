@@ -13,7 +13,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: vibechat-apk-${{ github.ref }}
@@ -563,7 +563,9 @@ jobs:
             echo "- **Auth / API Server URL**: \`$VIBECHAT_SERVER_URL\` (must be published/live and listed in Firebase Auth Authorized domains — can also be updated in-app if Google Sign-In reports 404)"
             echo "- **Deep Link Callback**: \`com.vibechat.app://auth\` (\`singleTask\`)"
             echo "- **APK Signing SHA-1**: \`$APK_SHA1\`"
-            echo "- **Artifact**: Download \`VibeChat-APK\` below to install on Android"
+            echo "- **Direct APK Download**: [Download VibeChat.apk (Latest Release)](https://github.com/${{ github.repository }}/releases/download/latest/VibeChat.apk)"
+            echo "- **All Releases**: https://github.com/${{ github.repository }}/releases/tag/latest"
+            echo "- **Artifact (zip fallback)**: Scroll down to **Artifacts** → \`VibeChat-APK\` (requires GitHub sign-in; unzip before installing)"
             echo "- **Included Features**:"
             echo "  - Offline-first Service Worker app shell (\`vibechat-shell-v2\`) with in-app Auto Update popup modal (\`dist/version.json\` + \`/api/app-version\`)"
             echo "  - Permanent on-device E2EE keyring (active + archived ECDH P-256 keys) and unlimited decrypted plaintext cache so messages never show as encrypted after relogins or updates"
@@ -581,19 +583,47 @@ jobs:
             echo "  - Real-time chats, groups, communities & creator channels stored in Updates with notifications and alerts (excluded from main chats inbox)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Prepare friendly APK filenames
+        run: |
+          mkdir -p apk-out
+          cp android/app/build/outputs/apk/debug/app-debug.apk apk-out/VibeChat.apk
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk apk-out/VibeChat-release.apk
+          fi
+          ls -lh apk-out/
+
+      - name: Publish direct-download APK to GitHub Releases
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APP_VER=$(python3 -c "import json; d=json.load(open('dist/version.json')); print(f\"{d.get('version','')} ({d.get('buildId','')})\")" 2>/dev/null || echo "latest")
+          NOTES="Latest VibeChat Android APK build ($APP_VER). Tap VibeChat.apk below to download and install directly on Android (no unzip needed)."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest apk-out/*.apk --clobber
+            gh release edit latest --title "VibeChat Android APK ($APP_VER)" --notes "$NOTES" --latest
+          else
+            gh release create latest apk-out/*.apk \
+              --title "VibeChat Android APK ($APP_VER)" \
+              --notes "$NOTES" \
+              --target "${{ github.sha }}" \
+              --latest
+          fi
+          echo "Published direct download at https://github.com/${{ github.repository }}/releases/download/latest/VibeChat.apk"
+
       - name: Upload VibeChat Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: VibeChat-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: apk-out/VibeChat.apk
           retention-days: 30
 
       - name: Upload Signed Release APK (if built)
-        if: hashFiles('android/app/build/outputs/apk/release/app-release.apk') != ''
+        if: hashFiles('apk-out/VibeChat-release.apk') != ''
         uses: actions/upload-artifact@v4
         with:
           name: VibeChat-APK-Release
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: apk-out/VibeChat-release.apk
           retention-days: 30
 
       - name: Upload Web Build
