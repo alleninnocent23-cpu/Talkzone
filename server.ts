@@ -411,8 +411,14 @@ app.get('/api/health', (_req, res) => {
 
 // App version manifest for in-app auto-updater
 const SERVER_BOOT_BUILD_ID = `boot-${Date.now().toString(36)}`;
+const APP_UPDATE_NOTES = [
+  'Offline-first startup keeps chats, media & encryption keys safe on your phone',
+  'QR/PIN key transfer, Storage Manager, Live Location & Message Reminders',
+  'Voice/video status notes plus Raise Hand & Spotlight in group calls',
+];
 app.get('/api/app-version', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  const apkUrl = (process.env.VIBECHAT_APK_URL || '').trim();
   try {
     const distVersionPath = path.resolve(process.cwd(), 'dist', 'version.json');
     if (fs.existsSync(distVersionPath)) {
@@ -425,11 +431,8 @@ app.get('/api/app-version', (_req, res) => {
         version: manifest.version || '2.5.0',
         buildId: manifest.buildId || SERVER_BOOT_BUILD_ID,
         builtAt: manifest.builtAt || new Date().toISOString(),
-        notes: [
-          'Messages stay decrypted across relogins & updates with permanent device key backup',
-          'Photos, videos & statuses save directly on sender and receiver phones',
-          'Offline-ready in-app updater keeps all data safe on your device',
-        ],
+        apkUrl,
+        notes: APP_UPDATE_NOTES,
       });
       return;
     }
@@ -440,11 +443,8 @@ app.get('/api/app-version', (_req, res) => {
     version: '2.5.0',
     buildId: SERVER_BOOT_BUILD_ID,
     builtAt: new Date().toISOString(),
-    notes: [
-      'Messages stay decrypted across relogins & updates with permanent device key backup',
-      'Photos, videos & statuses save directly on sender and receiver phones',
-      'Offline-ready in-app updater keeps all data safe on your device',
-    ],
+    apkUrl,
+    notes: APP_UPDATE_NOTES,
   });
 });
 

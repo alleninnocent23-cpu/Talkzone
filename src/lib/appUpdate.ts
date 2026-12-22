@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { Browser } from '@capacitor/browser';
 import { resolveApiUrl } from './endpoints';
 
 const INSTALLED_BUILD_KEY = 'vibechat_installed_build_v1';
@@ -7,6 +9,7 @@ export interface AppVersionManifest {
   version: string;
   buildId: string;
   builtAt: string;
+  apkUrl?: string;
   notes: string[];
 }
 
@@ -18,6 +21,20 @@ export interface UpdateCheckResult {
   latestBuildId: string;
   notes: string[];
   hasWaitingSw: boolean;
+  isBundledApk: boolean;
+  apkUrl?: string;
+}
+
+export function isBundledNativeApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (!Capacitor.isNativePlatform()) return false;
+  const origin = window.location?.origin || '';
+  return (
+    origin.startsWith('capacitor://') ||
+    origin === 'https://localhost' ||
+    origin === 'http://localhost' ||
+    origin === 'file://'
+  );
 }
 
 export function getCurrentVersion(): string {
@@ -69,6 +86,37 @@ export async function registerOfflineServiceWorker(): Promise<ServiceWorkerRegis
   }
   try {
     const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    // On the very first online visit, cache the active app shell & hashed JS/CSS
+    // immediately so every subsequent launch works offline even without reloading first.
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      const urls: string[] = [
+        '/',
+        '/index.html',
+        '/manifest.json',
+        '/assets/vibechat-logo.jpg',
+        '/assets/vibechat-notif-badge.png',
+      ];
+      try {
+        document.querySelectorAll('script[src]').forEach((el) => {
+          const src = el.getAttribute('src');
+          if (src && src.startsWith('/')) urls.push(src);
+        });
+        document.querySelectorAll('link[href]').forEach((el) => {
+          const rel = (el.getAttribute('rel') || '').toLowerCase();
+          const href = el.getAttribute('href');
+          if (
+            href &&
+            href.startsWith('/') &&
+            (rel.includes('stylesheet') || rel.includes('modulepreload') || rel.includes('icon'))
+          ) {
+            urls.push(href);
+          }
+        });
+      } catch {
+        // ignore DOM read errors
+      }
+      void precacheAppShellForOffline(urls);
+    }
     return reg;
   } catch {
     return null;
@@ -94,6 +142,8 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
     }
   }
 
+  const bundledApk = isBundledNativeApp();
+
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return {
       updateAvailable: hasWaitingSw,
@@ -103,6 +153,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
       latestBuildId: currentBuildId,
       notes: [],
       hasWaitingSw,
+      isBundledApk: bundledApk,
     };
   }
 
@@ -117,6 +168,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
     const data = (await res.json()) as Partial<AppVersionManifest>;
     const latestVersion = typeof data.version === 'string' && data.version ? data.version : currentVersion;
     const latestBuildId = typeof data.buildId === 'string' && data.buildId ? data.buildId : currentBuildId;
+    const apkUrl = typeof data.apkUrl === 'string' && /^https?:\/\//i.test(data.apkUrl) ? data.apkUrl : undefined;
     const notes = Array.isArray(data.notes)
       ? data.notes.filter((n): n is string => typeof n === 'string' && Boolean(n.trim()))
       : [];
@@ -132,6 +184,8 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
         latestBuildId,
         notes,
         hasWaitingSw,
+        isBundledApk: bundledApk,
+        apkUrl,
       };
     }
 
@@ -148,6 +202,8 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
       latestBuildId,
       notes,
       hasWaitingSw,
+      isBundledApk: bundledApk,
+      apkUrl,
     };
   } catch {
     return {
@@ -158,6 +214,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
       latestBuildId: currentBuildId,
       notes: [],
       hasWaitingSw,
+      isBundledApk: bundledApk,
     };
   }
 }
@@ -211,8 +268,21 @@ function extractAssetUrlsFromHtml(html: string): string[] {
 
 export async function applyAppUpdate(
   latestBuildId: string,
-  onProgress?: (percent: number, label: string) => void
+  onProgress?: (percent: number, label: string) => void,
+  opts?: { isBundledApk?: boolean; apkUrl?: string }
 ): Promise<void> {
+  if (opts?.isBundledApk && opts?.apkUrl) {
+    onProgress?.(40, 'Opening latest VibeChat APK download…');
+    try {
+      await Browser.open({ url: opts.apkUrl });
+    } catch {
+      window.location.href = opts.apkUrl;
+    }
+    markBuildInstalled(latestBuildId);
+    onProgress?.(100, 'Install the downloaded APK to finish updating.');
+    return;
+  }
+
   onProgress?.(15, 'Keeping chats, media & encryption keys safe…');
 
   // 1. Download fresh app shell HTML & assets into Cache Storage so the updated app works offline!

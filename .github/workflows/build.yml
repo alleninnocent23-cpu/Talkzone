@@ -57,7 +57,7 @@ jobs:
       - name: Verify & configure Firebase Auth for APK build
         env:
           FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
-          VIBECHAT_SERVER_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
+          VIBECHAT_SERVER_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubapp.ai.studio' }}
         run: |
           if [ -n "$FIREBASE_CONFIG_JSON" ]; then
             echo "$FIREBASE_CONFIG_JSON" > firebase-applet-config.json
@@ -80,7 +80,7 @@ jobs:
 
       - name: Build VibeChat web bundle with all features
         env:
-          VITE_API_BASE_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
+          VITE_API_BASE_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubapp.ai.studio' }}
         run: |
           npm run build
           test -f dist/index.html
@@ -546,7 +546,7 @@ jobs:
 
       - name: Verify APK output & write build summary
         env:
-          VIBECHAT_SERVER_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app' }}
+          VIBECHAT_SERVER_URL: ${{ inputs.server_url || vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL || 'https://chathubapp.ai.studio' }}
         run: |
           DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
           RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"

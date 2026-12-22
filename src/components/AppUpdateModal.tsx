@@ -13,16 +13,25 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ update, onDismis
   const [progress, setProgress] = useState(0);
   const [statusLabel, setStatusLabel] = useState('Preparing update…');
 
+  const isApkDownload = Boolean(update.isBundledApk && update.apkUrl);
+
   const handleUpdateNow = async () => {
     if (updating) return;
     setUpdating(true);
     setProgress(8);
-    setStatusLabel('Checking saved chats & media…');
+    setStatusLabel(isApkDownload ? 'Opening APK download…' : 'Checking saved chats & media…');
     try {
-      await applyAppUpdate(update.latestBuildId, (pct, label) => {
-        setProgress(pct);
-        setStatusLabel(label);
-      });
+      await applyAppUpdate(
+        update.latestBuildId,
+        (pct, label) => {
+          setProgress(pct);
+          setStatusLabel(label);
+        },
+        { isBundledApk: update.isBundledApk, apkUrl: update.apkUrl }
+      );
+      if (isApkDownload) {
+        window.setTimeout(() => onDismiss(), 1200);
+      }
     } catch {
       setUpdating(false);
       setStatusLabel('Update failed. Please check your connection and retry.');
@@ -110,14 +119,14 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ update, onDismis
                 className="w-full h-12 rounded-full bg-[#25d366] hover:bg-[#2be06f] active:scale-[0.98] text-[#052e16] font-bold text-[14.5px] flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(37,211,102,0.3)] transition-all"
               >
                 <Download className="w-4 h-4" />
-                Update App
+                {isApkDownload ? 'Download Update' : 'Update App'}
               </button>
               <button
                 type="button"
                 onClick={onDismiss}
                 className="w-full h-10 rounded-full text-[13px] font-medium text-zinc-400 hover:text-white hover:bg-white/[0.05] transition-colors"
               >
-                Not now
+                Continue offline
               </button>
             </div>
           )}

@@ -6,7 +6,7 @@ const config: CapacitorConfig = {
   webDir: 'dist',
   server: {
     androidScheme: 'https',
-    url: 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app',
+    url: 'https://chathubapp.ai.studio',
   },
   android: {
     allowMixedContent: false,

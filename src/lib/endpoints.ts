@@ -5,7 +5,7 @@
 
 const SERVER_URL_STORAGE_KEY = 'vibechat_server_url';
 const LEGACY_BROKEN_HOST = 'vibechatl.ai.studio';
-export const DEFAULT_LIVE_SERVER_URL = 'https://vibechatapp.ai.studio';
+export const DEFAULT_LIVE_SERVER_URL = 'https://chathubapp.ai.studio';
 const FALLBACK_SERVER_URLS = [
   DEFAULT_LIVE_SERVER_URL,
   'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app',
