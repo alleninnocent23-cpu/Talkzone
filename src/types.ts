@@ -10,7 +10,40 @@ export type MessageType =
   | 'location'
   | 'contact'
   | 'poll'
+  | 'event'
   | 'system';
+
+export interface EventRsvps {
+  going: number[];
+  maybe: number[];
+  cantGo: number[];
+}
+
+export interface EventDetails {
+  title: string;
+  date: string;
+  time?: string;
+  location?: string;
+  description?: string;
+  organizerName?: string;
+  rsvps: EventRsvps;
+}
+
+export interface DiscoverChannelEntry {
+  id: number;
+  name: string;
+  description: string | null;
+  avatarUrl: string | null;
+  inviteCode: string | null;
+  category?: string;
+  creatorName?: string | null;
+  verified?: boolean;
+  latestPostBody?: string | null;
+  latestPostAt?: string | null;
+  followerCount: number;
+  isFollowing: boolean;
+  isOwner?: boolean;
+}
 
 export interface DbUser {
   id: number;

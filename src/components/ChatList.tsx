@@ -11,6 +11,7 @@ import {
   Pin,
   Star,
   Trash2,
+  Unlock,
   Users,
   Megaphone,
   Check,
@@ -24,11 +25,12 @@ interface ChatListProps {
   onlineUserIds?: Set<number>;
   statusUserIds?: Set<number>;
   customFilters?: string[];
+  lockedChatIds?: Set<number>;
   onSelect: (conv: ConversationSummary) => void;
   onAvatarClick?: (conv: ConversationSummary) => void;
   onAction: (
     conv: ConversationSummary,
-    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'folder' | 'clear' | 'delete',
+    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'folder' | 'lock' | 'clear' | 'delete',
     folderName?: string | null
   ) => void;
   emptyTitle?: string;
@@ -56,6 +58,7 @@ export const ChatList: React.FC<ChatListProps> = ({
   onlineUserIds,
   statusUserIds,
   customFilters = [],
+  lockedChatIds,
   onSelect,
   onAvatarClick,
   onAction,
@@ -253,6 +256,9 @@ export const ChatList: React.FC<ChatListProps> = ({
                   </p>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {lockedChatIds?.has(conv.id) && (
+                      <Lock className="w-3.5 h-3.5 text-[#25d366]" />
+                    )}
                     {conv.isPinned && <Pin className="w-3.5 h-3.5 text-zinc-400" />}
                     {conv.isMuted && <BellOff className="w-3.5 h-3.5 text-zinc-500" />}
                     {conv.isFavorite && (
@@ -381,6 +387,21 @@ export const ChatList: React.FC<ChatListProps> = ({
                       >
                         <Archive className="w-3.5 h-3.5 text-zinc-400" />
                         <span>{conv.isArchived ? 'Unarchive' : 'Archive'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAction(conv, 'lock');
+                          setMenuId(null);
+                        }}
+                        className="w-full px-3.5 py-2 text-[12.5px] text-zinc-100 hover:bg-white/[0.06] flex items-center gap-2.5 text-left"
+                      >
+                        {lockedChatIds?.has(conv.id) ? (
+                          <Unlock className="w-3.5 h-3.5 text-[#25d366]" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-[#25d366]" />
+                        )}
+                        <span>{lockedChatIds?.has(conv.id) ? 'Unlock chat' : 'Lock chat'}</span>
                       </button>
                       <button
                         type="button"

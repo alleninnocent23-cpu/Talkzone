@@ -6,6 +6,7 @@ import {
   Bell,
   BellOff,
   UserCircle,
+  Users,
   Send,
   Info,
 } from 'lucide-react';
@@ -196,6 +197,8 @@ interface TopActionBarProps {
   onOpenCamera: () => void;
   onOpenProfile: () => void;
   onOpenLogo: () => void;
+  savedAccountsCount?: number;
+  onOpenAccountSwitcher?: () => void;
   pushEnabled: boolean;
   onTogglePush: () => void;
   onTestNotification: () => void;
@@ -220,6 +223,8 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
   onOpenCamera,
   onOpenProfile,
   onOpenLogo,
+  savedAccountsCount = 1,
+  onOpenAccountSwitcher,
   pushEnabled,
   onTogglePush,
   onTestNotification,
@@ -429,6 +434,27 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
                 <Send className="w-4 h-4 text-[#25d366] shrink-0" />
                 <span>Send test notification</span>
               </button>
+
+              {onOpenAccountSwitcher && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenAccountSwitcher();
+                    setMenuOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-[13px] text-zinc-100 hover:bg-white/[0.06] transition-colors text-left"
+                >
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Users className="w-4 h-4 text-[#25d366] shrink-0" />
+                    <span className="truncate">Switch account</span>
+                  </span>
+                  {savedAccountsCount > 1 && (
+                    <span className="text-[11px] font-semibold text-[#25d366] tabular-nums shrink-0">
+                      {savedAccountsCount}/4
+                    </span>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

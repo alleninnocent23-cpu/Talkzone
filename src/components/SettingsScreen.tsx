@@ -26,7 +26,14 @@ import {
   Star,
   Volume2,
   VolumeX,
+  Cloud,
+  Fingerprint,
+  UploadCloud,
+  RotateCw,
+  Users,
+  Globe,
 } from 'lucide-react';
+import { loadPreferredLanguage } from '../lib/language';
 import type {
   ConversationSummary,
   DbUser,
@@ -80,6 +87,16 @@ import {
   exportConversationAsHtml,
   exportConversationAsText,
 } from '../lib/chatExport';
+import {
+  createEncryptedCloudBackup,
+  decryptAndRestoreCloudBackup,
+} from '../lib/cloudBackup';
+import {
+  disablePlatformBiometric,
+  isBiometricEnabledForUser,
+  isPlatformBiometricSupported,
+  registerPlatformBiometric,
+} from '../lib/biometrics';
 import { TALKZONE_LOGO_URL } from '../data';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
@@ -87,31 +104,49 @@ import { QrInviteModal } from './QrInviteModal';
 
 interface SettingsScreenProps {
   me: DbUser;
+  uid: string;
+  customFilters?: string[];
   conversations?: ConversationSummary[];
   pushEnabled: boolean;
   webPushActive?: boolean;
   onTogglePush: () => void;
   onTestNotification: () => void;
   onUpdated: (user: DbUser) => void;
+  onRestoredBackup?: (data: {
+    customFilters: string[];
+    lockedChatIds: number[];
+    theme: 'dark' | 'light';
+  }) => void;
   onOpenProfile: () => void;
   onOpenConversation?: (conversationId: number, messageId?: number) => void;
   onScannedInvite?: (payload: { type: 'user' | 'group'; value: string }) => void;
   onOpenLogo: () => void;
+  preferredLanguage?: string;
+  savedAccountsCount?: number;
+  onOpenLanguagePicker?: () => void;
+  onOpenAccountSwitcher?: () => void;
   onNotify: (msg: string) => void;
 }
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   me,
+  uid,
+  customFilters = [],
   conversations = [],
   pushEnabled,
   webPushActive = false,
   onTogglePush,
   onTestNotification,
   onUpdated,
+  onRestoredBackup,
   onOpenProfile,
   onOpenConversation,
   onScannedInvite,
   onOpenLogo,
+  preferredLanguage,
+  savedAccountsCount = 1,
+  onOpenLanguagePicker,
+  onOpenAccountSwitcher,
   onNotify,
 }) => {
   const [sessions, setSessions] = useState<SessionEntry[]>([]);
@@ -131,17 +166,63 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [showQr, setShowQr] = useState(false);
   const [appBg, setAppBg] = useState<CustomBackgroundConfig | null>(() => loadAppBackground());
   const [personalization, setPersonalization] = useState<PersonalizationConfig>(() => loadPersonalization());
+  const [biometricSupported, setBiometricSupported] = useState(false);
+  const [biometricEnabled, setBiometricEnabled] = useState(() => isBiometricEnabledForUser(me.id));
+  const [biometricBusy, setBiometricBusy] = useState(false);
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [cloudBackupMeta, setCloudBackupMeta] = useState<{
+    exists: boolean;
+    updatedAt: string | null;
+    messageCount: number;
+    conversationCount: number;
+  }>({ exists: false, updatedAt: null, messageCount: 0, conversationCount: 0 });
+  const [cloudBackupBusy, setCloudBackupBusy] = useState<'backup' | 'restore' | 'delete' | null>(null);
+  const [themeSyncAt, setThemeSyncAt] = useState<string | null>(null);
   const appBgFileRef = useRef<HTMLInputElement>(null);
+  const prefSyncTimerRef = useRef<number | null>(null);
+
+  const schedulePrefSync = (patch: Parameters<typeof api.updatePreferences>[0]) => {
+    if (prefSyncTimerRef.current) clearTimeout(prefSyncTimerRef.current);
+    prefSyncTimerRef.current = window.setTimeout(() => {
+      api
+        .updatePreferences(patch)
+        .then((res) => setThemeSyncAt(res.updatedAt))
+        .catch(() => {});
+    }, 350);
+  };
 
   const updatePersonalization = (patch: Partial<PersonalizationConfig>) => {
     const next: PersonalizationConfig = { ...personalization, ...patch };
     setPersonalization(next);
     savePersonalization(next);
+    schedulePrefSync({
+      accentColor: next.accentColor,
+      bubbleColor: next.bubbleColor,
+      glassMode: next.glassMode,
+    });
   };
 
   useEffect(() => {
     api.getSessions().then(setSessions).catch(() => {});
     api.getBlocks().then(setBlocked).catch(() => {});
+    api
+      .getCloudBackup()
+      .then((res) => {
+        setCloudBackupMeta({
+          exists: res.exists,
+          updatedAt: res.updatedAt,
+          messageCount: res.messageCount,
+          conversationCount: res.conversationCount,
+        });
+      })
+      .catch(() => {});
+    api
+      .getPreferences()
+      .then((res) => {
+        if (res.updatedAt) setThemeSyncAt(res.updatedAt);
+      })
+      .catch(() => {});
+    isPlatformBiometricSupported().then(setBiometricSupported).catch(() => setBiometricSupported(false));
     getOrCreateIdentityKeyPair().then((kp) => {
       if (kp) setFingerprint(kp.fingerprint);
     });
@@ -166,6 +247,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         setStarredList(resolved);
       })
       .catch(() => {});
+    return () => {
+      if (prefSyncTimerRef.current) clearTimeout(prefSyncTimerRef.current);
+    };
   }, []);
 
   const updatePrivacy = async (patch: Partial<DbUser>) => {
@@ -230,8 +314,119 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     try {
       const updated = await api.updateMe({ theme: next });
       onUpdated(updated);
+      schedulePrefSync({ theme: next });
     } catch {
       onUpdated({ ...me, theme: next });
+    }
+  };
+
+  const handleToggleBiometric = async () => {
+    if (biometricBusy) return;
+    setBiometricBusy(true);
+    try {
+      if (biometricEnabled) {
+        disablePlatformBiometric();
+        setBiometricEnabled(false);
+        await api.updatePreferences({ biometricEnabled: false }).catch(() => {});
+        onNotify('Biometric unlock disabled on this device');
+      } else {
+        await registerPlatformBiometric({
+          userId: me.id,
+          email: me.email,
+          displayName: me.displayName,
+        });
+        setBiometricEnabled(true);
+        await api.updatePreferences({ biometricEnabled: true }).catch(() => {});
+        onNotify('Fingerprint / Face ID unlock enabled');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update biometric unlock');
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
+  const handleCloudBackupNow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (cloudBackupBusy) return;
+    setCloudBackupBusy('backup');
+    try {
+      const created = await createEncryptedCloudBackup(
+        backupPassphrase,
+        uid,
+        me,
+        conversations,
+        customFilters
+      );
+      const saved = await api.saveCloudBackup({
+        ...created.envelope,
+        messageCount: created.messageCount,
+        conversationCount: created.conversationCount,
+      });
+      setCloudBackupMeta({
+        exists: true,
+        updatedAt: saved.updatedAt,
+        messageCount: saved.messageCount,
+        conversationCount: saved.conversationCount,
+      });
+      onNotify(`Encrypted cloud backup saved (${saved.messageCount} messages)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not create cloud backup');
+    } finally {
+      setCloudBackupBusy(null);
+    }
+  };
+
+  const handleRestoreCloudBackup = async () => {
+    if (cloudBackupBusy) return;
+    setCloudBackupBusy('restore');
+    try {
+      const fetched = await api.getCloudBackup();
+      if (!fetched.exists || !fetched.payload) {
+        onNotify('No encrypted cloud backup found on your account.');
+        return;
+      }
+      const restored = await decryptAndRestoreCloudBackup(
+        backupPassphrase,
+        uid,
+        me,
+        fetched.payload
+      );
+      setPersonalization(loadPersonalization());
+      setGlobalTone(loadGlobalNotificationTone());
+      setChatSoundsOn(isChatSoundsEnabled());
+      onUpdated({ ...me, theme: restored.theme });
+      onRestoredBackup?.({
+        customFilters: restored.customFilters,
+        lockedChatIds: restored.lockedChatIds,
+        theme: restored.theme,
+      });
+      onNotify(
+        `Restored ${restored.restoredMessages} messages & chat themes from cloud`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not restore backup');
+    } finally {
+      setCloudBackupBusy(null);
+    }
+  };
+
+  const handleDeleteCloudBackup = async () => {
+    if (cloudBackupBusy) return;
+    setCloudBackupBusy('delete');
+    try {
+      await api.deleteCloudBackup();
+      setCloudBackupMeta({
+        exists: false,
+        updatedAt: null,
+        messageCount: 0,
+        conversationCount: 0,
+      });
+      onNotify('Cloud backup deleted');
+    } catch {
+      onNotify('Could not delete cloud backup');
+    } finally {
+      setCloudBackupBusy(null);
     }
   };
 
@@ -280,6 +475,61 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </div>
           <ChevronRight className="w-4.5 h-4.5 text-zinc-500 shrink-0" />
         </button>
+
+        {/* Multi-Account Switcher & Language Preferences */}
+        {(onOpenAccountSwitcher || onOpenLanguagePicker) && (
+          <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] divide-y divide-white/[0.05] overflow-hidden">
+            {onOpenAccountSwitcher && (
+              <button
+                type="button"
+                onClick={onOpenAccountSwitcher}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#25d366]/15 border border-[#25d366]/30 flex items-center justify-center shrink-0">
+                    <Users className="w-4.5 h-4.5 text-[#25d366]" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-medium text-white">Accounts</p>
+                    <p className="text-[11.5px] text-zinc-400 truncate">
+                      {savedAccountsCount > 1
+                        ? `${savedAccountsCount} accounts signed in · Switch instantly`
+                        : 'Add another ChatHub account (up to 4)'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-[12px] font-semibold text-[#25d366]">Switch</span>
+                  <ChevronRight className="w-4 h-4 text-zinc-500" />
+                </div>
+              </button>
+            )}
+
+            {onOpenLanguagePicker && (
+              <button
+                type="button"
+                onClick={onOpenLanguagePicker}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+                    <Globe className="w-4.5 h-4.5 text-sky-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-medium text-white">Language & translation</p>
+                    <p className="text-[11.5px] text-zinc-400 truncate">
+                      Messages translate into{' '}
+                      <span className="text-zinc-200 font-medium">
+                        {preferredLanguage || loadPreferredLanguage(me.id)}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Notifications & Theme */}
         <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] divide-y divide-white/[0.05] overflow-hidden">
@@ -345,6 +595,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 const next = !chatSoundsOn;
                 setChatSoundsOn(next);
                 setChatSoundsEnabled(next);
+                schedulePrefSync({ chatSoundsEnabled: next });
                 if (next) playChatSound('send', true);
                 onNotify(next ? 'Chat sounds enabled' : 'Chat sounds muted');
               }}
@@ -381,6 +632,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                     onClick={() => {
                       setGlobalTone(t.id);
                       saveGlobalNotificationTone(t.id);
+                      schedulePrefSync({ globalTone: t.id });
                       playNotificationTone(t.id);
                       onNotify(`Notification tone set to ${t.label}`);
                     }}
@@ -414,6 +666,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 saveAppBackground(null);
                 saveGlobalChatBackground(null);
                 setAppBg(null);
+                schedulePrefSync({
+                  accentColor: DEFAULT_PERSONALIZATION.accentColor,
+                  bubbleColor: DEFAULT_PERSONALIZATION.bubbleColor,
+                  glassMode: DEFAULT_PERSONALIZATION.glassMode,
+                });
                 onNotify('Personalization reset to defaults');
               }}
               className="flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-white transition-colors"
@@ -422,6 +679,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               Reset all
             </button>
           </div>
+          <p className="text-[11.5px] text-zinc-400">
+            Themes and accent colors auto-sync across your signed-in devices{themeSyncAt ? ` · Synced ${new Date(themeSyncAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}.
+          </p>
 
           {/* Light / Dark Theme */}
           <button
@@ -753,6 +1013,35 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </form>
           )}
 
+          {/* Biometric Unlock (Fingerprint / Face ID) */}
+          <div className="pt-2 border-t border-white/[0.05] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Fingerprint className="w-4 h-4 text-[#25d366] shrink-0" />
+              <div className="min-w-0">
+                <p className="text-[13.5px] font-medium">Biometric unlock</p>
+                <p className="text-[11.5px] text-zinc-400">
+                  {biometricEnabled
+                    ? 'Fingerprint / Face ID active for app & locked chats'
+                    : biometricSupported
+                    ? 'Use device fingerprint or Face ID to unlock ChatHub & secret chats'
+                    : 'Not available in this browser — uses App Lock PIN fallback'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={biometricBusy || (!biometricSupported && !biometricEnabled)}
+              onClick={handleToggleBiometric}
+              className={`shrink-0 px-3 py-1.5 rounded-full text-[12px] font-semibold transition-colors disabled:opacity-45 ${
+                biometricEnabled
+                  ? 'bg-red-500/15 text-red-400 hover:bg-red-500/25'
+                  : 'bg-[#25d366]/18 text-[#25d366] hover:bg-[#25d366]/28'
+              }`}
+            >
+              {biometricBusy ? 'Working…' : biometricEnabled ? 'Disable' : 'Enable'}
+            </button>
+          </div>
+
           <div className="pt-2 border-t border-white/[0.05] space-y-1.5">
             <div className="flex items-center justify-between">
               <p className="text-[12.5px] font-medium text-zinc-200">
@@ -920,6 +1209,82 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </div>
         )}
 
+        {/* Encrypted Multi-Device Cloud Backup */}
+        <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
+              <Cloud className="w-3.5 h-3.5 text-[#25d366]" />
+              Encrypted cloud backup
+            </div>
+            {cloudBackupMeta.exists && cloudBackupMeta.updatedAt && (
+              <span className="text-[11px] text-[#25d366] tabular-nums">
+                Saved {new Date(cloudBackupMeta.updatedAt).toLocaleDateString()}
+              </span>
+            )}
+          </div>
+
+          <p className="text-[11.5px] text-zinc-400 leading-relaxed">
+            Your chats, folders, locked chat settings, and themes are encrypted on your device with AES-256-GCM before upload. Only your passphrase can unlock them.
+          </p>
+
+          {cloudBackupMeta.exists && (
+            <div className="px-3 py-2 rounded-2xl bg-white/[0.04] flex items-center justify-between text-[12px] text-zinc-300">
+              <span className="tabular-nums">
+                {cloudBackupMeta.conversationCount} chats · {cloudBackupMeta.messageCount} messages
+              </span>
+              <button
+                type="button"
+                disabled={cloudBackupBusy !== null}
+                onClick={handleDeleteCloudBackup}
+                className="text-red-400 hover:text-red-300 text-[11.5px] font-medium"
+              >
+                Delete backup
+              </button>
+            </div>
+          )}
+
+          <form onSubmit={handleCloudBackupNow} className="space-y-2.5">
+            <input
+              type="password"
+              value={backupPassphrase}
+              onChange={(e) => setBackupPassphrase(e.target.value)}
+              placeholder="Backup encryption passphrase (min 4 chars)"
+              className="w-full h-10 px-3 rounded-xl bg-white/[0.05] border border-white/[0.08] text-[13px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="submit"
+                disabled={cloudBackupBusy !== null || backupPassphrase.trim().length < 4}
+                className="h-9.5 rounded-full bg-[#25d366] hover:bg-[#22c55e] disabled:opacity-45 text-[#09120b] text-[12.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
+              >
+                {cloudBackupBusy === 'backup' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <UploadCloud className="w-3.5 h-3.5" />
+                )}
+                Back up now
+              </button>
+              <button
+                type="button"
+                disabled={
+                  cloudBackupBusy !== null ||
+                  !cloudBackupMeta.exists ||
+                  backupPassphrase.trim().length < 4
+                }
+                onClick={handleRestoreCloudBackup}
+                className="h-9.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-45 text-[12.5px] font-medium text-white flex items-center justify-center gap-1.5 transition-colors"
+              >
+                {cloudBackupBusy === 'restore' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCw className="w-3.5 h-3.5 text-[#25d366]" />
+                )}
+                Restore cloud
+              </button>
+            </div>
+          </form>
+        </div>
+
         {/* QR Code & Invites + Chat Export & Backup */}
         <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-4">
           <button
@@ -940,7 +1305,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <div className="pt-3 border-t border-white/[0.06] space-y-2.5">
             <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
               <Download className="w-3.5 h-3.5 text-[#25d366]" />
-              Chat export & backup
+              Local chat export
             </div>
             <select
               value={exportConvId}

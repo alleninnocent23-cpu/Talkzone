@@ -3,19 +3,25 @@ import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   Archive,
   Loader2,
+  Lock,
   Phone,
   Search,
   Sparkles,
+  Unlock,
   Video,
   WifiOff,
   X,
 } from 'lucide-react';
 import {
-  auth,
   checkRedirectSignInResult,
+  getActiveAccountSlotId,
+  getActiveAuth,
   getFriendlyAuthError,
+  getSavedAccounts,
   logOut,
+  onActiveAccountChange,
   signInWithGoogle,
+  upsertSavedAccount,
 } from './lib/firebase';
 import {
   checkServerHealth,
@@ -24,7 +30,12 @@ import {
   setCustomApiBaseUrl,
 } from './lib/endpoints';
 import { api, fileToDataUrl } from './lib/api';
-import { playNotificationTone } from './lib/chatSounds';
+import {
+  playNotificationTone,
+  saveGlobalNotificationTone,
+  setChatSoundsEnabled,
+  type NotificationToneId,
+} from './lib/chatSounds';
 import {
   decryptDirectText,
   getOrCreateIdentityKeyPair,
@@ -64,6 +75,7 @@ import type {
   ChatMessage,
   ConversationSummary,
   DbUser,
+  DiscoverChannelEntry,
   PublicUser,
   StatusItem,
 } from './types';
@@ -72,6 +84,7 @@ import { AuthGate } from './components/AuthGate';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { MobileGoogleAuthScreen } from './components/MobileGoogleAuthScreen';
 import { PinLockOverlay } from './components/PinLockOverlay';
+import { UnlockModal } from './components/UnlockModal';
 import { applyHeaderScroll, HeroBackdrop, HERO_HEIGHT, TopActionBar } from './components/Header';
 import { Avatar } from './components/Avatar';
 import { BackgroundLayer } from './components/BackgroundLayer';
@@ -81,9 +94,17 @@ import {
   loadAvatarFrame,
   loadPersonalization,
   onAppearanceChange,
+  saveChatTheme,
+  savePersonalization,
   type AvatarFrame,
   type CustomBackgroundConfig,
 } from './lib/appearance';
+import { isBiometricEnabledForUser, onBiometricChange } from './lib/biometrics';
+import {
+  loadLockedChatIds,
+  onLockedChatsChange,
+  saveLockedChatIds,
+} from './lib/lockedChats';
 import { FilterTabs } from './components/FilterTabs';
 import { ChatList } from './components/ChatList';
 import { BottomNav, type NavTab } from './components/BottomNav';
@@ -101,6 +122,14 @@ import { LogoBrandingModal } from './components/LogoBrandingModal';
 import { ProfilePreviewModal } from './components/ProfilePreviewModal';
 import { StatusViewerModal } from './components/StatusViewerModal';
 import { VoiceMiniPlayer } from './components/VoiceMiniPlayer';
+import { LanguageSetupModal } from './components/LanguageSetupModal';
+import { AccountSwitcherModal } from './components/AccountSwitcherModal';
+import {
+  hasCompletedLanguageSetup,
+  loadPreferredLanguage,
+  onPreferredLanguageChange,
+  savePreferredLanguage,
+} from './lib/language';
 import { parseCallLink } from './lib/callLinks';
 
 const OFFLINE_QUEUE_KEY = 'talkzone_offline_queue';
@@ -138,16 +167,7 @@ export default function App() {
 
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [statuses, setStatuses] = useState<StatusItem[]>([]);
-  const [channels, setChannels] = useState<
-    Array<{
-      id: number;
-      name: string;
-      description: string | null;
-      avatarUrl: string | null;
-      followerCount: number;
-      isFollowing: boolean;
-    }>
-  >([]);
+  const [channels, setChannels] = useState<DiscoverChannelEntry[]>([]);
   const [calls, setCalls] = useState<CallLogEntry[]>([]);
 
   const [activeTab, setActiveTab] = useState<NavTab>('chats');
@@ -164,6 +184,15 @@ export default function App() {
   const [globalUserHits, setGlobalUserHits] = useState<PublicUser[]>([]);
   const [activeFilter, setActiveFilter] = useState('all');
   const [showArchived, setShowArchived] = useState(false);
+  const [showLockedFolder, setShowLockedFolder] = useState(false);
+  const [lockedFolderUnlocked, setLockedFolderUnlocked] = useState(false);
+  const [lockedChatIds, setLockedChatIds] = useState<number[]>([]);
+  const [biometricEnabled, setBiometricEnabled] = useState(false);
+  const [pendingUnlockPrompt, setPendingUnlockPrompt] = useState<{
+    title: string;
+    subtitle: string;
+    onVerified: () => void;
+  } | null>(null);
   const [customFilters, setCustomFilters] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(CUSTOM_FILTERS_KEY);
@@ -176,6 +205,14 @@ export default function App() {
   const [newCategoryName, setNewCategoryName] = useState('');
 
   const [showNewChat, setShowNewChat] = useState(false);
+  const [newChatInitialMode, setNewChatInitialMode] = useState<
+    'direct' | 'group' | 'channel' | 'community' | 'join'
+  >('direct');
+  const [accountEpoch, setAccountEpoch] = useState(0);
+  const [savedAccountsCount, setSavedAccountsCount] = useState(() => getSavedAccounts().length);
+  const [preferredLanguage, setPreferredLanguage] = useState('English');
+  const [showLanguageSetup, setShowLanguageSetup] = useState<{ firstSetup: boolean } | null>(null);
+  const [showAccountSwitcher, setShowAccountSwitcher] = useState(false);
   const [showAssistant, setShowAssistant] = useState(false);
   const [assistantInitialPrompt, setAssistantInitialPrompt] = useState<string | undefined>(undefined);
   const [showLogoModal, setShowLogoModal] = useState(false);
@@ -189,7 +226,20 @@ export default function App() {
   } | null>(null);
 
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
-  const [incomingSignal, setIncomingSignal] = useState<Record<string, unknown> | null>(null);
+  const callSignalQueueRef = useRef<Array<Record<string, unknown>>>([]);
+  const callSignalHandlerRef = useRef<((sig: Record<string, unknown>) => void) | null>(null);
+  const subscribeCallSignals = useCallback((handler: (sig: Record<string, unknown>) => void) => {
+    callSignalHandlerRef.current = handler;
+    const queued = callSignalQueueRef.current.splice(0);
+    for (const item of queued) {
+      handler(item);
+    }
+    return () => {
+      if (callSignalHandlerRef.current === handler) {
+        callSignalHandlerRef.current = null;
+      }
+    };
+  }, []);
   const [groupCallBanner, setGroupCallBanner] = useState<{
     conversationId: number;
     convName: string;
@@ -239,15 +289,97 @@ export default function App() {
   const conversationsRef = useRef<ConversationSummary[]>([]);
   const toastTimerRef = useRef<number | null>(null);
   const keySyncedRef = useRef(false);
+  const lockedChatIdsRef = useRef<number[]>(lockedChatIds);
+  const lockedFolderUnlockedRef = useRef(lockedFolderUnlocked);
 
   activeChatIdRef.current = activeChatId;
   pushEnabledRef.current = pushEnabled;
   meRef.current = me;
   conversationsRef.current = conversations;
+  lockedChatIdsRef.current = lockedChatIds;
+  lockedFolderUnlockedRef.current = lockedFolderUnlocked;
 
   const fbUserRef = useRef<FirebaseUser | null>(null);
   fbUserRef.current = fbUser;
   const refreshAllRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    return onActiveAccountChange(() => {
+      setSavedAccountsCount(getSavedAccounts().length);
+      setActiveChatId(null);
+      setShowProfileView(false);
+      setShowAccountSwitcher(false);
+      setShowLanguageSetup(null);
+      setPinUnlocked(false);
+      setAuthLoading(true);
+      setAccountEpoch((n) => n + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!me?.id || me.id <= 0) {
+      setLockedChatIds([]);
+      setBiometricEnabled(false);
+      return;
+    }
+    setLockedChatIds(loadLockedChatIds(me.id));
+    setBiometricEnabled(isBiometricEnabledForUser(me.id));
+    setPreferredLanguage(loadPreferredLanguage(me.id));
+    const unsubLock = onLockedChatsChange(() => setLockedChatIds(loadLockedChatIds(me.id)));
+    const unsubBio = onBiometricChange(() => setBiometricEnabled(isBiometricEnabledForUser(me.id)));
+    const unsubLang = onPreferredLanguageChange(() =>
+      setPreferredLanguage(loadPreferredLanguage(me.id))
+    );
+    return () => {
+      unsubLock();
+      unsubBio();
+      unsubLang();
+    };
+  }, [me?.id]);
+
+  const hydrateCloudPreferences = useCallback(async (profile: DbUser) => {
+    try {
+      const res = await api.getPreferences();
+      const p = res?.preferences;
+      if (!p) return;
+
+      if (p.accentColor || p.bubbleColor || p.glassMode) {
+        const cur = loadPersonalization();
+        savePersonalization({
+          accentColor: p.accentColor || cur.accentColor,
+          bubbleColor: p.bubbleColor || cur.bubbleColor,
+          glassMode: p.glassMode || cur.glassMode,
+        });
+      }
+      if (p.globalTone) {
+        saveGlobalNotificationTone(p.globalTone as NotificationToneId);
+      }
+      if (typeof p.chatSoundsEnabled === 'boolean') {
+        setChatSoundsEnabled(p.chatSoundsEnabled);
+      }
+      if (p.chatThemes && typeof p.chatThemes === 'object') {
+        for (const [cid, theme] of Object.entries(p.chatThemes)) {
+          const cidNum = Number(cid);
+          if (Number.isInteger(cidNum) && cidNum > 0) {
+            saveChatTheme(cidNum, theme);
+          }
+        }
+      }
+      if (Array.isArray(p.lockedChatIds)) {
+        const saved = saveLockedChatIds(profile.id, p.lockedChatIds);
+        setLockedChatIds(saved);
+      }
+      if (p.preferredLanguage) {
+        savePreferredLanguage(p.preferredLanguage, profile.id, p.languageSetupDone !== false);
+        setPreferredLanguage(p.preferredLanguage);
+      }
+      if (p.theme && p.theme !== profile.theme) {
+        setMe((curr) => (curr ? { ...curr, theme: p.theme! } : curr));
+      }
+    } catch {
+      // keep local appearance preferences if offline
+    }
+  }, []);
 
   const showToast = useCallback((title: string, body = '') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -256,6 +388,24 @@ export default function App() {
   }, []);
 
   const notifySimple = useCallback((msg: string) => showToast(msg, ''), [showToast]);
+
+  const openChatGuarded = useCallback(
+    (convId: number) => {
+      if (lockedChatIdsRef.current.includes(convId) && !lockedFolderUnlockedRef.current) {
+        setPendingUnlockPrompt({
+          title: 'Locked chat',
+          subtitle: 'Verify Fingerprint, Face ID, or PIN to open this chat',
+          onVerified: () => {
+            setLockedFolderUnlocked(true);
+            setActiveChatId(convId);
+          },
+        });
+        return;
+      }
+      setActiveChatId(convId);
+    },
+    []
+  );
 
   const firePushNotification = useCallback(
     async (
@@ -301,7 +451,7 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       const openChatParam = Number(params.get('openChat'));
       if (Number.isInteger(openChatParam) && openChatParam > 0) {
-        setActiveChatId(openChatParam);
+        openChatGuarded(openChatParam);
         void clearConversationNotification(openChatParam);
         params.delete('openChat');
         const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
@@ -313,7 +463,7 @@ export default function App() {
 
     return listenNotificationActions({
       onOpenConversation: (convId) => {
-        setActiveChatId(convId);
+        openChatGuarded(convId);
       },
       onQuickReply: (convId, text) => {
         const currentMe = meRef.current;
@@ -436,7 +586,7 @@ export default function App() {
         }
       },
     });
-  }, [me, pushEnabled]);
+  }, [me, pushEnabled, openChatGuarded]);
 
   // Sync light/dark theme and personalization attributes on shell
   useEffect(() => {
@@ -522,7 +672,8 @@ export default function App() {
   useEffect(() => {
     if (mobileAuthSessionId) return;
     checkRedirectSignInResult();
-    const unsub = onAuthStateChanged(auth, async (user) => {
+    const activeAuth = getActiveAuth();
+    const unsub = onAuthStateChanged(activeAuth, async (user) => {
       setFbUser(user);
       setAuthError(null);
       if (!user) {
@@ -533,6 +684,9 @@ export default function App() {
         setCalls([]);
         setActiveChatId(null);
         setPinUnlocked(false);
+        setShowLockedFolder(false);
+        setLockedFolderUnlocked(false);
+        setLockedChatIds([]);
         setShowWelcome(true);
         keySyncedRef.current = false;
         setAuthLoading(false);
@@ -548,10 +702,12 @@ export default function App() {
       const hasCachedProfile = Boolean(cached?.me);
       if (cached?.me) {
         setMe(cached.me);
-        setPinUnlocked(!cached.me.hasAppLock);
+        setPinUnlocked(
+          !(cached.me.hasAppLock || isBiometricEnabledForUser(cached.me.id))
+        );
         if (cached.conversations) setConversations(cached.conversations);
         if (cached.statuses) setStatuses(cached.statuses);
-        if (cached.channels) setChannels(cached.channels);
+        if (cached.channels) setChannels(cached.channels as DiscoverChannelEntry[]);
         if (cached.calls) setCalls(cached.calls);
         setAuthLoading(false);
         setDataLoading(false);
@@ -601,9 +757,25 @@ export default function App() {
           }
           const profile = await api.getMe();
           setMe(profile);
-          setPinUnlocked((prev) => (hasCachedProfile ? prev : !profile.hasAppLock));
+          setPinUnlocked((prev) =>
+            hasCachedProfile
+              ? prev
+              : !(profile.hasAppLock || isBiometricEnabledForUser(profile.id))
+          );
+          upsertSavedAccount({
+            slotId: getActiveAccountSlotId(),
+            uid: user.uid,
+            email: profile.email || user.email || '',
+            displayName: profile.displayName,
+            avatarUrl: profile.avatarUrl || user.photoURL || null,
+          });
+          setSavedAccountsCount(getSavedAccounts().length);
           saveOfflineSnapshot(user.uid, { me: profile });
           await refreshAll();
+          await hydrateCloudPreferences(profile);
+          if (!hasCompletedLanguageSetup(profile.id)) {
+            setShowLanguageSetup({ firstSetup: true });
+          }
 
           // Sync local Web Crypto public identity key once per session
           if (!keySyncedRef.current) {
@@ -635,7 +807,7 @@ export default function App() {
       setDataLoading(false);
     });
     return () => unsub();
-  }, [mobileAuthSessionId, refreshAll]);
+  }, [mobileAuthSessionId, accountEpoch, refreshAll, hydrateCloudPreferences]);
 
   // Global user search when typing in Chats search bar
   useEffect(() => {
@@ -832,34 +1004,44 @@ export default function App() {
           if (msg.senderId !== myId && (!isCurrent || document.hidden)) {
             const conv = conversationsRef.current.find((c) => c.id === msg.conversationId);
             if (!conv?.isMuted) {
-              const title = conv?.name || msg.senderName;
-              const isGroup = conv ? conv.type !== 'direct' : false;
-              const notifOpts = {
-                senderName: msg.senderName,
-                conversationName: title,
-                isGroup,
-              };
-              if (msg.type === 'text' && isE2eeMetadata(msg.metadata)) {
-                decryptDirectText({
-                  metadata: msg.metadata,
-                  body: msg.body,
-                  peerPublicKeyJwk: conv?.otherUser?.publicKeyJwk,
-                  cacheKey: msg.clientMsgId || `id:${msg.id}`,
-                }).then((dec) => {
+              const isLockedConv = lockedChatIdsRef.current.includes(msg.conversationId);
+              if (isLockedConv) {
+                firePushNotification(
+                  'ChatHub',
+                  'Locked chat: 1 new message',
+                  msg.conversationId,
+                  { tag: `chathub-locked-${msg.conversationId}` }
+                );
+              } else {
+                const title = conv?.name || msg.senderName;
+                const isGroup = conv ? conv.type !== 'direct' : false;
+                const notifOpts = {
+                  senderName: msg.senderName,
+                  conversationName: title,
+                  isGroup,
+                };
+                if (msg.type === 'text' && isE2eeMetadata(msg.metadata)) {
+                  decryptDirectText({
+                    metadata: msg.metadata,
+                    body: msg.body,
+                    peerPublicKeyJwk: conv?.otherUser?.publicKeyJwk,
+                    cacheKey: msg.clientMsgId || `id:${msg.id}`,
+                  }).then((dec) => {
+                    firePushNotification(
+                      title,
+                      dec.decrypted ? dec.text : 'Encrypted message',
+                      msg.conversationId,
+                      notifOpts
+                    );
+                  });
+                } else {
                   firePushNotification(
                     title,
-                    dec.decrypted ? dec.text : 'Encrypted message',
+                    msg.type === 'text' ? msg.body : `Sent a ${msg.type}`,
                     msg.conversationId,
                     notifOpts
                   );
-                });
-              } else {
-                firePushNotification(
-                  title,
-                  msg.type === 'text' ? msg.body : `Sent a ${msg.type}`,
-                  msg.conversationId,
-                  notifOpts
-                );
+                }
               }
             }
           } else if (isCurrent && !document.hidden) {
@@ -987,12 +1169,23 @@ export default function App() {
         case 'call:ice':
         case 'call:reject':
         case 'call:hangup':
+        case 'call:relay:audio':
+        case 'call:relay:video':
+        case 'call:relay:ready':
         case 'call:group:join':
         case 'call:group:leave':
         case 'call:group:offer':
         case 'call:group:answer':
         case 'call:group:ice': {
-          setIncomingSignal({ ...evt, _ts: Date.now() });
+          const handler = callSignalHandlerRef.current;
+          if (handler) {
+            handler(evt);
+          } else {
+            if (callSignalQueueRef.current.length >= 160) {
+              callSignalQueueRef.current.shift();
+            }
+            callSignalQueueRef.current.push(evt);
+          }
           break;
         }
         case 'call:group:ring': {
@@ -1032,7 +1225,7 @@ export default function App() {
     [firePushNotification, refreshAll]
   );
 
-  const { connected: wsConnected, send: wsSend } = useWebSocket(Boolean(me), handleWsEvent);
+  const { connected: wsConnected, send: wsSend, getBufferedAmount: wsBufferedAmount } = useWebSocket(Boolean(me), handleWsEvent);
 
   // Offline queue helpers
   const enqueueOffline = useCallback((item: OfflineQueuedMessage) => {
@@ -1344,13 +1537,58 @@ export default function App() {
     [notifySimple, refreshAll]
   );
 
+  const lockedChatSet = useMemo(() => new Set(lockedChatIds), [lockedChatIds]);
+
+  const requestToggleLockChat = useCallback(
+    (conv: ConversationSummary) => {
+      if (!me) return;
+      const currentlyLocked = lockedChatSet.has(conv.id);
+      const execute = () => {
+        const next = currentlyLocked
+          ? lockedChatIds.filter((id) => id !== conv.id)
+          : [...lockedChatIds, conv.id];
+        const saved = saveLockedChatIds(me.id, next);
+        setLockedChatIds(saved);
+        api.updatePreferences({ lockedChatIds: saved }).catch(() => {});
+        if (!currentlyLocked) {
+          if (activeChatIdRef.current === conv.id) {
+            setActiveChatId(null);
+          }
+          notifySimple(`${conv.name} moved to Locked chats`);
+        } else {
+          notifySimple(`${conv.name} removed from Locked chats`);
+        }
+      };
+
+      const hasProtection = me.hasAppLock || isBiometricEnabledForUser(me.id);
+      if (hasProtection && lockedFolderUnlocked) {
+        execute();
+        return;
+      }
+      setPendingUnlockPrompt({
+        title: currentlyLocked ? 'Unlock chat' : 'Lock chat',
+        subtitle: currentlyLocked
+          ? `Verify to move ${conv.name} back to your inbox`
+          : `Protect ${conv.name} inside your Locked chats folder`,
+        onVerified: () => {
+          setLockedFolderUnlocked(true);
+          execute();
+        },
+      });
+    },
+    [lockedChatIds, lockedChatSet, lockedFolderUnlocked, me, notifySimple]
+  );
+
   const handleChatAction = async (
     conv: ConversationSummary,
-    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'folder' | 'clear' | 'delete',
+    action: 'pin' | 'archive' | 'mute' | 'favorite' | 'unread' | 'folder' | 'lock' | 'clear' | 'delete',
     folderName?: string | null
   ) => {
     try {
-      if (action === 'clear') {
+      if (action === 'lock') {
+        requestToggleLockChat(conv);
+        return;
+      } else if (action === 'clear') {
         await handleClearChat(conv.id);
         return;
       } else if (action === 'delete') {
@@ -1484,7 +1722,8 @@ export default function App() {
   ) => {
     const callLogId = activeCall?.callLogId;
     setActiveCall(null);
-    setIncomingSignal(null);
+    callSignalQueueRef.current = [];
+    callSignalHandlerRef.current = null;
     if (callLogId) {
       try {
         await api.updateCallLog(callLogId, { status: finalStatus, durationSeconds });
@@ -1521,22 +1760,32 @@ export default function App() {
 
   // Computed metrics for Chats screen
   const totalUnread = useMemo(
-    () => conversations.filter((c) => !c.isArchived).reduce((s, c) => s + c.unreadCount, 0),
-    [conversations]
+    () =>
+      conversations
+        .filter((c) => !c.isArchived && !lockedChatSet.has(c.id) && c.type !== 'channel')
+        .reduce((s, c) => s + c.unreadCount, 0),
+    [conversations, lockedChatSet]
   );
 
   const unreadSubtitle = useMemo(() => {
-    const unreadConvs = conversations.filter((c) => !c.isArchived && c.unreadCount > 0);
+    const unreadConvs = conversations.filter(
+      (c) => !c.isArchived && !lockedChatSet.has(c.id) && c.type !== 'channel' && c.unreadCount > 0
+    );
     if (unreadConvs.length === 0) return 'All caught up on ChatHub';
     if (unreadConvs.length === 1) {
       return `${unreadConvs[0].unreadCount} unread from ${unreadConvs[0].name}`;
     }
     return `${totalUnread} unread across ${unreadConvs.length} chats`;
-  }, [conversations, totalUnread]);
+  }, [conversations, totalUnread, lockedChatSet]);
 
   const archivedCount = useMemo(
-    () => conversations.filter((c) => c.isArchived).length,
-    [conversations]
+    () => conversations.filter((c) => c.isArchived && !lockedChatSet.has(c.id) && c.type !== 'channel').length,
+    [conversations, lockedChatSet]
+  );
+
+  const lockedCount = useMemo(
+    () => conversations.filter((c) => lockedChatSet.has(c.id) && c.type !== 'channel').length,
+    [conversations, lockedChatSet]
   );
 
   const missedCallCount = useMemo(
@@ -1547,15 +1796,22 @@ export default function App() {
   const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return conversations.filter((c) => {
-      if (showArchived ? !c.isArchived : c.isArchived) return false;
-      if (activeFilter === 'unread' && c.unreadCount === 0) return false;
-      if (activeFilter === 'favorites' && !c.isFavorite) return false;
-      if (activeFilter === 'groups' && c.type !== 'group' && c.type !== 'community') {
-        return false;
-      }
-      if (activeFilter.startsWith('custom:')) {
-        const tag = activeFilter.slice(7).toLowerCase();
-        if ((c.folder || '').toLowerCase() !== tag) return false;
+      if (c.type === 'channel') return false;
+      const isLocked = lockedChatSet.has(c.id);
+      if (showLockedFolder && lockedFolderUnlocked) {
+        if (!isLocked) return false;
+      } else {
+        if (isLocked) return false;
+        if (showArchived ? !c.isArchived : c.isArchived) return false;
+        if (activeFilter === 'unread' && c.unreadCount === 0) return false;
+        if (activeFilter === 'favorites' && !c.isFavorite) return false;
+        if (activeFilter === 'groups' && c.type !== 'group' && c.type !== 'community') {
+          return false;
+        }
+        if (activeFilter.startsWith('custom:')) {
+          const tag = activeFilter.slice(7).toLowerCase();
+          if ((c.folder || '').toLowerCase() !== tag) return false;
+        }
       }
       if (q) {
         const hay = `${c.name} ${c.lastMessage?.body || ''} ${c.description || ''}`.toLowerCase();
@@ -1563,7 +1819,15 @@ export default function App() {
       }
       return true;
     });
-  }, [conversations, activeFilter, showArchived, searchQuery]);
+  }, [
+    conversations,
+    activeFilter,
+    showArchived,
+    showLockedFolder,
+    lockedFolderUnlocked,
+    lockedChatSet,
+    searchQuery,
+  ]);
 
   const activeConversation = useMemo(
     () => conversations.find((c) => c.id === activeChatId) || null,
@@ -1797,8 +2061,14 @@ export default function App() {
     );
   }
 
-  if (me.hasAppLock && !pinUnlocked) {
-    return <PinLockOverlay onUnlock={() => setPinUnlocked(true)} />;
+  if ((me.hasAppLock || biometricEnabled) && !pinUnlocked) {
+    return (
+      <PinLockOverlay
+        userId={me.id}
+        hasAppLock={me.hasAppLock}
+        onUnlock={() => setPinUnlocked(true)}
+      />
+    );
   }
 
   return (
@@ -1922,6 +2192,8 @@ export default function App() {
                 : false
             }
             customFilters={customFilters}
+            isLocked={lockedChatSet.has(activeConversation.id)}
+            onToggleLock={() => requestToggleLockChat(activeConversation)}
             hasMoreMessages={hasMoreMessages}
             loadingOlder={loadingOlder}
             onLoadOlder={handleLoadOlderMessages}
@@ -1981,10 +2253,15 @@ export default function App() {
                   unreadCount={totalUnread}
                   isOnline={wsConnected || browserOnline}
                   profileFrame={profileFrame}
-                  onNewChat={() => setShowNewChat(true)}
+                  onNewChat={() => {
+                    setNewChatInitialMode('direct');
+                    setShowNewChat(true);
+                  }}
                   onOpenCamera={() => setActiveTab('updates')}
                   onOpenProfile={() => setShowProfileView(true)}
                   onOpenLogo={() => setShowLogoModal(true)}
+                  savedAccountsCount={savedAccountsCount}
+                  onOpenAccountSwitcher={() => setShowAccountSwitcher(true)}
                   pushEnabled={pushEnabled}
                   onTogglePush={handleTogglePush}
                   onTestNotification={handleTestNotification}
@@ -2048,6 +2325,8 @@ export default function App() {
                       activeFilter={activeFilter}
                       setActiveFilter={(f) => {
                         setShowArchived(false);
+                        setShowLockedFolder(false);
+                        setLockedFolderUnlocked(false);
                         setActiveFilter(f);
                       }}
                       unreadCount={totalUnread}
@@ -2103,14 +2382,56 @@ export default function App() {
                   {/* Spacer reserving height for the unified floating Search + FilterTabs section */}
                   <div className="h-[116px]" aria-hidden="true" />
 
+                  {/* Locked chats secret folder banner */}
+                  {lockedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (showLockedFolder) {
+                          setShowLockedFolder(false);
+                          setLockedFolderUnlocked(false);
+                        } else if (lockedFolderUnlocked) {
+                          setShowArchived(false);
+                          setShowLockedFolder(true);
+                        } else {
+                          setPendingUnlockPrompt({
+                            title: 'Locked chats',
+                            subtitle: 'Verify Fingerprint, Face ID, or PIN to open',
+                            onVerified: () => {
+                              setLockedFolderUnlocked(true);
+                              setShowArchived(false);
+                              setShowLockedFolder(true);
+                            },
+                          });
+                        }
+                      }}
+                      className={`mx-4 mb-2 w-[calc(100%-2rem)] min-h-[44px] flex items-center justify-between px-4 py-2 rounded-2xl text-[13px] transition-all ${
+                        showLockedFolder
+                          ? 'bg-[#25d366]/18 border border-[#25d366]/45 text-white'
+                          : 'liquid-glass-subtle hover:brightness-110 text-zinc-200'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 whitespace-nowrap">
+                        {showLockedFolder ? (
+                          <Unlock className="w-4 h-4 text-[#25d366]" />
+                        ) : (
+                          <Lock className="w-4 h-4 text-[#25d366]" />
+                        )}
+                        <span>
+                          {showLockedFolder ? 'Lock & close secret folder' : `Locked chats (${lockedCount})`}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+
                   {/* Archived toggle banner */}
-                  {archivedCount > 0 && (
+                  {archivedCount > 0 && !showLockedFolder && (
                     <button
                       type="button"
                       onClick={() => setShowArchived((a) => !a)}
-                      className="mx-4 mb-2 w-[calc(100%-2rem)] flex items-center justify-between px-4 py-2 rounded-2xl liquid-glass-subtle hover:brightness-110 text-[13px] text-zinc-200 transition-all"
+                      className="mx-4 mb-2 w-[calc(100%-2rem)] min-h-[44px] flex items-center justify-between px-4 py-2 rounded-2xl liquid-glass-subtle hover:brightness-110 text-[13px] text-zinc-200 transition-all"
                     >
-                      <span className="flex items-center gap-2">
+                      <span className="flex items-center gap-2 whitespace-nowrap">
                         <Archive className="w-4 h-4 text-[#25d366]" />
                         {showArchived ? 'Back to inbox' : `Archived (${archivedCount})`}
                       </span>
@@ -2132,7 +2453,7 @@ export default function App() {
                               const conv = await api.startDirectChat(u.id);
                               await refreshAll();
                               setSearchQuery('');
-                              setActiveChatId(conv.id);
+                              openChatGuarded(conv.id);
                             } catch (err) {
                               notifySimple(
                                 err instanceof Error ? err.message : 'Could not open chat'
@@ -2170,14 +2491,23 @@ export default function App() {
                     onlineUserIds={onlineUserIds}
                     statusUserIds={statusUserIds}
                     customFilters={customFilters}
-                    onSelect={(conv) => setActiveChatId(conv.id)}
+                    lockedChatIds={lockedChatSet}
+                    onSelect={(conv) => openChatGuarded(conv.id)}
                     onAvatarClick={(conv) => setPreviewConv(conv)}
                     onAction={handleChatAction}
                     emptyTitle={
-                      searchQuery ? 'No matching chats' : showArchived ? 'No archived chats' : 'No chats yet'
+                      showLockedFolder
+                        ? 'No locked chats'
+                        : searchQuery
+                        ? 'No matching chats'
+                        : showArchived
+                        ? 'No archived chats'
+                        : 'No chats yet'
                     }
                     emptyHint={
-                      searchQuery
+                      showLockedFolder
+                        ? 'Lock any chat from its options menu or info screen.'
+                        : searchQuery
                         ? 'Try searching for a person or ask AI above.'
                         : 'Tap + in the top corner to find people or start a group.'
                     }
@@ -2196,9 +2526,12 @@ export default function App() {
                 conversations={conversations}
                 onRefresh={refreshAll}
                 onOpenChannel={(id) => {
-                  refreshAll().then(() => setActiveChatId(id));
+                  refreshAll().then(() => openChatGuarded(id));
                 }}
-                onCreateChannel={() => setShowNewChat(true)}
+                onCreateChannel={() => {
+                  setNewChatInitialMode('channel');
+                  setShowNewChat(true);
+                }}
                 onNotify={showToast}
               />
             )}
@@ -2206,7 +2539,7 @@ export default function App() {
             {activeTab === 'communities' && (
               <CommunitiesScreen
                 conversations={conversations}
-                onSelectConversation={(conv) => setActiveChatId(conv.id)}
+                onSelectConversation={(conv) => openChatGuarded(conv.id)}
                 onRefresh={refreshAll}
                 onNotify={notifySimple}
               />
@@ -2229,19 +2562,30 @@ export default function App() {
             {activeTab === 'settings' && (
               <SettingsScreen
                 me={me}
+                uid={fbUser.uid}
+                customFilters={customFilters}
                 conversations={conversations}
                 pushEnabled={pushEnabled}
                 webPushActive={webPushActive}
                 onTogglePush={handleTogglePush}
                 onTestNotification={handleTestNotification}
                 onUpdated={(u) => setMe(u)}
+                onRestoredBackup={(restored) => {
+                  setCustomFilters(restored.customFilters);
+                  setLockedChatIds(restored.lockedChatIds);
+                  setMe((prev) => (prev ? { ...prev, theme: restored.theme } : prev));
+                }}
                 onOpenProfile={() => setShowProfileView(true)}
                 onOpenConversation={(convId) => {
                   setActiveTab('chats');
-                  setActiveChatId(convId);
+                  openChatGuarded(convId);
                 }}
                 onScannedInvite={handleScannedInvite}
                 onOpenLogo={() => setShowLogoModal(true)}
+                preferredLanguage={preferredLanguage}
+                savedAccountsCount={savedAccountsCount}
+                onOpenLanguagePicker={() => setShowLanguageSetup({ firstSetup: false })}
+                onOpenAccountSwitcher={() => setShowAccountSwitcher(true)}
                 onNotify={notifySimple}
               />
             )}
@@ -2258,9 +2602,14 @@ export default function App() {
         {/* Modals & Overlays */}
         {showNewChat && (
           <NewChatModal
-            onClose={() => setShowNewChat(false)}
+            initialMode={newChatInitialMode}
+            onClose={() => {
+              setShowNewChat(false);
+              setNewChatInitialMode('direct');
+            }}
             onCreated={async (conv) => {
               setShowNewChat(false);
+              setNewChatInitialMode('direct');
               await refreshAll();
               setActiveChatId(conv.id);
             }}
@@ -2338,7 +2687,7 @@ export default function App() {
               previewConv.otherUser ? statusByUserId.get(previewConv.otherUser.id) || null : null
             }
             onClose={() => setPreviewConv(null)}
-            onOpenChat={(conv) => setActiveChatId(conv.id)}
+            onOpenChat={(conv) => openChatGuarded(conv.id)}
             onViewStatus={handleOpenStatusFromPreview}
             onStartCall={(conv, isVideo) => {
               if (!conv.otherUser) return;
@@ -2364,7 +2713,7 @@ export default function App() {
           bottomOffsetClass={activeChatId ? 'bottom-24' : 'bottom-20'}
           onOpenChat={(convId) => {
             setActiveTab('chats');
-            setActiveChatId(convId);
+            openChatGuarded(convId);
           }}
         />
 
@@ -2372,8 +2721,52 @@ export default function App() {
           <CallOverlay
             call={activeCall}
             wsSend={wsSend}
-            incomingSignal={incomingSignal}
+            wsBufferedAmount={wsBufferedAmount}
+            subscribeSignals={subscribeCallSignals}
             onEnd={handleEndCall}
+          />
+        )}
+
+        {pendingUnlockPrompt && (
+          <UnlockModal
+            title={pendingUnlockPrompt.title}
+            subtitle={pendingUnlockPrompt.subtitle}
+            userId={me.id}
+            userEmail={me.email}
+            userDisplayName={me.displayName}
+            hasPin={me.hasAppLock}
+            onPinCreated={() => {
+              setMe((prev) => (prev ? { ...prev, hasAppLock: true } : prev));
+            }}
+            onVerified={() => {
+              const fn = pendingUnlockPrompt.onVerified;
+              setPendingUnlockPrompt(null);
+              fn();
+            }}
+            onCancel={() => setPendingUnlockPrompt(null)}
+          />
+        )}
+
+        {showLanguageSetup && (
+          <LanguageSetupModal
+            userId={me.id}
+            isFirstSetup={showLanguageSetup.firstSetup}
+            onComplete={(lang) => {
+              setPreferredLanguage(lang);
+              setShowLanguageSetup(null);
+              notifySimple(`Translation language set to ${lang}`);
+            }}
+            onClose={
+              showLanguageSetup.firstSetup ? undefined : () => setShowLanguageSetup(null)
+            }
+          />
+        )}
+
+        {showAccountSwitcher && (
+          <AccountSwitcherModal
+            currentUid={fbUser.uid}
+            onClose={() => setShowAccountSwitcher(false)}
+            onNotify={notifySimple}
           />
         )}
       </div>

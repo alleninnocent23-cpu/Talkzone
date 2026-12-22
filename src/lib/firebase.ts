@@ -1,4 +1,4 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
   getAuth,
@@ -13,6 +13,7 @@ import {
   signInWithRedirect,
   signOut,
   updateProfile,
+  type Auth,
   type ConfirmationResult,
   type UserCredential,
 } from 'firebase/auth';
@@ -22,11 +23,139 @@ import { Browser } from '@capacitor/browser';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { getApiBaseUrl, resolveApiUrl, resolveLiveServerBase } from './endpoints';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+const ACCOUNT_SLOTS = ['default', 'slot_2', 'slot_3', 'slot_4'] as const;
+const ACTIVE_SLOT_KEY = 'chathub_active_account_slot_v1';
+const SAVED_ACCOUNTS_KEY = 'chathub_saved_accounts_v1';
+
+export interface SavedAccountEntry {
+  slotId: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  avatarUrl: string | null;
+  lastUsedAt: number;
+}
+
+const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
 export const GOOGLE_OAUTH_CLIENT_ID = firebaseConfig.oAuthClientId || '';
+
+const accountChangeListeners = new Set<() => void>();
+
+function emitActiveAccountChange() {
+  for (const cb of accountChangeListeners) {
+    try {
+      cb();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function onActiveAccountChange(cb: () => void): () => void {
+  accountChangeListeners.add(cb);
+  return () => {
+    accountChangeListeners.delete(cb);
+  };
+}
+
+export function getActiveAccountSlotId(): string {
+  try {
+    const raw = localStorage.getItem(ACTIVE_SLOT_KEY);
+    if (raw && (ACCOUNT_SLOTS as readonly string[]).includes(raw)) return raw;
+  } catch {
+    // ignore
+  }
+  return 'default';
+}
+
+function getAppForSlot(slotId: string): FirebaseApp {
+  if (!slotId || slotId === 'default') return app;
+  const existing = getApps().find((a) => a.name === slotId);
+  return existing || initializeApp(firebaseConfig, slotId);
+}
+
+export function getAuthForSlot(slotId: string): Auth {
+  if (!slotId || slotId === 'default') return auth;
+  return getAuth(getAppForSlot(slotId));
+}
+
+export function getActiveAuth(): Auth {
+  return getAuthForSlot(getActiveAccountSlotId());
+}
+
+export function getSavedAccounts(): SavedAccountEntry[] {
+  try {
+    const raw = localStorage.getItem(SAVED_ACCOUNTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SavedAccountEntry =>
+        Boolean(item && typeof item.slotId === 'string' && typeof item.uid === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeSavedAccounts(list: SavedAccountEntry[]): void {
+  try {
+    localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+export function upsertSavedAccount(entry: Omit<SavedAccountEntry, 'lastUsedAt'>): SavedAccountEntry[] {
+  const current = getSavedAccounts().filter(
+    (a) => a.slotId !== entry.slotId && a.uid !== entry.uid
+  );
+  const next: SavedAccountEntry[] = [
+    { ...entry, lastUsedAt: Date.now() },
+    ...current,
+  ].slice(0, ACCOUNT_SLOTS.length);
+  writeSavedAccounts(next);
+  return next;
+}
+
+export function allocateFreeAccountSlot(): string {
+  const used = new Set(getSavedAccounts().map((a) => a.slotId));
+  for (const slot of ACCOUNT_SLOTS) {
+    if (!used.has(slot)) return slot;
+  }
+  return 'slot_4';
+}
+
+export async function switchToAccountSlot(slotId: string): Promise<boolean> {
+  const targetAuth = getAuthForSlot(slotId);
+  await targetAuth.authStateReady();
+  try {
+    localStorage.setItem(ACTIVE_SLOT_KEY, slotId);
+  } catch {
+    // ignore
+  }
+  emitActiveAccountChange();
+  return Boolean(targetAuth.currentUser);
+}
+
+export async function removeSavedAccountSlot(slotId: string): Promise<void> {
+  const targetAuth = getAuthForSlot(slotId);
+  await signOut(targetAuth).catch(() => {});
+  const remaining = getSavedAccounts().filter((a) => a.slotId !== slotId);
+  writeSavedAccounts(remaining);
+  if (getActiveAccountSlotId() === slotId) {
+    const fallback = remaining[0]?.slotId || 'default';
+    try {
+      localStorage.setItem(ACTIVE_SLOT_KEY, fallback);
+    } catch {
+      // ignore
+    }
+    emitActiveAccountChange();
+  }
+}
 
 export function getFriendlyAuthError(err: unknown): string {
   const code = (err as { code?: string } | null)?.code || '';
@@ -67,7 +196,7 @@ function createMobileSessionId(): string {
   return `mob_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
-async function signInWithGoogleNative(): Promise<UserCredential> {
+async function signInWithGoogleNative(targetAuth: Auth = getActiveAuth()): Promise<UserCredential> {
   const health = await resolveLiveServerBase();
   const baseUrl = health.url || getApiBaseUrl();
   const sessionId = createMobileSessionId();
@@ -161,7 +290,7 @@ async function signInWithGoogleNative(): Promise<UserCredential> {
             data.idToken || null,
             data.accessToken || null
           );
-          const userCred = await signInWithCredential(auth, cred);
+          const userCred = await signInWithCredential(targetAuth, cred);
           resolve(userCred);
           return true;
         }
@@ -313,12 +442,14 @@ export async function completeMobileGoogleIdTokenHandoff(
   }
 }
 
-export const signInWithGoogle = async (): Promise<UserCredential | null> => {
+export const signInWithGoogle = async (
+  targetAuth: Auth = getActiveAuth()
+): Promise<UserCredential | null> => {
   if (isNativeMobileApp()) {
-    return signInWithGoogleNative();
+    return signInWithGoogleNative(targetAuth);
   }
   try {
-    return await signInWithPopup(auth, googleAuthProvider);
+    return await signInWithPopup(targetAuth, googleAuthProvider);
   } catch (err) {
     const code = (err as { code?: string } | null)?.code || '';
     if (
@@ -326,16 +457,73 @@ export const signInWithGoogle = async (): Promise<UserCredential | null> => {
       code === 'auth/operation-not-supported-in-this-environment' ||
       code === 'auth/internal-error'
     ) {
-      await signInWithRedirect(auth, googleAuthProvider);
+      await signInWithRedirect(targetAuth, googleAuthProvider);
       return null;
     }
     throw err;
   }
 };
 
+export async function signInSlotWithGoogle(slotId: string): Promise<UserCredential | null> {
+  const slotAuth = getAuthForSlot(slotId);
+  const res = await signInWithGoogle(slotAuth);
+  if (res?.user) {
+    upsertSavedAccount({
+      slotId,
+      uid: res.user.uid,
+      email: res.user.email || '',
+      displayName: res.user.displayName || res.user.email?.split('@')[0] || 'ChatHub User',
+      avatarUrl: res.user.photoURL || null,
+    });
+    await switchToAccountSlot(slotId);
+  }
+  return res;
+}
+
+export async function signInSlotWithEmail(
+  slotId: string,
+  email: string,
+  password: string
+): Promise<UserCredential> {
+  const slotAuth = getAuthForSlot(slotId);
+  const res = await signInWithEmailAndPassword(slotAuth, email.trim(), password);
+  upsertSavedAccount({
+    slotId,
+    uid: res.user.uid,
+    email: res.user.email || email.trim(),
+    displayName: res.user.displayName || email.split('@')[0] || 'ChatHub User',
+    avatarUrl: res.user.photoURL || null,
+  });
+  await switchToAccountSlot(slotId);
+  return res;
+}
+
+export async function registerSlotWithEmail(
+  slotId: string,
+  displayName: string,
+  email: string,
+  password: string
+): Promise<UserCredential> {
+  const slotAuth = getAuthForSlot(slotId);
+  const res = await createUserWithEmailAndPassword(slotAuth, email.trim(), password);
+  const cleanName = displayName.trim();
+  if (cleanName) {
+    await updateProfile(res.user, { displayName: cleanName }).catch(() => {});
+  }
+  upsertSavedAccount({
+    slotId,
+    uid: res.user.uid,
+    email: res.user.email || email.trim(),
+    displayName: cleanName || email.split('@')[0] || 'ChatHub User',
+    avatarUrl: res.user.photoURL || null,
+  });
+  await switchToAccountSlot(slotId);
+  return res;
+}
+
 export async function checkRedirectSignInResult(): Promise<UserCredential | null> {
   try {
-    return await getRedirectResult(auth);
+    return await getRedirectResult(getActiveAuth());
   } catch {
     return null;
   }
@@ -345,7 +533,7 @@ export async function signInWithEmail(
   email: string,
   password: string
 ): Promise<UserCredential> {
-  return signInWithEmailAndPassword(auth, email.trim(), password);
+  return signInWithEmailAndPassword(getActiveAuth(), email.trim(), password);
 }
 
 export async function registerWithEmail(
@@ -353,7 +541,7 @@ export async function registerWithEmail(
   email: string,
   password: string
 ): Promise<UserCredential> {
-  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const cred = await createUserWithEmailAndPassword(getActiveAuth(), email.trim(), password);
   const cleanName = displayName.trim();
   if (cleanName) {
     await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
@@ -361,10 +549,13 @@ export async function registerWithEmail(
   return cred;
 }
 
-export const logOut = () => signOut(auth);
+export const logOut = async () => {
+  const activeSlot = getActiveAccountSlotId();
+  await removeSavedAccountSlot(activeSlot);
+};
 
 export function createPhoneRecaptcha(containerId: string): RecaptchaVerifier {
-  return new RecaptchaVerifier(auth, containerId, {
+  return new RecaptchaVerifier(getActiveAuth(), containerId, {
     size: 'invisible',
   });
 }
@@ -373,21 +564,23 @@ export async function sendPhoneOtp(
   phoneNumber: string,
   verifier: RecaptchaVerifier
 ): Promise<ConfirmationResult> {
-  return signInWithPhoneNumber(auth, phoneNumber, verifier);
+  return signInWithPhoneNumber(getActiveAuth(), phoneNumber, verifier);
 }
 
 export type { ConfirmationResult, RecaptchaVerifier };
 
 export async function getIdToken(): Promise<string | null> {
-  await auth.authStateReady();
-  const user = auth.currentUser;
+  const activeAuth = getActiveAuth();
+  await activeAuth.authStateReady();
+  const user = activeAuth.currentUser;
   if (!user) return null;
   return user.getIdToken();
 }
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  await auth.authStateReady();
-  const user = auth.currentUser;
+  const activeAuth = getActiveAuth();
+  await activeAuth.authStateReady();
+  const user = activeAuth.currentUser;
   if (!user) {
     throw new Error('User must be signed in.');
   }

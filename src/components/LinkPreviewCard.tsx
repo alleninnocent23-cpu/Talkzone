@@ -438,12 +438,18 @@ export const LinkActionModal: React.FC<{
     IMAGE_EXT_REGEX.test(safeUrl) ||
     VIDEO_EXT_REGEX.test(safeUrl);
 
-  const handleOpenExternal = async () => {
-    const ok = await openAnyLink(safeUrl);
-    if (!ok) {
-      onNotify?.('Could not open link');
+  const handleNativeExternalClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (isNative) {
+      e.preventDefault();
+      const ok = await openAnyLink(safeUrl);
+      if (!ok) {
+        onNotify?.('Could not open link');
+      }
+      onClose();
+      return;
     }
-    onClose();
+    // Let the native <a href={safeUrl} target="_blank" rel="noopener noreferrer"> open immediately
+    window.setTimeout(() => onClose(), 80);
   };
 
   const handleCopy = async () => {
@@ -506,56 +512,62 @@ export const LinkActionModal: React.FC<{
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center shrink-0"
+            className="w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="space-y-2 pt-1">
-          {isNative && !actionLink && !isEmbeddableMedia ? (
-            <button
-              type="button"
-              onClick={() => void handleOpenExternal()}
-              className="w-full h-12 rounded-2xl liquid-glass-active text-[#0d0e0d] font-semibold text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
-            >
-              <ExternalLink className="w-4 h-4" />
-              <span>Open link in browser</span>
-            </button>
-          ) : !actionLink ? (
+          {!actionLink && isEmbeddableMedia ? (
             <button
               type="button"
               onClick={() => onOpenHere(safeUrl, preview)}
-              className="w-full h-12 rounded-2xl liquid-glass-active text-[#0d0e0d] font-semibold text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+              className="w-full min-h-[48px] rounded-2xl liquid-glass-active text-[#0d0e0d] font-semibold text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
             >
-              <Globe className="w-4 h-4" />
-              <span>Open here</span>
+              <Play className="w-4 h-4" />
+              <span>Play inside ChatHub</span>
             </button>
           ) : null}
 
-          <button
-            type="button"
-            onClick={() => void handleOpenExternal()}
-            className={`w-full h-12 rounded-2xl font-medium text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98] ${
-              actionLink
+          <a
+            href={safeUrl}
+            target={actionLink ? undefined : '_blank'}
+            rel={actionLink ? undefined : 'noopener noreferrer'}
+            onClick={(e) => void handleNativeExternalClick(e)}
+            className={`w-full min-h-[48px] rounded-2xl font-medium text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98] no-underline ${
+              actionLink || !isEmbeddableMedia
                 ? 'liquid-glass-active text-[#0d0e0d] font-semibold'
                 : 'liquid-glass-btn text-white'
             }`}
           >
-            <ExternalLink className={`w-4 h-4 ${actionLink ? '' : 'text-[#25d366]'}`} />
+            <ExternalLink
+              className={`w-4 h-4 ${actionLink || !isEmbeddableMedia ? '' : 'text-[#25d366]'}`}
+            />
             <span>
               {actionLink
                 ? `Open in ${domain}`
                 : isNative
-                ? 'Open externally'
-                : 'Open in new tab'}
+                ? 'Open in browser'
+                : 'Open website in new tab'}
             </span>
-          </button>
+          </a>
+
+          {!actionLink && !isEmbeddableMedia && !isNative && (
+            <button
+              type="button"
+              onClick={() => onOpenHere(safeUrl, preview)}
+              className="w-full min-h-[46px] rounded-2xl liquid-glass-btn text-zinc-200 font-medium text-[13.5px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+            >
+              <Globe className="w-4 h-4 text-[#25d366]" />
+              <span>Preview inside app</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={handleCopy}
-            className="w-full h-12 rounded-2xl liquid-glass-btn text-white font-medium text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
+            className="w-full min-h-[46px] rounded-2xl liquid-glass-btn text-white font-medium text-[14px] flex items-center justify-center gap-2 transition-transform active:scale-[0.98]"
           >
             {copied ? (
               <>
@@ -574,7 +586,7 @@ export const LinkActionModal: React.FC<{
         <button
           type="button"
           onClick={onClose}
-          className="w-full py-2 text-[13px] text-zinc-400 hover:text-white transition-colors"
+          className="w-full py-2 min-h-[44px] text-[13px] text-zinc-400 hover:text-white transition-colors"
         >
           Cancel
         </button>
@@ -592,7 +604,6 @@ export const InAppLinkViewerModal: React.FC<{
   const safeUrl = normalizeSafeUrl(url);
   const [iframeKey, setIframeKey] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [slowOrBlocked, setSlowOrBlocked] = useState(false);
   const [mediaFailed, setMediaFailed] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -600,18 +611,18 @@ export const InAppLinkViewerModal: React.FC<{
   const vimeoId = safeUrl ? getVimeoVideoId(safeUrl) : null;
   const isDirectImage = Boolean(safeUrl && IMAGE_EXT_REGEX.test(safeUrl) && !ytId && !vimeoId);
   const isDirectVideo = Boolean(safeUrl && VIDEO_EXT_REGEX.test(safeUrl) && !ytId && !vimeoId);
+  const isEmbeddableMedia = Boolean(ytId || vimeoId || isDirectImage || isDirectVideo);
+  const isNative = Capacitor.isNativePlatform();
 
   useEffect(() => {
     setLoading(true);
-    setSlowOrBlocked(false);
     setMediaFailed(false);
-    if (ytId || vimeoId || isDirectImage || isDirectVideo) return;
+    if (isEmbeddableMedia) return;
     const t = window.setTimeout(() => {
-      setSlowOrBlocked(true);
       setLoading(false);
-    }, 5500);
+    }, 4500);
     return () => clearTimeout(t);
-  }, [safeUrl, iframeKey, ytId, vimeoId, isDirectImage, isDirectVideo]);
+  }, [safeUrl, iframeKey, isEmbeddableMedia]);
 
   if (!safeUrl) return null;
 
@@ -622,9 +633,12 @@ export const InAppLinkViewerModal: React.FC<{
     : safeUrl;
   const domain = preview?.domain || getDomainLabel(safeUrl);
 
-  const handleOpenExternal = async () => {
-    const ok = await openAnyLink(safeUrl);
-    if (!ok) onNotify?.('Could not open link');
+  const handleNativeExternalClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (isNative) {
+      e.preventDefault();
+      const ok = await openAnyLink(safeUrl);
+      if (!ok) onNotify?.('Could not open link');
+    }
   };
 
   const handleCopy = async () => {
@@ -646,7 +660,7 @@ export const InAppLinkViewerModal: React.FC<{
           type="button"
           onClick={onClose}
           aria-label="Close viewer"
-          className="w-9 h-9 rounded-full liquid-glass-btn text-zinc-100 flex items-center justify-center shrink-0"
+          className="w-10 h-10 rounded-full liquid-glass-btn text-zinc-100 flex items-center justify-center shrink-0"
         >
           <X className="w-4 h-4" />
         </button>
@@ -665,12 +679,11 @@ export const InAppLinkViewerModal: React.FC<{
           type="button"
           onClick={() => {
             setLoading(true);
-            setSlowOrBlocked(false);
             setMediaFailed(false);
             setIframeKey((k) => k + 1);
           }}
           aria-label="Reload page"
-          className="w-9 h-9 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center shrink-0"
+          className="w-10 h-10 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center shrink-0"
         >
           <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
         </button>
@@ -679,7 +692,7 @@ export const InAppLinkViewerModal: React.FC<{
           type="button"
           onClick={handleCopy}
           aria-label="Copy link"
-          className="w-9 h-9 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center shrink-0"
+          className="w-10 h-10 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center shrink-0"
         >
           {copied ? (
             <Check className="w-4 h-4 text-[#25d366]" />
@@ -688,14 +701,16 @@ export const InAppLinkViewerModal: React.FC<{
           )}
         </button>
 
-        <button
-          type="button"
-          onClick={() => void handleOpenExternal()}
+        <a
+          href={safeUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => void handleNativeExternalClick(e)}
           aria-label="Open in browser"
-          className="w-9 h-9 rounded-full liquid-glass-btn text-[#25d366] flex items-center justify-center shrink-0"
+          className="w-10 h-10 rounded-full liquid-glass-btn text-[#25d366] flex items-center justify-center shrink-0"
         >
           <ExternalLink className="w-4 h-4" />
-        </button>
+        </a>
       </div>
 
       {/* Loading progress line */}
@@ -705,7 +720,7 @@ export const InAppLinkViewerModal: React.FC<{
         </div>
       )}
 
-      {/* Smart viewer body: native image/video, YouTube/Vimeo embed, or sandboxed webview with fallback */}
+      {/* Smart viewer body: native image/video, YouTube/Vimeo embed, or webview with persistent browser fallback */}
       <div className="flex-1 min-h-0 relative bg-black flex items-center justify-center">
         {isDirectImage && !mediaFailed ? (
           <img
@@ -738,14 +753,16 @@ export const InAppLinkViewerModal: React.FC<{
             <p className="text-[12px] text-zinc-400">
               This site blocks embedded viewing. Open it directly in your browser instead.
             </p>
-            <button
-              type="button"
-              onClick={() => void handleOpenExternal()}
-              className="h-10 px-5 rounded-full liquid-glass-green text-[#07130a] text-[13px] font-semibold inline-flex items-center gap-2"
+            <a
+              href={safeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => void handleNativeExternalClick(e)}
+              className="h-11 px-5 rounded-full liquid-glass-green text-[#07130a] text-[13px] font-semibold inline-flex items-center gap-2 no-underline"
             >
               <ExternalLink className="w-4 h-4" />
               <span>Open in browser</span>
-            </button>
+            </a>
           </div>
         ) : (
           <>
@@ -759,49 +776,52 @@ export const InAppLinkViewerModal: React.FC<{
               allowFullScreen
               onLoad={() => {
                 setLoading(false);
-                setSlowOrBlocked(false);
               }}
               className="w-full h-full border-0 bg-white"
             />
-            {slowOrBlocked && (
-              <div className="absolute bottom-4 left-4 right-4 liquid-glass-menu rounded-2xl p-3 flex items-center justify-between gap-3 border border-white/[0.14]">
+            {!isEmbeddableMedia && (
+              <div className="absolute bottom-3 left-3 right-3 liquid-glass-menu rounded-2xl p-3 flex items-center justify-between gap-3 border border-white/[0.14] shadow-2xl">
                 <div className="min-w-0">
-                  <p className="text-[12.5px] font-semibold text-white truncate">
-                    Site blocking embed?
+                  <p className="text-[12px] font-semibold text-white truncate">
+                    Site refused to connect?
                   </p>
                   <p className="text-[11px] text-zinc-300 truncate">
-                    Open {domain} in your browser for full access
+                    {domain} may block in-app embeds — open in browser
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleOpenExternal()}
-                  className="h-8 px-3.5 rounded-full liquid-glass-green text-[#07130a] text-[12px] font-semibold shrink-0 inline-flex items-center gap-1.5"
+                <a
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => void handleNativeExternalClick(e)}
+                  className="min-h-[40px] px-3.5 rounded-full liquid-glass-green text-[#07130a] text-[12px] font-semibold shrink-0 inline-flex items-center gap-1.5 no-underline whitespace-nowrap"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Open</span>
-                </button>
+                </a>
               </div>
             )}
           </>
         )}
       </div>
 
-      {/* Helpful fallback footer for sites that block embedding */}
+      {/* Helpful fallback footer */}
       <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-2.5 bg-[#121312] border-t border-white/[0.1] text-[12px]">
         <span className="text-zinc-400 truncate">
-          {ytId || vimeoId || isDirectImage || isDirectVideo
+          {isEmbeddableMedia
             ? 'Playing inside ChatHub'
-            : "Won't load inside ChatHub?"}
+            : 'Sites like Google block embeds'}
         </span>
-        <button
-          type="button"
-          onClick={() => void handleOpenExternal()}
-          className="inline-flex items-center gap-1.5 text-[#25d366] font-semibold shrink-0 hover:underline"
+        <a
+          href={safeUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => void handleNativeExternalClick(e)}
+          className="inline-flex items-center gap-1.5 text-[#25d366] font-semibold shrink-0 hover:underline no-underline whitespace-nowrap min-h-[36px]"
         >
           <ExternalLink className="w-3.5 h-3.5" />
           <span>Open in browser</span>
-        </button>
+        </a>
       </div>
     </div>
   );

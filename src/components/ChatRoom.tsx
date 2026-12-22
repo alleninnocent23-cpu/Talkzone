@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  BadgeCheck,
   Bell,
   BellOff,
+  Calendar,
+  CalendarPlus,
   Check,
   CheckCheck,
   Clock,
@@ -16,6 +19,7 @@ import {
   Folder,
   Forward,
   Globe,
+  HelpCircle,
   Image as ImageIcon,
   Info,
   Link2,
@@ -42,11 +46,13 @@ import {
   Sticker as StickerIcon,
   Timer,
   Trash2,
+  Unlock,
   UserMinus,
   UserPlus,
   Users,
   Video,
   X,
+  XCircle,
   BarChart3,
   Ban,
 } from 'lucide-react';
@@ -55,6 +61,8 @@ import type {
   ConversationMemberInfo,
   ConversationSummary,
   DbUser,
+  EventDetails,
+  EventRsvps,
   PollOption,
   PublicUser,
 } from '../types';
@@ -88,6 +96,7 @@ import {
   type ChatThemeOverride,
   type CustomBackgroundConfig,
 } from '../lib/appearance';
+import { collectAllChatThemes } from '../lib/cloudBackup';
 import { clearDraft, loadDraft, saveDraft } from '../lib/drafts';
 import { stickerHasSound, type StickerItem } from '../lib/stickers';
 import {
@@ -98,19 +107,30 @@ import {
   saveChatNotificationTone,
   type NotificationToneId,
 } from '../lib/chatSounds';
+import {
+  loadPreferredLanguage,
+  onPreferredLanguageChange,
+} from '../lib/language';
 import { Avatar } from './Avatar';
 import { LocalMedia } from './LocalMedia';
 import { BackgroundLayer } from './BackgroundLayer';
 import { FadeHeaderScrim } from './FadeHeader';
+import { Capacitor } from '@capacitor/core';
 import {
   LinkPreviewCard,
   LinkText,
   LinkActionModal,
   InAppLinkViewerModal,
   extractFirstUrl,
+  openAnyLink,
   type LinkPreviewData,
 } from './LinkPreviewCard';
 import { QrInviteModal } from './QrInviteModal';
+import {
+  MediaPreviewModal,
+  type PendingMediaItem,
+  type PreparedMediaOutput,
+} from './MediaPreviewModal';
 import { StickerPicker } from './StickerPicker';
 import { StickerCreatorModal } from './StickerCreatorModal';
 import { StickerMessage } from './StickerMessage';
@@ -275,6 +295,8 @@ interface ChatRoomProps {
   typingUsers: string[];
   isOnline: boolean;
   customFilters?: string[];
+  isLocked?: boolean;
+  onToggleLock?: () => void;
   hasMoreMessages?: boolean;
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
@@ -313,6 +335,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   typingUsers,
   isOnline,
   customFilters = [],
+  isLocked = false,
+  onToggleLock,
   hasMoreMessages = false,
   loadingOlder = false,
   onLoadOlder,
@@ -366,7 +390,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [showPollForm, setShowPollForm] = useState(false);
   const [pollQuestion, setPollQuestion] = useState('');
   const [pollOptions, setPollOptions] = useState(['', '']);
-  const [viewOnceMode, setViewOnceMode] = useState(false);
+  const [showEventForm, setShowEventForm] = useState(false);
+  const [eventTitle, setEventTitle] = useState('');
+  const [eventDate, setEventDate] = useState('');
+  const [eventTime, setEventTime] = useState('18:00');
+  const [eventLocation, setEventLocation] = useState('');
+  const [eventDesc, setEventDesc] = useState('');
+  const [pendingMedia, setPendingMedia] = useState<PendingMediaItem[] | null>(null);
   const [scheduledMsgs, setScheduledMsgs] = useState<
     Array<{ id: number; body: string; sendAt: string }>
   >([]);
@@ -389,7 +419,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [chatTone, setChatTone] = useState<NotificationToneId | null>(() =>
     loadChatNotificationTone(conversation.id)
   );
-  const [translations, setTranslations] = useState<Record<number, string>>({});
+  const [preferredLanguage, setPreferredLanguage] = useState(() => loadPreferredLanguage(me.id));
+  const [translations, setTranslations] = useState<Record<number, { text: string; language: string }>>({});
   const [translatingId, setTranslatingId] = useState<number | null>(null);
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
@@ -618,6 +649,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     () => messages.filter((m) => m.isStarred && !m.isDeletedEveryone).reverse(),
     [messages]
   );
+
+  useEffect(() => {
+    setPreferredLanguage(loadPreferredLanguage(me.id));
+    return onPreferredLanguageChange(() => {
+      setPreferredLanguage(loadPreferredLanguage(me.id));
+    });
+  }, [me.id]);
 
   useEffect(() => {
     setChatTheme(loadChatTheme(conversation.id));
@@ -1023,101 +1061,291 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
-  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setShowAttach(false);
-    setSending(true);
-    const clientMsgId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const nowIso = new Date().toISOString();
-    try {
-      const compressed = await compressImageFile(file, 1280, 0.82);
-      const mediaId = createLocalMediaId();
-      const blob = dataUrlToBlob(compressed);
-      // Save directly to sender's phone (IndexedDB) — never stored permanently on server
-      await saveDeviceMedia(mediaId, blob, blob.type || 'image/jpeg', file.name);
-      const localRef = `local:${mediaId}`;
-      const meta: Record<string, unknown> = {
-        localMedia: true,
-        mediaId,
-        size: blob.size,
-        ...(viewOnceMode ? { viewOnce: true, viewedBy: [], opened: false } : {}),
-      };
+  const buildPendingMediaItems = async (fileList: FileList | File[]): Promise<PendingMediaItem[]> => {
+    const out: PendingMediaItem[] = [];
+    const arr = Array.from(fileList);
+    for (const file of arr) {
+      const isVid = isVideoFile(file);
+      const isImg =
+        !isVid &&
+        (file.type.startsWith('image/') ||
+          /\.(?:jpe?g|png|webp|gif|avif|bmp)$/i.test(file.name));
+      if (!isImg && !isVid) continue;
 
-      if (!navigator.onLine) {
-        onMessagesChange((prev) => [
-          ...prev,
-          {
-            id: -Date.now(),
+      if (isVid) {
+        if (file.size > 11.5 * 1024 * 1024) {
+          onNotify(`${file.name} is too large (max 11.5 MB).`);
+          continue;
+        }
+        const objUrl = URL.createObjectURL(file);
+        out.push({
+          id: `pm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          kind: 'video',
+          previewUrl: objUrl,
+          caption: '',
+          strokes: [],
+          textOverlays: [],
+        });
+      } else {
+        try {
+          const previewDataUrl = await compressImageFile(file, 1600, 0.92);
+          out.push({
+            id: `pm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            file,
+            kind: 'image',
+            previewUrl: previewDataUrl,
+            originalDataUrl: previewDataUrl,
+            workingDataUrl: previewDataUrl,
+            caption: '',
+            strokes: [],
+            textOverlays: [],
+          });
+        } catch {
+          onNotify(`Could not open ${file.name}`);
+        }
+      }
+    }
+    return out;
+  };
+
+  const closePendingMedia = () => {
+    setPendingMedia((prev) => {
+      if (prev) {
+        for (const item of prev) {
+          if (item.previewUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+      }
+      return null;
+    });
+  };
+
+  const handleSendPreparedMedia = async (prepared: PreparedMediaOutput[]) => {
+    if (prepared.length === 0) {
+      closePendingMedia();
+      return;
+    }
+    setSending(true);
+    let activeReplyId: number | null = replyTo?.id ?? null;
+    try {
+      for (const item of prepared) {
+        const clientMsgId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const nowIso = new Date().toISOString();
+        const mediaId = createLocalMediaId();
+
+        if (item.kind === 'image') {
+          const dataUrl = item.dataUrl || (await compressImageFile(item.file, 1440, 0.85));
+          const blob = item.blob || dataUrlToBlob(dataUrl);
+          await saveDeviceMedia(mediaId, blob, blob.type || 'image/jpeg', item.fileName);
+          const localRef = `local:${mediaId}`;
+          const meta: Record<string, unknown> = {
+            localMedia: true,
+            mediaId,
+            size: blob.size,
+            ...(item.caption ? { caption: item.caption } : {}),
+            ...(item.viewOnce ? { viewOnce: true, viewedBy: [], opened: false } : {}),
+          };
+          const bodyText = item.caption || item.fileName;
+
+          if (!navigator.onLine) {
+            onMessagesChange((prev) => [
+              ...prev,
+              {
+                id: -Date.now(),
+                conversationId: conversation.id,
+                senderId: me.id,
+                senderName: me.displayName,
+                senderAvatar: me.avatarUrl,
+                clientMsgId,
+                type: 'image',
+                body: bodyText,
+                mediaUrl: localRef,
+                mediaName: item.fileName,
+                mediaMime: blob.type || 'image/jpeg',
+                replyToId: activeReplyId,
+                forwardedFromId: null,
+                metadata: meta,
+                isEdited: false,
+                isDeletedEveryone: false,
+                isStarred: false,
+                isPinned: false,
+                expiresAt: null,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                reactions: [],
+                status: 'pending',
+              },
+            ]);
+            onEnqueueOffline({
+              clientMsgId,
+              conversationId: conversation.id,
+              type: 'image',
+              body: bodyText,
+              mediaUrl: localRef,
+              mediaName: item.fileName,
+              mediaMime: blob.type || 'image/jpeg',
+              replyToId: activeReplyId,
+              metadata: meta,
+              createdAt: nowIso,
+            });
+            activeReplyId = null;
+            continue;
+          }
+
+          const relayed = await api.uploadRelayMedia({
+            mediaId,
             conversationId: conversation.id,
-            senderId: me.id,
-            senderName: me.displayName,
-            senderAvatar: me.avatarUrl,
+            dataUrl,
+            fileName: item.fileName,
+          });
+          const saved = await api.sendMessage(conversation.id, {
             clientMsgId,
             type: 'image',
-            body: file.name,
-            mediaUrl: localRef,
-            mediaName: file.name,
-            mediaMime: blob.type || 'image/jpeg',
-            replyToId: null,
-            forwardedFromId: null,
+            body: bodyText,
+            mediaUrl: relayed.mediaUrl,
+            mediaName: relayed.fileName,
+            mediaMime: relayed.mime,
+            replyToId: activeReplyId,
             metadata: meta,
-            isEdited: false,
-            isDeletedEveryone: false,
-            isStarred: false,
-            isPinned: false,
-            expiresAt: null,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            reactions: [],
-            status: 'pending',
-          },
-        ]);
-        onEnqueueOffline({
-          clientMsgId,
-          conversationId: conversation.id,
-          type: 'image',
-          body: file.name,
-          mediaUrl: localRef,
-          mediaName: file.name,
-          mediaMime: blob.type || 'image/jpeg',
-          metadata: meta,
-          createdAt: nowIso,
-        });
-        onNotify('Photo saved on device (queued)');
-        return;
-      }
+          });
+          activeReplyId = null;
+          onMessagesChange((prev) =>
+            prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
+          );
+        } else {
+          const file = item.file;
+          const fallbackMime = file.name.toLowerCase().endsWith('.webm')
+            ? 'video/webm'
+            : file.name.toLowerCase().endsWith('.mov')
+            ? 'video/quicktime'
+            : 'video/mp4';
+          const stored = await saveDeviceMedia(mediaId, file, fallbackMime, item.fileName);
+          const localRef = `local:${mediaId}`;
+          const meta: Record<string, unknown> = {
+            localMedia: true,
+            mediaId,
+            size: stored.size,
+            ...(item.caption ? { caption: item.caption } : {}),
+            ...(item.viewOnce ? { viewOnce: true, viewedBy: [], opened: false } : {}),
+          };
+          const bodyText = item.caption || item.fileName;
 
-      const relayed = await api.uploadRelayMedia({
-        mediaId,
-        conversationId: conversation.id,
-        dataUrl: compressed,
-        fileName: file.name,
-      });
-      const saved = await api.sendMessage(conversation.id, {
-        clientMsgId,
-        type: 'image',
-        body: file.name,
-        mediaUrl: relayed.mediaUrl,
-        mediaName: relayed.fileName,
-        mediaMime: relayed.mime,
-        metadata: meta,
-      });
-      if (viewOnceMode) setViewOnceMode(false);
-      playChatSound('send');
-      onMessagesChange((prev) => (prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]));
+          if (!navigator.onLine) {
+            onMessagesChange((prev) => [
+              ...prev,
+              {
+                id: -Date.now(),
+                conversationId: conversation.id,
+                senderId: me.id,
+                senderName: me.displayName,
+                senderAvatar: me.avatarUrl,
+                clientMsgId,
+                type: 'video',
+                body: bodyText,
+                mediaUrl: localRef,
+                mediaName: item.fileName,
+                mediaMime: stored.mime,
+                replyToId: activeReplyId,
+                forwardedFromId: null,
+                metadata: meta,
+                isEdited: false,
+                isDeletedEveryone: false,
+                isStarred: false,
+                isPinned: false,
+                expiresAt: null,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                reactions: [],
+                status: 'pending',
+              },
+            ]);
+            onEnqueueOffline({
+              clientMsgId,
+              conversationId: conversation.id,
+              type: 'video',
+              body: bodyText,
+              mediaUrl: localRef,
+              mediaName: item.fileName,
+              mediaMime: stored.mime,
+              replyToId: activeReplyId,
+              metadata: meta,
+              createdAt: nowIso,
+            });
+            activeReplyId = null;
+            continue;
+          }
+
+          const dataUrl = await fileToDataUrl(file);
+          const relayed = await api.uploadRelayMedia({
+            mediaId,
+            conversationId: conversation.id,
+            dataUrl,
+            fileName: item.fileName,
+          });
+          const saved = await api.sendMessage(conversation.id, {
+            clientMsgId,
+            type: 'video',
+            body: bodyText,
+            mediaUrl: relayed.mediaUrl,
+            mediaName: relayed.fileName,
+            mediaMime: relayed.mime,
+            replyToId: activeReplyId,
+            metadata: meta,
+          });
+          activeReplyId = null;
+          onMessagesChange((prev) =>
+            prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
+          );
+        }
+      }
+      setReplyTo(null);
+      if (!navigator.onLine) {
+        onNotify('Saved on device (will send when online)');
+      } else {
+        playChatSound('send');
+      }
+      closePendingMedia();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Image save failed');
+      onNotify(err instanceof Error ? err.message : 'Media send failed');
     } finally {
       setSending(false);
-      e.target.value = '';
+    }
+  };
+
+  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    setShowAttach(false);
+    const items = await buildPendingMediaItems(files);
+    e.target.value = '';
+    if (items.length > 0) {
+      setPendingMedia(items);
     }
   };
 
   const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = e.target.files;
+    const file = files?.[0];
+    if (!file || !files) return;
     setShowAttach(false);
+
+    const hasMediaFiles = Array.from(files).some(
+      (f) =>
+        isVideoFile(f) ||
+        f.type.startsWith('image/') ||
+        /\.(?:jpe?g|png|webp|gif|avif|bmp)$/i.test(f.name)
+    );
+    if (hasMediaFiles) {
+      const mediaItems = await buildPendingMediaItems(files);
+      e.target.value = '';
+      if (mediaItems.length > 0) {
+        setPendingMedia(mediaItems);
+      }
+      return;
+    }
+
     if (file.size > 11.5 * 1024 * 1024) {
       onNotify('File too large (max 11.5 MB).');
       e.target.value = '';
@@ -1127,16 +1355,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     const clientMsgId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const nowIso = new Date().toISOString();
     try {
-      const isVid = isVideoFile(file);
-      const isAudio = !isVid && file.type.startsWith('audio/');
-      const msgType = isVid ? 'video' : isAudio ? 'audio' : 'file';
-      const fallbackMime = isVid
-        ? file.name.toLowerCase().endsWith('.webm')
-          ? 'video/webm'
-          : file.name.toLowerCase().endsWith('.mov')
-          ? 'video/quicktime'
-          : 'video/mp4'
-        : file.type || 'application/octet-stream';
+      const isAudio = file.type.startsWith('audio/');
+      const msgType = isAudio ? 'audio' : 'file';
+      const fallbackMime = file.type || 'application/octet-stream';
       const mediaId = createLocalMediaId();
       // Store directly on user's device (IndexedDB) — never stored permanently on server
       const stored = await saveDeviceMedia(mediaId, file, fallbackMime, file.name);
@@ -1145,7 +1366,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         localMedia: true,
         mediaId,
         size: stored.size,
-        ...(isVid && viewOnceMode ? { viewOnce: true, viewedBy: [], opened: false } : {}),
       };
 
       if (!navigator.onLine) {
@@ -1208,7 +1428,6 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         mediaMime: relayed.mime,
         metadata: meta,
       });
-      if (isVid && viewOnceMode) setViewOnceMode(false);
       playChatSound('send');
       onMessagesChange((prev) =>
         prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
@@ -1689,6 +1908,115 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
+  const openEventCreator = () => {
+    setShowAttach(false);
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    setEventDate(
+      `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth() + 1)}-${pad(tomorrow.getDate())}`
+    );
+    setEventTime('18:00');
+    setEventTitle('');
+    setEventLocation('');
+    setEventDesc('');
+    setShowEventForm(true);
+  };
+
+  const handleCreateEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = eventTitle.trim();
+    if (!title || !eventDate) {
+      onNotify('Add an event name and date.');
+      return;
+    }
+    setSending(true);
+    try {
+      const metadata: EventDetails & Record<string, unknown> = {
+        title,
+        date: eventDate,
+        time: eventTime.trim() || undefined,
+        location: eventLocation.trim() || undefined,
+        description: eventDesc.trim() || undefined,
+        organizerName: me.displayName,
+        rsvps: {
+          going: [me.id],
+          maybe: [],
+          cantGo: [],
+        },
+      };
+      const saved = await api.sendMessage(conversation.id, {
+        type: 'event',
+        body: title,
+        metadata,
+      });
+      playChatSound('send');
+      onMessagesChange((prev) =>
+        prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
+      );
+      setShowEventForm(false);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not create event');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleEventRsvp = async (
+    msgId: number,
+    status: 'going' | 'maybe' | 'cantGo'
+  ) => {
+    onMessagesChange((prev) =>
+      prev.map((m) => {
+        if (m.id !== msgId) return m;
+        const meta = (m.metadata || {}) as Record<string, unknown>;
+        const cur = (meta['rsvps'] as EventRsvps | undefined) || {
+          going: [],
+          maybe: [],
+          cantGo: [],
+        };
+        const nextRsvps: EventRsvps = {
+          going: (cur.going || []).filter((id) => id !== me.id),
+          maybe: (cur.maybe || []).filter((id) => id !== me.id),
+          cantGo: (cur.cantGo || []).filter((id) => id !== me.id),
+        };
+        nextRsvps[status] = [...nextRsvps[status], me.id];
+        return { ...m, metadata: { ...meta, rsvps: nextRsvps } };
+      })
+    );
+    try {
+      const res = await api.rsvpEvent(msgId, status);
+      onMessagesChange((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, metadata: res.metadata } : m))
+      );
+    } catch {
+      onNotify('Could not update RSVP.');
+    }
+  };
+
+  const getTranslatableText = (msg: ChatMessage): string => {
+    if (msg.isDeletedEveryone) return '';
+    const isSticker = Boolean((msg.metadata as { isSticker?: boolean } | null)?.isSticker);
+    if (isSticker) return '';
+    if (msg.type === 'text') return getDisplayBody(msg).trim();
+    if (msg.type === 'audio') {
+      const transcript = (msg.metadata as { transcript?: string } | null)?.transcript;
+      if (transcript && transcript.trim()) return transcript.trim();
+      if (msg.body && !/^Voice note \(\d+s\)$/i.test(msg.body.trim())) {
+        return msg.body.trim();
+      }
+      return '';
+    }
+    if (msg.type === 'image' || msg.type === 'video') {
+      const caption = (msg.metadata as { caption?: string } | null)?.caption;
+      return typeof caption === 'string' ? caption.trim() : '';
+    }
+    if (msg.type === 'event') {
+      const desc = (msg.metadata as { description?: string } | null)?.description;
+      return [msg.body, desc].filter((s) => typeof s === 'string' && s.trim()).join(' — ');
+    }
+    return '';
+  };
+
   const handleTranslate = async (msg: ChatMessage) => {
     setActiveMsgMenu(null);
     if (translations[msg.id]) {
@@ -1699,10 +2027,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       });
       return;
     }
+    const sourceText = getTranslatableText(msg);
+    if (!sourceText) {
+      onNotify('No readable text to translate on this message.');
+      return;
+    }
     setTranslatingId(msg.id);
     try {
-      const translation = await api.translateText(getDisplayBody(msg), 'English');
-      setTranslations((prev) => ({ ...prev, [msg.id]: translation }));
+      const targetLang = preferredLanguage || 'English';
+      const translation = await api.translateText(sourceText, targetLang);
+      setTranslations((prev) => ({
+        ...prev,
+        [msg.id]: { text: translation, language: targetLang },
+      }));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Translation unavailable');
     } finally {
@@ -2150,21 +2487,32 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         }}
       >
         <div className="mx-auto max-w-[330px] rounded-2xl bg-white/[0.04] border border-white/[0.06] px-3 py-1.5 flex items-center justify-center gap-1.5 text-[10.5px] text-zinc-400 mb-2 text-center">
-          <Lock className="w-3 h-3 text-[#25d366] shrink-0" />
-          <span>
-            {isDirectE2ee
-              ? 'End-to-end encrypted (ECDH P-256 · AES-256-GCM)'
-              : 'TLS/WSS transit · Messages, stickers & media save on device'}
-            {conversation.disappearingSeconds
-              ? ` · Disappearing (${
-                  conversation.disappearingSeconds >= 86400 * 90
-                    ? '90d'
-                    : conversation.disappearingSeconds >= 86400 * 7
-                    ? '7d'
-                    : '24h'
-                })`
-              : ''}
-          </span>
+          {conversation.type === 'channel' ? (
+            <>
+              <BadgeCheck className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+              <span>
+                Creator Channel · Broadcast updates · Tap any post to react or translate
+              </span>
+            </>
+          ) : (
+            <>
+              <Lock className="w-3 h-3 text-[#25d366] shrink-0" />
+              <span>
+                {isDirectE2ee
+                  ? 'End-to-end encrypted (ECDH P-256 · AES-256-GCM)'
+                  : 'TLS/WSS transit · Messages, stickers & media save on device'}
+                {conversation.disappearingSeconds
+                  ? ` · Disappearing (${
+                      conversation.disappearingSeconds >= 86400 * 90
+                        ? '90d'
+                        : conversation.disappearingSeconds >= 86400 * 7
+                        ? '7d'
+                        : '24h'
+                    })`
+                  : ''}
+              </span>
+            </>
+          )}
         </div>
 
         {!searchTerm.trim() && (
@@ -2439,29 +2787,45 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       );
                     })()
                   ) : msg.type === 'image' && msg.mediaUrl ? (
-                    <LocalMedia
-                      mediaUrl={msg.mediaUrl}
-                      mediaType="image"
-                      fileName={msg.mediaName || msg.body}
-                      mime={msg.mediaMime}
-                      onOpenViewer={onOpenMedia}
-                    />
+                    <>
+                      <LocalMedia
+                        mediaUrl={msg.mediaUrl}
+                        mediaType="image"
+                        fileName={msg.mediaName || msg.body}
+                        mime={msg.mediaMime}
+                        onOpenViewer={onOpenMedia}
+                      />
+                      {typeof msg.metadata?.['caption'] === 'string' &&
+                        msg.metadata['caption'].trim() && (
+                          <p className="text-[13.5px] leading-snug text-white whitespace-pre-wrap break-words mt-1 px-0.5">
+                            {msg.metadata['caption']}
+                          </p>
+                        )}
+                    </>
                   ) : msg.type === 'video' && msg.mediaUrl ? (
-                    <LocalMedia
-                      mediaUrl={msg.mediaUrl}
-                      mediaType="video"
-                      fileName={msg.mediaName || msg.body}
-                      mime={msg.mediaMime}
-                      onOpenViewer={onOpenMedia}
-                      onTapMenu={() => {
-                        setActiveEmojiMsg(null);
-                        setActiveMsgMenu((cur) => {
-                          const next = cur === msg.id ? null : msg.id;
-                          if (next !== null) playChatSound('menuOpen');
-                          return next;
-                        });
-                      }}
-                    />
+                    <>
+                      <LocalMedia
+                        mediaUrl={msg.mediaUrl}
+                        mediaType="video"
+                        fileName={msg.mediaName || msg.body}
+                        mime={msg.mediaMime}
+                        onOpenViewer={onOpenMedia}
+                        onTapMenu={() => {
+                          setActiveEmojiMsg(null);
+                          setActiveMsgMenu((cur) => {
+                            const next = cur === msg.id ? null : msg.id;
+                            if (next !== null) playChatSound('menuOpen');
+                            return next;
+                          });
+                        }}
+                      />
+                      {typeof msg.metadata?.['caption'] === 'string' &&
+                        msg.metadata['caption'].trim() && (
+                          <p className="text-[13.5px] leading-snug text-white whitespace-pre-wrap break-words mt-1 px-0.5">
+                            {msg.metadata['caption']}
+                          </p>
+                        )}
+                    </>
                   ) : msg.type === 'audio' && msg.mediaUrl ? (
                     (() => {
                       const voiceMeta = (msg.metadata || {}) as {
@@ -2541,6 +2905,118 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         })}
                       </div>
                     </div>
+                  ) : msg.type === 'event' ? (
+                    (() => {
+                      const evMeta = (msg.metadata || {}) as Partial<EventDetails>;
+                      const rsvps: EventRsvps = {
+                        going: Array.isArray(evMeta.rsvps?.going) ? evMeta.rsvps!.going : [],
+                        maybe: Array.isArray(evMeta.rsvps?.maybe) ? evMeta.rsvps!.maybe : [],
+                        cantGo: Array.isArray(evMeta.rsvps?.cantGo) ? evMeta.rsvps!.cantGo : [],
+                      };
+                      const myChoice = rsvps.going.includes(me.id)
+                        ? 'going'
+                        : rsvps.maybe.includes(me.id)
+                        ? 'maybe'
+                        : rsvps.cantGo.includes(me.id)
+                        ? 'cantGo'
+                        : null;
+                      const evDateObj = evMeta.date ? new Date(`${evMeta.date}T12:00:00`) : null;
+                      const monthLbl =
+                        evDateObj && !Number.isNaN(evDateObj.getTime())
+                          ? evDateObj.toLocaleDateString([], { month: 'short' }).toUpperCase()
+                          : 'EVENT';
+                      const dayLbl =
+                        evDateObj && !Number.isNaN(evDateObj.getTime())
+                          ? String(evDateObj.getDate())
+                          : '';
+                      return (
+                        <div className="min-w-[235px] max-w-[290px] space-y-2.5">
+                          <div className="flex items-start gap-2.5">
+                            <div className="w-11 h-11 rounded-xl bg-[#25d366]/18 border border-[#25d366]/40 flex flex-col items-center justify-center shrink-0">
+                              <span className="text-[9px] font-bold tracking-wider text-[#25d366] leading-none">
+                                {monthLbl}
+                              </span>
+                              {dayLbl ? (
+                                <span className="text-[16px] font-bold text-white leading-tight tabular-nums">
+                                  {dayLbl}
+                                </span>
+                              ) : (
+                                <Calendar className="w-4 h-4 text-[#25d366] mt-0.5" />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-[14px] font-semibold text-white leading-snug">
+                                {evMeta.title || msg.body}
+                              </p>
+                              <p className="text-[11.5px] text-zinc-300 mt-0.5">
+                                {evMeta.date || 'Date TBD'}
+                                {evMeta.time ? ` · ${evMeta.time}` : ''}
+                              </p>
+                              {evMeta.location && (
+                                <p className="text-[11.5px] text-zinc-400 flex items-center gap-1 mt-0.5 truncate">
+                                  <MapPin className="w-3 h-3 text-[#25d366] shrink-0" />
+                                  <span className="truncate">{evMeta.location}</span>
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          {evMeta.description && (
+                            <p className="text-[12px] text-zinc-200/90 leading-relaxed whitespace-pre-wrap break-words">
+                              {evMeta.description}
+                            </p>
+                          )}
+
+                          <div className="text-[11px] text-zinc-400 tabular-nums">
+                            {rsvps.going.length} going · {rsvps.maybe.length} maybe
+                          </div>
+
+                          {msg.id > 0 && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="grid grid-cols-3 gap-1.5 pt-0.5"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void handleEventRsvp(msg.id, 'going')}
+                                className={`h-8 rounded-xl text-[11.5px] font-semibold flex items-center justify-center gap-1 border transition-colors ${
+                                  myChoice === 'going'
+                                    ? 'bg-[#25d366] border-[#25d366] text-[#09120b]'
+                                    : 'bg-black/25 border-white/[0.1] text-zinc-200 hover:bg-white/[0.1]'
+                                }`}
+                              >
+                                <Check className="w-3 h-3" />
+                                Going
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleEventRsvp(msg.id, 'maybe')}
+                                className={`h-8 rounded-xl text-[11.5px] font-semibold flex items-center justify-center gap-1 border transition-colors ${
+                                  myChoice === 'maybe'
+                                    ? 'bg-amber-400 border-amber-400 text-[#120e04]'
+                                    : 'bg-black/25 border-white/[0.1] text-zinc-200 hover:bg-white/[0.1]'
+                                }`}
+                              >
+                                <HelpCircle className="w-3 h-3" />
+                                Maybe
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleEventRsvp(msg.id, 'cantGo')}
+                                className={`h-8 rounded-xl text-[11.5px] font-semibold flex items-center justify-center gap-1 border transition-colors ${
+                                  myChoice === 'cantGo'
+                                    ? 'bg-rose-500 border-rose-500 text-white'
+                                    : 'bg-black/25 border-white/[0.1] text-zinc-200 hover:bg-white/[0.1]'
+                                }`}
+                              >
+                                <XCircle className="w-3 h-3" />
+                                Can&apos;t
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
                   ) : (
                     (() => {
                       const displayText = getDisplayBody(msg);
@@ -2612,13 +3088,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   )}
 
                   {translations[msg.id] && (
-                    <div className="mt-1.5 pt-1.5 border-t border-white/[0.1] text-[12.5px] text-emerald-200 italic">
-                      {translations[msg.id]}
+                    <div className="mt-1.5 pt-1.5 border-t border-white/[0.1] space-y-0.5">
+                      <p className="text-[10px] uppercase tracking-wider text-emerald-300/80 font-semibold flex items-center gap-1">
+                        <Globe className="w-2.5 h-2.5" />
+                        Translated to {translations[msg.id].language}
+                      </p>
+                      <p className="text-[12.5px] text-emerald-100 leading-snug">
+                        {translations[msg.id].text}
+                      </p>
                     </div>
                   )}
 
                   {translatingId === msg.id && (
-                    <p className="mt-1 text-[11px] text-zinc-400">Translating…</p>
+                    <p className="mt-1 text-[11px] text-zinc-400">
+                      Translating to {preferredLanguage}…
+                    </p>
                   )}
 
                   <div
@@ -2671,8 +3155,9 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </div>
 
                 {/* Reactions row */}
-                {msg.reactions.length > 0 && (
-                  <div className="flex flex-wrap gap-1 mt-0.5 px-1">
+                {(msg.reactions.length > 0 ||
+                  (conversation.type === 'channel' && !msg.isDeletedEveryone && msg.id > 0)) && (
+                  <div className="flex flex-wrap items-center gap-1 mt-0.5 px-1">
                     {msg.reactions.map((r) => {
                       const active = r.userIds.includes(me.id);
                       return (
@@ -2691,6 +3176,23 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         </button>
                       );
                     })}
+                    {conversation.type === 'channel' &&
+                      !msg.isDeletedEveryone &&
+                      msg.id > 0 &&
+                      ['❤️', '🔥', '👏', '👍']
+                        .filter((em) => !msg.reactions.some((r) => r.emoji === em))
+                        .slice(0, Math.max(0, 4 - msg.reactions.length))
+                        .map((em) => (
+                          <button
+                            key={em}
+                            type="button"
+                            onClick={() => handleReact(msg.id, em)}
+                            className="px-1.5 py-0.5 rounded-full text-[11px] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-zinc-300 transition-transform active:scale-90"
+                            aria-label={`React ${em}`}
+                          >
+                            {em}
+                          </button>
+                        ))}
                   </div>
                 )}
 
@@ -2736,31 +3238,36 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     </div>
 
                     {msg.type === 'text' && !isSticker && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setActiveMsgMenu(null);
-                            try {
-                              await navigator.clipboard.writeText(getDisplayBody(msg));
-                              onNotify('Copied');
-                            } catch {
-                              onNotify('Could not copy');
-                            }
-                          }}
-                          className="w-full flex items-center gap-2.5 px-3 py-2 text-[12.5px] hover:bg-white/[0.06]"
-                        >
-                          <Copy className="w-3.5 h-3.5 text-zinc-400" /> Copy
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleTranslate(msg)}
-                          className="w-full flex items-center gap-2.5 px-3 py-2 text-[12.5px] hover:bg-white/[0.06]"
-                        >
-                          <Globe className="w-3.5 h-3.5 text-[#25d366]" />
-                          {translations[msg.id] ? 'Hide translation' : 'Translate'}
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setActiveMsgMenu(null);
+                          try {
+                            await navigator.clipboard.writeText(getDisplayBody(msg));
+                            onNotify('Copied');
+                          } catch {
+                            onNotify('Could not copy');
+                          }
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-[12.5px] hover:bg-white/[0.06]"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-zinc-400" /> Copy
+                      </button>
+                    )}
+
+                    {Boolean(getTranslatableText(msg)) && (
+                      <button
+                        type="button"
+                        onClick={() => handleTranslate(msg)}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 text-[12.5px] hover:bg-white/[0.06] text-left"
+                      >
+                        <Globe className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+                        <span className="truncate">
+                          {translations[msg.id]
+                            ? 'Hide translation'
+                            : `Translate to ${preferredLanguage}`}
+                        </span>
+                      </button>
                     )}
                     <button
                       type="button"
@@ -2960,37 +3467,19 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  const next = !viewOnceMode;
-                  setViewOnceMode(next);
-                  onNotify(
-                    next
-                      ? 'View-once ON — next photo or video disappears after opening'
-                      : 'View-once turned off'
-                  );
-                }}
-                className={`col-span-2 flex items-center justify-center gap-2 py-2 rounded-xl text-[12px] font-medium transition-colors ${
-                  viewOnceMode
-                    ? 'bg-[#25d366]/20 border border-[#25d366]/50 text-[#25d366]'
-                    : 'bg-white/[0.05] hover:bg-white/[0.09] text-zinc-200'
-                }`}
+                onClick={openEventCreator}
+                className="flex items-center justify-center gap-2 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] text-[12px] font-medium text-zinc-200"
               >
-                <span
-                  className={`w-5 h-5 rounded-full border text-[10.5px] font-bold flex items-center justify-center ${
-                    viewOnceMode ? 'border-[#25d366] text-[#25d366]' : 'border-zinc-400 text-zinc-300'
-                  }`}
-                >
-                  1
-                </span>
-                {viewOnceMode ? 'View-once: ON' : 'View-once media'}
+                <CalendarPlus className="w-4 h-4 text-[#25d366]" />
+                Event
               </button>
               <button
                 type="button"
                 onClick={openSchedulePicker}
-                className="flex flex-col items-center gap-1 py-2 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] text-[11.5px] text-zinc-200"
+                className="col-span-2 flex items-center justify-center gap-2 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.09] text-[12px] font-medium text-zinc-200"
               >
-                <Clock className="w-4.5 h-4.5 text-[#25d366]" />
-                Schedule
+                <Clock className="w-4 h-4 text-[#25d366]" />
+                Schedule message
               </button>
             </div>
           </div>
@@ -3027,6 +3516,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             ref={imgRef}
             type="file"
             accept="image/*"
+            multiple
             className="hidden"
             onChange={handleImagePick}
           />
@@ -3034,6 +3524,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             ref={videoRef}
             type="file"
             accept="video/mp4,video/webm,video/quicktime,video/x-m4v,video/*"
+            multiple
             className="hidden"
             onChange={handleFilePick}
           />
@@ -3314,6 +3805,82 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       )}
 
+      {/* Event Creator Modal */}
+      {showEventForm && (
+        <div
+          className="anim-backdrop-fade fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setShowEventForm(false)}
+        >
+          <div
+            className="anim-modal-pop w-full max-w-sm rounded-[28px] bg-[#181918] border border-white/[0.1] p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <CalendarPlus className="w-4.5 h-4.5 text-[#25d366]" />
+                <h3 className="text-[16px] font-semibold">Create event</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowEventForm(false)}
+                className="w-8 h-8 rounded-full liquid-glass-btn flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateEvent} className="space-y-2.5">
+              <input
+                type="text"
+                required
+                maxLength={120}
+                value={eventTitle}
+                onChange={(e) => setEventTitle(e.target.value)}
+                placeholder="Event name (e.g. Weekend Hangout)"
+                className="w-full h-10 px-3 rounded-xl bg-white/[0.06] border border-white/[0.08] text-[13.5px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]/60"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="date"
+                  required
+                  value={eventDate}
+                  onChange={(e) => setEventDate(e.target.value)}
+                  className="h-10 px-3 rounded-xl bg-[#232523] border border-white/[0.08] text-[13px] text-white focus:outline-none focus:border-[#25d366]/60"
+                />
+                <input
+                  type="time"
+                  value={eventTime}
+                  onChange={(e) => setEventTime(e.target.value)}
+                  className="h-10 px-3 rounded-xl bg-[#232523] border border-white/[0.08] text-[13px] text-white focus:outline-none focus:border-[#25d366]/60"
+                />
+              </div>
+              <input
+                type="text"
+                maxLength={120}
+                value={eventLocation}
+                onChange={(e) => setEventLocation(e.target.value)}
+                placeholder="Location or video call link (optional)"
+                className="w-full h-10 px-3 rounded-xl bg-white/[0.06] border border-white/[0.08] text-[13.5px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]/60"
+              />
+              <textarea
+                rows={2}
+                maxLength={300}
+                value={eventDesc}
+                onChange={(e) => setEventDesc(e.target.value)}
+                placeholder="Details or agenda (optional)…"
+                className="w-full p-3 rounded-xl bg-white/[0.06] border border-white/[0.08] text-[13px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]/60 resize-none"
+              />
+              <button
+                type="submit"
+                disabled={sending}
+                className="w-full h-10 rounded-full bg-[#25d366] text-[#09120b] font-semibold text-[13.5px] mt-1"
+              >
+                {sending ? 'Sending…' : 'Send event invite'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Forward message modal */}
       {forwardingMsg && (
         <div className="anim-backdrop-fade fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
@@ -3469,8 +4036,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </div>
             )}
 
-            {/* Quick actions: Mute | Clear chat | Report */}
-            <div className="grid grid-cols-3 gap-2">
+            {/* Quick actions: Mute | Lock | Clear chat | Report */}
+            <div className={`grid gap-2 ${onToggleLock ? 'grid-cols-4' : 'grid-cols-3'}`}>
               <button
                 type="button"
                 onClick={async () => {
@@ -3480,30 +4047,48 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   await onRefresh();
                   onNotify(conversation.isMuted ? 'Unmuted' : 'Muted');
                 }}
-                className="rounded-2xl bg-[#181918] border border-white/[0.06] py-3 flex flex-col items-center gap-1 text-[11.5px]"
+                className="rounded-2xl bg-[#181918] border border-white/[0.06] py-3 flex flex-col items-center justify-center gap-1 text-[11.5px] min-h-[44px]"
               >
                 {conversation.isMuted ? (
                   <Bell className="w-4.5 h-4.5 text-[#25d366]" />
                 ) : (
                   <BellOff className="w-4.5 h-4.5 text-zinc-300" />
                 )}
-                {conversation.isMuted ? 'Unmute' : 'Mute'}
+                <span>{conversation.isMuted ? 'Unmute' : 'Mute'}</span>
               </button>
+              {onToggleLock && (
+                <button
+                  type="button"
+                  onClick={() => onToggleLock()}
+                  className={`rounded-2xl border py-3 flex flex-col items-center justify-center gap-1 text-[11.5px] min-h-[44px] transition-colors ${
+                    isLocked
+                      ? 'bg-[#25d366]/15 border-[#25d366]/45 text-[#4ade80]'
+                      : 'bg-[#181918] border-white/[0.06] text-zinc-200 hover:bg-white/[0.06]'
+                  }`}
+                >
+                  {isLocked ? (
+                    <Unlock className="w-4.5 h-4.5 text-[#4ade80]" />
+                  ) : (
+                    <Lock className="w-4.5 h-4.5 text-zinc-300" />
+                  )}
+                  <span>{isLocked ? 'Unlock' : 'Lock'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setConfirmClearChat((v) => !v)}
-                className="rounded-2xl bg-[#181918] border border-white/[0.06] py-3 flex flex-col items-center gap-1 text-[11.5px] text-amber-300 hover:bg-amber-500/10 transition-colors"
+                className="rounded-2xl bg-[#181918] border border-white/[0.06] py-3 flex flex-col items-center justify-center gap-1 text-[11.5px] text-amber-300 hover:bg-amber-500/10 transition-colors min-h-[44px]"
               >
                 <Eraser className="w-4.5 h-4.5" />
-                Clear chat
+                <span>Clear</span>
               </button>
               <button
                 type="button"
                 onClick={handleReport}
-                className="rounded-2xl bg-[#181918] border border-white/[0.06] py-3 flex flex-col items-center gap-1 text-[11.5px] text-amber-300"
+                className="rounded-2xl bg-[#181918] border border-white/[0.06] py-3 flex flex-col items-center justify-center gap-1 text-[11.5px] text-amber-300 min-h-[44px]"
               >
                 <ShieldAlert className="w-4.5 h-4.5" />
-                Report
+                <span>Report</span>
               </button>
             </div>
 
@@ -3746,7 +4331,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         href={lk.url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="flex items-center justify-between gap-2 p-2 rounded-xl bg-black/25 hover:bg-black/40 text-[12px] text-[#25d366]"
+                        onClick={(e) => {
+                          if (Capacitor.isNativePlatform()) {
+                            e.preventDefault();
+                            void openAnyLink(lk.url).then((ok) => {
+                              if (!ok) onNotify?.('Could not open link');
+                            });
+                          }
+                        }}
+                        className="flex items-center justify-between gap-2 p-2 rounded-xl bg-black/25 hover:bg-black/40 text-[12px] text-[#25d366] no-underline"
                       >
                         <span className="flex items-center gap-2 min-w-0">
                           <Link2 className="w-3.5 h-3.5 shrink-0" />
@@ -3920,6 +4513,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     onClick={() => {
                       setChatTheme(null);
                       saveChatTheme(conversation.id, null);
+                      api.updatePreferences({ chatThemes: collectAllChatThemes() }).catch(() => {});
                       onNotify('Chat theme reset to global');
                     }}
                     className="inline-flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-white"
@@ -3943,6 +4537,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           const next = { ...(chatTheme || {}), accentColor: p.color };
                           setChatTheme(next);
                           saveChatTheme(conversation.id, next);
+                          api.updatePreferences({ chatThemes: collectAllChatThemes() }).catch(() => {});
                         }}
                         className={`w-6 h-6 rounded-full ${
                           active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#181918]' : ''
@@ -3968,6 +4563,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           const next = { ...(chatTheme || {}), bubbleColor: p.color };
                           setChatTheme(next);
                           saveChatTheme(conversation.id, next);
+                          api.updatePreferences({ chatThemes: collectAllChatThemes() }).catch(() => {});
                         }}
                         className={`w-6 h-6 rounded-full border border-white/15 ${
                           active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#181918]' : ''
@@ -4378,6 +4974,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           preview={inAppLink.preview}
           onClose={() => setInAppLink(null)}
           onNotify={onNotify}
+        />
+      )}
+
+      {/* Pre-Send Media Preview & Editor (Crop, Highlight, Text, Caption, View-once) */}
+      {pendingMedia && pendingMedia.length > 0 && (
+        <MediaPreviewModal
+          initialItems={pendingMedia}
+          recipientName={conversation.name}
+          onCancel={closePendingMedia}
+          onSend={handleSendPreparedMedia}
+          onAddMoreFiles={buildPendingMediaItems}
         />
       )}
     </div>

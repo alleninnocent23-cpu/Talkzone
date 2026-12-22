@@ -5,6 +5,7 @@ import type {
   ConversationMemberInfo,
   ConversationSummary,
   DbUser,
+  DiscoverChannelEntry,
   PublicUser,
   SessionEntry,
   StarredMessageEntry,
@@ -168,6 +169,7 @@ export const api = {
     requireApproval?: boolean;
     announcementOnly?: boolean;
     communityId?: number | null;
+    category?: string;
   }): Promise<ConversationSummary> {
     const res = await authFetch('/api/conversations/group', {
       method: 'POST',
@@ -242,30 +244,20 @@ export const api = {
     });
     return jsonOrThrow(res);
   },
-  async discoverChannels(): Promise<
-    Array<{
-      id: number;
-      name: string;
-      description: string | null;
-      avatarUrl: string | null;
-      inviteCode: string | null;
-      followerCount: number;
-      isFollowing: boolean;
-    }>
-  > {
-    const res = await authFetch('/api/channels/discover');
-    const data = await jsonOrThrow<{
-      channels: Array<{
-        id: number;
-        name: string;
-        description: string | null;
-        avatarUrl: string | null;
-        inviteCode: string | null;
-        followerCount: number;
-        isFollowing: boolean;
-      }>;
-    }>(res);
+  async discoverChannels(q?: string): Promise<DiscoverChannelEntry[]> {
+    const url = q
+      ? `/api/channels/discover?q=${encodeURIComponent(q)}`
+      : '/api/channels/discover';
+    const res = await authFetch(url);
+    const data = await jsonOrThrow<{ channels: DiscoverChannelEntry[] }>(res);
     return data.channels;
+  },
+  async previewChannel(id: number): Promise<{
+    channel: { id: number; name: string; description: string | null; avatarUrl: string | null };
+    posts: Array<{ id: number; type: string; body: string; mediaUrl: string | null; createdAt: string }>;
+  }> {
+    const res = await authFetch(`/api/channels/${id}/preview`);
+    return jsonOrThrow(res);
   },
   async followChannel(id: number): Promise<void> {
     const res = await authFetch(`/api/channels/${id}/follow`, { method: 'POST' });
@@ -350,6 +342,16 @@ export const api = {
       body: JSON.stringify({ optionId }),
     });
     await jsonOrThrow(res);
+  },
+  async rsvpEvent(
+    id: number,
+    status: 'going' | 'maybe' | 'cantGo'
+  ): Promise<{ metadata: Record<string, unknown> }> {
+    const res = await authFetch(`/api/messages/${id}/rsvp`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    });
+    return jsonOrThrow(res);
   },
   async markViewOnceOpened(id: number): Promise<{
     metadata: Record<string, unknown>;
@@ -560,6 +562,76 @@ export const api = {
     });
     const data = await jsonOrThrow<{ translation: string }>(res);
     return data.translation;
+  },
+  async getIceServers(): Promise<{ iceServers: RTCIceServer[]; hasTurn: boolean }> {
+    const res = await authFetch('/api/rtc/ice-servers');
+    return jsonOrThrow<{ iceServers: RTCIceServer[]; hasTurn: boolean }>(res);
+  },
+  async getPreferences(): Promise<{
+    preferences: {
+      theme?: 'dark' | 'light';
+      accentColor?: string;
+      bubbleColor?: string;
+      glassMode?: 'liquid' | 'normal';
+      globalTone?: string;
+      chatSoundsEnabled?: boolean;
+      lockedChatIds?: number[];
+      chatThemes?: Record<string, { accentColor?: string; bubbleColor?: string }>;
+      biometricEnabled?: boolean;
+      preferredLanguage?: string;
+      languageSetupDone?: boolean;
+    };
+    updatedAt: string | null;
+  }> {
+    const res = await authFetch('/api/me/preferences');
+    return jsonOrThrow(res);
+  },
+  async updatePreferences(patch: {
+    theme?: 'dark' | 'light';
+    accentColor?: string;
+    bubbleColor?: string;
+    glassMode?: 'liquid' | 'normal';
+    globalTone?: string;
+    chatSoundsEnabled?: boolean;
+    lockedChatIds?: number[];
+    chatThemes?: Record<string, { accentColor?: string; bubbleColor?: string }>;
+    biometricEnabled?: boolean;
+    preferredLanguage?: string;
+    languageSetupDone?: boolean;
+  }): Promise<{ preferences: Record<string, unknown>; updatedAt: string }> {
+    const res = await authFetch('/api/me/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    return jsonOrThrow(res);
+  },
+  async getCloudBackup(): Promise<{
+    exists: boolean;
+    updatedAt: string | null;
+    messageCount: number;
+    conversationCount: number;
+    payload: { version: number; salt: string; iv: string; ciphertext: string } | null;
+  }> {
+    const res = await authFetch('/api/me/cloud-backup');
+    return jsonOrThrow(res);
+  },
+  async saveCloudBackup(payload: {
+    version: 1;
+    salt: string;
+    iv: string;
+    ciphertext: string;
+    messageCount: number;
+    conversationCount: number;
+  }): Promise<{ ok: boolean; updatedAt: string; messageCount: number; conversationCount: number }> {
+    const res = await authFetch('/api/me/cloud-backup', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    return jsonOrThrow(res);
+  },
+  async deleteCloudBackup(): Promise<void> {
+    const res = await authFetch('/api/me/cloud-backup', { method: 'DELETE' });
+    await jsonOrThrow(res);
   },
 };
 

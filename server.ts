@@ -95,7 +95,7 @@ app.use((req, res, next) => {
   next();
 });
 
-// Simple sliding-window rate limiter per IP
+// Simple sliding-window rate limiter per IP (with bounded map protection)
 const rateBuckets = new Map<string, number[]>();
 const rateLimit = (maxPerMinute: number) => {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -108,6 +108,10 @@ const rateLimit = (maxPerMinute: number) => {
       return;
     }
     prev.push(now);
+    if (rateBuckets.size > 20_000 && !rateBuckets.has(key)) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey) rateBuckets.delete(oldestKey);
+    }
     rateBuckets.set(key, prev);
     next();
   };
@@ -955,11 +959,194 @@ app.delete('/api/me/sessions/:id', requireAuth, async (req: AuthRequest, res) =>
 app.delete('/api/me', requireAuth, rateLimit(5), async (req: AuthRequest, res) => {
   try {
     const me = await resolveDbUser(req);
+    await db
+      .delete(appConfig)
+      .where(inArray(appConfig.key, [`user:${me.id}:prefs`, `user:${me.id}:cloud_backup`]));
     await db.delete(users).where(eq(users.id, me.id));
     res.json({ ok: true });
   } catch (err) {
     console.error('DELETE /api/me error:', err);
     res.status(500).json({ error: 'Failed to delete account' });
+  }
+});
+
+// ------------------------------------------------------------
+// 1b. MULTI-DEVICE PREFERENCES SYNC & ENCRYPTED CLOUD BACKUP
+// ------------------------------------------------------------
+const userPrefsSchema = z.object({
+  theme: z.enum(['dark', 'light']).optional(),
+  accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  bubbleColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  glassMode: z.enum(['liquid', 'normal']).optional(),
+  globalTone: z.string().trim().max(32).optional(),
+  chatSoundsEnabled: z.boolean().optional(),
+  lockedChatIds: z.array(z.number().int().positive()).max(500).optional(),
+  chatThemes: z
+    .record(
+      z.string().regex(/^\d{1,12}$/),
+      z.object({
+        accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+        bubbleColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+      })
+    )
+    .optional(),
+  biometricEnabled: z.boolean().optional(),
+  preferredLanguage: z.string().trim().min(2).max(80).optional(),
+  languageSetupDone: z.boolean().optional(),
+});
+
+app.get('/api/me/preferences', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const key = `user:${me.id}:prefs`;
+    const [row] = await db.select().from(appConfig).where(eq(appConfig.key, key)).limit(1);
+    let preferences: Record<string, unknown> = {};
+    if (row?.value) {
+      try {
+        preferences = JSON.parse(row.value) as Record<string, unknown>;
+      } catch {
+        preferences = {};
+      }
+    }
+    res.json({
+      preferences,
+      updatedAt: row?.updatedAt?.toISOString() ?? null,
+    });
+  } catch (err) {
+    console.error('GET /api/me/preferences error:', err);
+    res.status(500).json({ error: 'Failed to load synced preferences' });
+  }
+});
+
+app.patch('/api/me/preferences', requireAuth, rateLimit(60), async (req: AuthRequest, res) => {
+  const parsed = userPrefsSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid preferences' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const key = `user:${me.id}:prefs`;
+    const [existingRow] = await db.select().from(appConfig).where(eq(appConfig.key, key)).limit(1);
+    let current: Record<string, unknown> = {};
+    if (existingRow?.value) {
+      try {
+        current = JSON.parse(existingRow.value) as Record<string, unknown>;
+      } catch {
+        current = {};
+      }
+    }
+    const merged: Record<string, unknown> = {
+      ...current,
+      ...parsed.data,
+    };
+    const serialized = JSON.stringify(merged);
+    if (serialized.length > 200_000) {
+      res.status(400).json({ error: 'Preferences payload too large' });
+      return;
+    }
+    const now = new Date();
+    await db
+      .insert(appConfig)
+      .values({ key, value: serialized, updatedAt: now })
+      .onConflictDoUpdate({
+        target: appConfig.key,
+        set: { value: serialized, updatedAt: now },
+      });
+
+    if (parsed.data.theme && parsed.data.theme !== me.theme) {
+      await db
+        .update(users)
+        .set({ theme: parsed.data.theme, updatedAt: now })
+        .where(eq(users.id, me.id));
+    }
+
+    res.json({ preferences: merged, updatedAt: now.toISOString() });
+  } catch (err) {
+    console.error('PATCH /api/me/preferences error:', err);
+    res.status(500).json({ error: 'Failed to save synced preferences' });
+  }
+});
+
+const cloudBackupSchema = z.object({
+  version: z.literal(1),
+  salt: z.string().min(8).max(256),
+  iv: z.string().min(8).max(256),
+  ciphertext: z.string().min(8).max(16_000_000),
+  messageCount: z.number().int().min(0).max(5_000_000),
+  conversationCount: z.number().int().min(0).max(50_000),
+});
+
+app.get('/api/me/cloud-backup', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const key = `user:${me.id}:cloud_backup`;
+    const [row] = await db.select().from(appConfig).where(eq(appConfig.key, key)).limit(1);
+    if (!row?.value) {
+      res.json({ exists: false, updatedAt: null, messageCount: 0, conversationCount: 0, payload: null });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(row.value) as z.infer<typeof cloudBackupSchema>;
+      res.json({
+        exists: true,
+        updatedAt: row.updatedAt.toISOString(),
+        messageCount: parsed.messageCount ?? 0,
+        conversationCount: parsed.conversationCount ?? 0,
+        payload: {
+          version: parsed.version,
+          salt: parsed.salt,
+          iv: parsed.iv,
+          ciphertext: parsed.ciphertext,
+        },
+      });
+    } catch {
+      res.json({ exists: false, updatedAt: null, messageCount: 0, conversationCount: 0, payload: null });
+    }
+  } catch (err) {
+    console.error('GET /api/me/cloud-backup error:', err);
+    res.status(500).json({ error: 'Failed to fetch cloud backup' });
+  }
+});
+
+app.put('/api/me/cloud-backup', requireAuth, rateLimit(15), async (req: AuthRequest, res) => {
+  const parsed = cloudBackupSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid encrypted backup payload' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const key = `user:${me.id}:cloud_backup`;
+    const now = new Date();
+    const value = JSON.stringify(parsed.data);
+    await db
+      .insert(appConfig)
+      .values({ key, value, updatedAt: now })
+      .onConflictDoUpdate({
+        target: appConfig.key,
+        set: { value, updatedAt: now },
+      });
+    res.json({
+      ok: true,
+      updatedAt: now.toISOString(),
+      messageCount: parsed.data.messageCount,
+      conversationCount: parsed.data.conversationCount,
+    });
+  } catch (err) {
+    console.error('PUT /api/me/cloud-backup error:', err);
+    res.status(500).json({ error: 'Failed to store encrypted cloud backup' });
+  }
+});
+
+app.delete('/api/me/cloud-backup', requireAuth, rateLimit(15), async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    await db.delete(appConfig).where(eq(appConfig.key, `user:${me.id}:cloud_backup`));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('DELETE /api/me/cloud-backup error:', err);
+    res.status(500).json({ error: 'Failed to remove cloud backup' });
   }
 });
 
@@ -1498,6 +1685,7 @@ app.post('/api/conversations/group', requireAuth, rateLimit(20), async (req: Aut
     requireApproval: z.boolean().optional(),
     announcementOnly: z.boolean().optional(),
     communityId: z.number().int().positive().nullable().optional(),
+    category: z.string().trim().max(40).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success || !isSafeMediaUrl(parsed.data.avatarUrl)) {
@@ -1521,6 +1709,24 @@ app.post('/api/conversations/group', requireAuth, rateLimit(20), async (req: Aut
         createdById: me.id,
       })
       .returning();
+
+    if (parsed.data.type === 'channel') {
+      const channelMeta = JSON.stringify({
+        category: parsed.data.category || 'Creator',
+        verified: true,
+      });
+      await db
+        .insert(appConfig)
+        .values({
+          key: `channel_meta:${conv.id}`,
+          value: channelMeta,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: appConfig.key,
+          set: { value: channelMeta, updatedAt: new Date() },
+        });
+    }
 
     const uniqueMembers = Array.from(
       new Set((parsed.data.memberIds ?? []).filter((id) => id !== me.id))
@@ -1885,50 +2091,182 @@ app.post('/api/conversations/join/:inviteCode', requireAuth, async (req: AuthReq
   }
 });
 
-// Channels discovery & follow
+// Channels discovery, preview & follow
 app.get('/api/channels/discover', requireAuth, async (req: AuthRequest, res) => {
   try {
     const me = await resolveDbUser(req);
+    const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().toLowerCase() : '';
     const rows = await db
       .select()
       .from(conversations)
       .where(eq(conversations.type, 'channel'))
       .orderBy(desc(conversations.updatedAt))
-      .limit(40);
+      .limit(60);
+
+    const filteredRows = q
+      ? rows.filter(
+          (c) =>
+            (c.name || '').toLowerCase().includes(q) ||
+            (c.description || '').toLowerCase().includes(q)
+        )
+      : rows;
+
+    const channelIds = filteredRows.length ? filteredRows.map((r) => r.id) : [-1];
     const myMemberships = await db
-      .select({ conversationId: conversationMembers.conversationId })
+      .select({
+        conversationId: conversationMembers.conversationId,
+        role: conversationMembers.role,
+      })
       .from(conversationMembers)
       .where(eq(conversationMembers.userId, me.id));
     const followingSet = new Set(myMemberships.map((m) => m.conversationId));
+    const ownerSet = new Set(
+      myMemberships.filter((m) => m.role === 'owner' || m.role === 'admin').map((m) => m.conversationId)
+    );
 
     const followerCounts = await db
       .select({ conversationId: conversationMembers.conversationId })
       .from(conversationMembers)
-      .where(
-        inArray(
-          conversationMembers.conversationId,
-          rows.length ? rows.map((r) => r.id) : [-1]
-        )
-      );
+      .where(inArray(conversationMembers.conversationId, channelIds));
     const countMap = new Map<number, number>();
     for (const f of followerCounts) {
       countMap.set(f.conversationId, (countMap.get(f.conversationId) ?? 0) + 1);
     }
 
+    const creatorIds = Array.from(
+      new Set(filteredRows.map((r) => r.createdById).filter((id): id is number => Boolean(id)))
+    );
+    const creatorRows = creatorIds.length
+      ? await db
+          .select({ id: users.id, displayName: users.displayName })
+          .from(users)
+          .where(inArray(users.id, creatorIds))
+      : [];
+    const creatorMap = new Map(creatorRows.map((u) => [u.id, u.displayName]));
+
+    const metaKeys = filteredRows.map((r) => `channel_meta:${r.id}`);
+    const metaRows = metaKeys.length
+      ? await db.select().from(appConfig).where(inArray(appConfig.key, metaKeys))
+      : [];
+    const metaMap = new Map<number, { category?: string; verified?: boolean }>();
+    for (const mr of metaRows) {
+      const idNum = Number(mr.key.replace('channel_meta:', ''));
+      if (idNum) {
+        try {
+          metaMap.set(idNum, JSON.parse(mr.value) as { category?: string; verified?: boolean });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const recentMsgs = filteredRows.length
+      ? await db
+          .select({
+            conversationId: messages.conversationId,
+            body: messages.body,
+            type: messages.type,
+            createdAt: messages.createdAt,
+          })
+          .from(messages)
+          .where(
+            and(
+              inArray(messages.conversationId, channelIds),
+              eq(messages.isDeletedEveryone, false),
+              ne(messages.type, 'system')
+            )
+          )
+          .orderBy(desc(messages.createdAt))
+          .limit(120)
+      : [];
+    const latestPostMap = new Map<number, { body: string; createdAt: string }>();
+    for (const rm of recentMsgs) {
+      if (!latestPostMap.has(rm.conversationId)) {
+        const previewText =
+          rm.body?.trim() || (rm.type === 'image' ? 'Photo' : rm.type === 'video' ? 'Video' : 'Update');
+        latestPostMap.set(rm.conversationId, {
+          body: previewText,
+          createdAt: rm.createdAt.toISOString(),
+        });
+      }
+    }
+
     res.json({
-      channels: rows.map((c) => ({
-        id: c.id,
-        name: c.name || 'Channel',
-        description: c.description,
-        avatarUrl: c.avatarUrl,
-        inviteCode: c.inviteCode,
-        followerCount: countMap.get(c.id) ?? 0,
-        isFollowing: followingSet.has(c.id),
-      })),
+      channels: filteredRows.map((c) => {
+        const meta = metaMap.get(c.id);
+        const latest = latestPostMap.get(c.id);
+        return {
+          id: c.id,
+          name: c.name || 'Channel',
+          description: c.description,
+          avatarUrl: c.avatarUrl,
+          inviteCode: c.inviteCode,
+          category: meta?.category || 'Creator',
+          verified: meta?.verified ?? true,
+          creatorName: c.createdById ? creatorMap.get(c.createdById) || null : null,
+          latestPostBody: latest?.body ?? null,
+          latestPostAt: latest?.createdAt ?? null,
+          followerCount: countMap.get(c.id) ?? 0,
+          isFollowing: followingSet.has(c.id),
+          isOwner: ownerSet.has(c.id) || c.createdById === me.id,
+        };
+      }),
     });
   } catch (err) {
     console.error('GET /api/channels/discover error:', err);
     res.status(500).json({ error: 'Failed to load channels' });
+  }
+});
+
+app.get('/api/channels/:id/preview', requireAuth, async (req: AuthRequest, res) => {
+  const convId = parseId(req.params.id);
+  if (!convId) {
+    res.status(400).json({ error: 'Invalid ID' });
+    return;
+  }
+  try {
+    const [conv] = await db
+      .select()
+      .from(conversations)
+      .where(and(eq(conversations.id, convId), eq(conversations.type, 'channel')))
+      .limit(1);
+    if (!conv) {
+      res.status(404).json({ error: 'Channel not found' });
+      return;
+    }
+    const posts = await db
+      .select({
+        id: messages.id,
+        type: messages.type,
+        body: messages.body,
+        mediaUrl: messages.mediaUrl,
+        createdAt: messages.createdAt,
+      })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.conversationId, convId),
+          eq(messages.isDeletedEveryone, false),
+          ne(messages.type, 'system')
+        )
+      )
+      .orderBy(desc(messages.createdAt))
+      .limit(12);
+    res.json({
+      channel: {
+        id: conv.id,
+        name: conv.name || 'Channel',
+        description: conv.description,
+        avatarUrl: conv.avatarUrl,
+      },
+      posts: posts.reverse().map((p) => ({
+        ...p,
+        createdAt: p.createdAt.toISOString(),
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/channels/:id/preview error:', err);
+    res.status(500).json({ error: 'Failed to preview channel' });
   }
 });
 
@@ -1944,6 +2282,7 @@ app.post('/api/channels/:id/follow', requireAuth, async (req: AuthRequest, res) 
       .insert(conversationMembers)
       .values({ conversationId: convId, userId: me.id, role: 'member', status: 'active' })
       .onConflictDoNothing();
+    broadcastToUsers([me.id], { type: 'conversation:updated', conversationId: convId });
     res.json({ ok: true });
   } catch (err) {
     console.error('POST follow channel error:', err);
@@ -1964,6 +2303,7 @@ app.delete('/api/channels/:id/follow', requireAuth, async (req: AuthRequest, res
       .where(
         and(eq(conversationMembers.conversationId, convId), eq(conversationMembers.userId, me.id))
       );
+    broadcastToUsers([me.id], { type: 'conversation:updated', conversationId: convId });
     res.json({ ok: true });
   } catch (err) {
     console.error('DELETE follow channel error:', err);
@@ -2003,7 +2343,7 @@ app.get('/api/conversations/:id/messages', requireAuth, async (req: AuthRequest,
 const sendMessageSchema = z.object({
   clientMsgId: z.string().max(80).optional(),
   type: z
-    .enum(['text', 'image', 'video', 'file', 'audio', 'location', 'contact', 'poll'])
+    .enum(['text', 'image', 'video', 'file', 'audio', 'location', 'contact', 'poll', 'event'])
     .default('text'),
   body: z.string().max(4000).default(''),
   mediaUrl: z.string().max(10_000_000).nullable().optional(),
@@ -2503,6 +2843,69 @@ app.post('/api/messages/:id/vote', requireAuth, async (req: AuthRequest, res) =>
   } catch (err) {
     console.error('POST vote error:', err);
     res.status(500).json({ error: 'Failed to vote' });
+  }
+});
+
+app.post('/api/messages/:id/rsvp', requireAuth, async (req: AuthRequest, res) => {
+  const msgId = parseId(req.params.id);
+  const schema = z.object({ status: z.enum(['going', 'maybe', 'cantGo']) });
+  const parsed = schema.safeParse(req.body);
+  if (!msgId || !parsed.success) {
+    res.status(400).json({ error: 'Invalid RSVP' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const [msg] = await db.select().from(messages).where(eq(messages.id, msgId)).limit(1);
+    if (!msg || msg.type !== 'event' || !msg.metadata) {
+      res.status(404).json({ error: 'Event not found' });
+      return;
+    }
+    const member = await getMemberRecord(msg.conversationId, me.id);
+    if (!member) {
+      res.status(403).json({ error: 'Not authorized' });
+      return;
+    }
+    const rawRsvps = (msg.metadata['rsvps'] as Record<string, unknown> | undefined) || {};
+    const toNumArr = (v: unknown): number[] =>
+      Array.isArray(v) ? Array.from(new Set(v.map(Number).filter(Number.isFinite))) : [];
+
+    const going = toNumArr(rawRsvps['going']);
+    const maybe = toNumArr(rawRsvps['maybe']);
+    const cantGo = toNumArr(rawRsvps['cantGo']);
+
+    const selected = parsed.data.status;
+    const wasSelected =
+      (selected === 'going' && going.includes(me.id)) ||
+      (selected === 'maybe' && maybe.includes(me.id)) ||
+      (selected === 'cantGo' && cantGo.includes(me.id));
+
+    const nextRsvps = {
+      going: going.filter((id) => id !== me.id),
+      maybe: maybe.filter((id) => id !== me.id),
+      cantGo: cantGo.filter((id) => id !== me.id),
+    };
+    if (!wasSelected) {
+      nextRsvps[selected].push(me.id);
+    }
+
+    const nextMeta = { ...msg.metadata, rsvps: nextRsvps };
+    await db
+      .update(messages)
+      .set({ metadata: nextMeta, updatedAt: new Date() })
+      .where(eq(messages.id, msgId));
+
+    const memberIds = await getConversationMemberIds(msg.conversationId);
+    broadcastToUsers(memberIds, {
+      type: 'message:updated',
+      conversationId: msg.conversationId,
+      messageId: msgId,
+      metadata: nextMeta,
+    });
+    res.json({ metadata: nextMeta });
+  } catch (err) {
+    console.error('POST rsvp error:', err);
+    res.status(500).json({ error: 'Failed to update RSVP' });
   }
 });
 
@@ -3661,6 +4064,91 @@ app.patch('/api/calls/:id', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// Global ICE / TURN server discovery (supports TURN_URLS / METERED_TURN_APP + multi-region STUN)
+let cachedIceServers: { iceServers: Array<Record<string, unknown>>; expiresAt: number } | null = null;
+const DEFAULT_GLOBAL_STUN_SERVERS: Array<Record<string, unknown>> = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun3.l.google.com:19302' },
+  { urls: 'stun:stun4.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+];
+
+async function resolveGlobalIceServers(): Promise<Array<Record<string, unknown>>> {
+  const now = Date.now();
+  if (cachedIceServers && now < cachedIceServers.expiresAt) {
+    return cachedIceServers.iceServers;
+  }
+
+  const list: Array<Record<string, unknown>> = [...DEFAULT_GLOBAL_STUN_SERVERS];
+
+  const turnUrlsRaw = (process.env['TURN_URLS'] || '').trim();
+  const turnUser = (process.env['TURN_USERNAME'] || '').trim();
+  const turnCred = (process.env['TURN_CREDENTIAL'] || '').trim();
+  if (turnUrlsRaw) {
+    const urls = turnUrlsRaw
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (urls.length > 0) {
+      list.push({
+        urls,
+        ...(turnUser ? { username: turnUser } : {}),
+        ...(turnCred ? { credential: turnCred } : {}),
+      });
+    }
+  }
+
+  const meteredDomain = (process.env['METERED_TURN_APP'] || '').trim();
+  const meteredKey = (process.env['METERED_API_KEY'] || '').trim();
+  if (meteredDomain && meteredKey) {
+    try {
+      const resp = await fetch(
+        `https://${encodeURIComponent(meteredDomain)}/api/v1/turn/credentials?apiKey=${encodeURIComponent(
+          meteredKey
+        )}`,
+        { signal: AbortSignal.timeout(4000) }
+      );
+      if (resp.ok) {
+        const fetched = (await resp.json()) as Array<Record<string, unknown>>;
+        if (Array.isArray(fetched) && fetched.length > 0) {
+          for (const entry of fetched) {
+            if (entry && typeof entry === 'object' && entry.urls) {
+              list.push(entry);
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back cleanly to static ICE servers if external TURN credential lookup fails
+    }
+  }
+
+  cachedIceServers = {
+    iceServers: list,
+    expiresAt: now + 30 * 60 * 1000,
+  };
+  return list;
+}
+
+app.get('/api/rtc/ice-servers', requireAuth, async (_req: AuthRequest, res) => {
+  try {
+    const iceServers = await resolveGlobalIceServers();
+    res.json({
+      iceServers,
+      hasTurn: iceServers.some((s) =>
+        Array.isArray(s.urls)
+          ? s.urls.some((u) => String(u).startsWith('turn'))
+          : String(s.urls || '').startsWith('turn')
+      ),
+    });
+  } catch {
+    res.json({ iceServers: DEFAULT_GLOBAL_STUN_SERVERS, hasTurn: false });
+  }
+});
+
 // ------------------------------------------------------------
 // 8. SERVER-SIDE GEMINI AI ASSISTANT & MESSAGE TRANSLATION
 // ------------------------------------------------------------
@@ -3706,7 +4194,7 @@ app.post('/api/ai/assistant', requireAuth, rateLimit(25), async (req: AuthReques
 app.post('/api/ai/translate', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
   const schema = z.object({
     text: z.string().trim().min(1).max(2000),
-    targetLanguage: z.string().trim().min(2).max(40).default('English'),
+    targetLanguage: z.string().trim().min(2).max(80).default('English'),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -3734,7 +4222,105 @@ app.post('/api/ai/translate', requireAuth, rateLimit(40), async (req: AuthReques
 // HTTP SERVER + WEBSOCKETS (REAL-TIME MESSAGING & WEBRTC SIGNALING)
 // ------------------------------------------------------------
 const httpServer = http.createServer(app);
-const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+const wss = new WebSocketServer({
+  server: httpServer,
+  path: '/ws',
+  maxPayload: 512 * 1024,
+});
+
+// Short-lived buffer so call offers/ICE candidates survive brief mobile reconnects across distance
+const pendingCallSignals = new Map<
+  number,
+  Array<{ payload: Record<string, unknown>; expiresAt: number }>
+>();
+const CALL_SIGNAL_TTL_MS = 25_000;
+
+const deliverCallSignal = (userId: number, payload: Record<string, unknown>, bufferIfOffline = true) => {
+  const sockets = userSockets.get(userId);
+  let sent = false;
+  if (sockets && sockets.size > 0) {
+    const raw = JSON.stringify(payload);
+    for (const ws of sockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(raw);
+        sent = true;
+      }
+    }
+  }
+  if (!sent && bufferIfOffline) {
+    const now = Date.now();
+    const list = (pendingCallSignals.get(userId) || []).filter((item) => item.expiresAt > now);
+    if (list.length < 64) {
+      list.push({ payload, expiresAt: now + CALL_SIGNAL_TTL_MS });
+      pendingCallSignals.set(userId, list);
+    }
+  }
+};
+
+// Lightweight short-lived auth/membership cache so relayed media frames forward in <0.2ms without DB hits
+const relayBlockCache = new Map<string, { blocked: boolean; expiresAt: number }>();
+const relayMembersCache = new Map<number, { ids: number[]; expiresAt: number }>();
+
+const isBlockedCached = async (a: number, b: number): Promise<boolean> => {
+  const key = a < b ? `${a}:${b}` : `${b}:${a}`;
+  const now = Date.now();
+  const hit = relayBlockCache.get(key);
+  if (hit && hit.expiresAt > now) return hit.blocked;
+  const blocked = await isBlockedBetween(a, b);
+  relayBlockCache.set(key, { blocked, expiresAt: now + 30_000 });
+  return blocked;
+};
+
+const getMembersCached = async (convId: number): Promise<number[]> => {
+  const now = Date.now();
+  const hit = relayMembersCache.get(convId);
+  if (hit && hit.expiresAt > now) return hit.ids;
+  const ids = await getConversationMemberIds(convId);
+  relayMembersCache.set(convId, { ids, expiresAt: now + 15_000 });
+  return ids;
+};
+
+// Keep-alive ping so mobile carriers & Cloud Run proxies don't drop long-distance calls
+const wsKeepAliveTimer = setInterval(() => {
+  for (const sockets of userSockets.values()) {
+    for (const client of sockets) {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.ping();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}, 25_000);
+wsKeepAliveTimer.unref();
+
+// Periodic eviction of expired in-memory rate limits, link previews, relay caches & queued signals
+const memoryPruneTimer = setInterval(() => {
+  const now = Date.now();
+  const rateCutoff = now - 60_000;
+  for (const [key, stamps] of rateBuckets.entries()) {
+    const active = stamps.filter((t) => t > rateCutoff);
+    if (active.length === 0) rateBuckets.delete(key);
+    else if (active.length !== stamps.length) rateBuckets.set(key, active);
+  }
+  for (const [key, entry] of relayBlockCache.entries()) {
+    if (entry.expiresAt <= now) relayBlockCache.delete(key);
+  }
+  for (const [convId, entry] of relayMembersCache.entries()) {
+    if (entry.expiresAt <= now) relayMembersCache.delete(convId);
+  }
+  for (const [uid, list] of pendingCallSignals.entries()) {
+    const active = list.filter((s) => s.expiresAt > now);
+    if (active.length === 0) pendingCallSignals.delete(uid);
+    else if (active.length !== list.length) pendingCallSignals.set(uid, active);
+  }
+  for (const [url, entry] of linkPreviewCache.entries()) {
+    if (entry.expiresAt <= now) linkPreviewCache.delete(url);
+  }
+}, 5 * 60 * 1000);
+memoryPruneTimer.unref();
 
 wss.on('connection', async (ws, req) => {
   let authedUserId: number | null = null;
@@ -3771,6 +4357,18 @@ wss.on('connection', async (ws, req) => {
       .where(eq(users.id, authedUserId));
 
     ws.send(JSON.stringify({ type: 'ws:ready', userId: authedUserId }));
+
+    const queued = pendingCallSignals.get(authedUserId);
+    if (queued && queued.length > 0) {
+      pendingCallSignals.delete(authedUserId);
+      const now = Date.now();
+      for (const item of queued) {
+        if (item.expiresAt > now && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(item.payload));
+        }
+      }
+    }
+
     if (wasOffline) {
       broadcastPresence(authedUserId, true);
     }
@@ -3785,6 +4383,13 @@ wss.on('connection', async (ws, req) => {
     try {
       const data = JSON.parse(raw.toString()) as Record<string, unknown>;
       const eventType = String(data['type'] || '');
+
+      if (eventType === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        }
+        return;
+      }
 
       if (eventType === 'typing:start' || eventType === 'typing:stop') {
         const convId = Number(data['conversationId']);
@@ -3801,6 +4406,51 @@ wss.on('connection', async (ws, req) => {
           }
         );
       } else if (
+        eventType === 'call:relay:audio' ||
+        eventType === 'call:relay:video' ||
+        eventType === 'call:relay:ready'
+      ) {
+        const convId = Number(data['conversationId']);
+        const toUserId = Number(data['toUserId']);
+        if (Number.isInteger(convId) && convId > 0) {
+          const memberIds = await getMembersCached(convId);
+          if (!memberIds.includes(authedUserId)) return;
+          if (Number.isInteger(toUserId) && toUserId > 0) {
+            if (!memberIds.includes(toUserId) || (await isBlockedCached(authedUserId, toUserId))) {
+              return;
+            }
+            sendToUser(toUserId, {
+              ...data,
+              conversationId: convId,
+              fromUserId: authedUserId,
+              fromName: authedName,
+              fromAvatar: authedAvatar,
+            });
+          } else {
+            const peerIds: number[] = [];
+            for (const pid of memberIds) {
+              if (pid !== authedUserId && !(await isBlockedCached(authedUserId, pid))) {
+                peerIds.push(pid);
+              }
+            }
+            broadcastToUsers(peerIds, {
+              ...data,
+              conversationId: convId,
+              fromUserId: authedUserId,
+              fromName: authedName,
+              fromAvatar: authedAvatar,
+            });
+          }
+        } else if (Number.isInteger(toUserId) && toUserId > 0) {
+          if (await isBlockedCached(authedUserId, toUserId)) return;
+          sendToUser(toUserId, {
+            ...data,
+            fromUserId: authedUserId,
+            fromName: authedName,
+            fromAvatar: authedAvatar,
+          });
+        }
+      } else if (
         eventType === 'call:ring' ||
         eventType === 'call:offer' ||
         eventType === 'call:answer' ||
@@ -3811,7 +4461,7 @@ wss.on('connection', async (ws, req) => {
         const toUserId = Number(data['toUserId']);
         if (!Number.isInteger(toUserId) || toUserId <= 0) return;
         if (await isBlockedBetween(authedUserId, toUserId)) return;
-        sendToUser(toUserId, {
+        deliverCallSignal(toUserId, {
           ...data,
           fromUserId: authedUserId,
           fromName: authedName,
@@ -3848,7 +4498,7 @@ wss.on('connection', async (ws, req) => {
             return;
           }
           if (await isBlockedBetween(authedUserId, toUserId)) return;
-          sendToUser(toUserId, {
+          deliverCallSignal(toUserId, {
             ...data,
             conversationId: convId,
             fromUserId: authedUserId,
@@ -3863,13 +4513,16 @@ wss.on('connection', async (ws, req) => {
               peerIds.push(pid);
             }
           }
-          broadcastToUsers(peerIds, {
+          const payload = {
             ...data,
             conversationId: convId,
             fromUserId: authedUserId,
             fromName: authedName,
             fromAvatar: authedAvatar,
-          });
+          };
+          for (const pid of peerIds) {
+            deliverCallSignal(pid, payload, eventType !== 'call:group:leave');
+          }
           if (eventType === 'call:group:ring' && peerIds.length > 0) {
             const isVideo = Boolean(data['isVideo']);
             const convName =

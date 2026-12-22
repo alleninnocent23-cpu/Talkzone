@@ -27,10 +27,22 @@ interface InvitedContact {
 }
 
 interface NewChatModalProps {
+  initialMode?: 'direct' | 'group' | 'channel' | 'community' | 'join';
   onClose: () => void;
   onCreated: (conv: ConversationSummary) => void;
   onNotify: (title: string, body: string) => void;
 }
+
+const CHANNEL_CATEGORIES = [
+  'Creator',
+  'Tech',
+  'News',
+  'Music',
+  'Sports',
+  'Gaming',
+  'Lifestyle',
+  'Education',
+];
 
 function loadInvitedContacts(): InvitedContact[] {
   try {
@@ -50,17 +62,19 @@ function saveInvitedContacts(list: InvitedContact[]) {
 }
 
 export const NewChatModal: React.FC<NewChatModalProps> = ({
+  initialMode = 'direct',
   onClose,
   onCreated,
   onNotify,
 }) => {
-  const [mode, setMode] = useState<'direct' | 'group' | 'channel' | 'community' | 'join'>('direct');
+  const [mode, setMode] = useState<'direct' | 'group' | 'channel' | 'community' | 'join'>(initialMode);
   const [query, setQuery] = useState('');
   const [users, setUsers] = useState<PublicUser[]>([]);
   const [loading, setLoading] = useState(false);
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [category, setCategory] = useState('Creator');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [requireApproval, setRequireApproval] = useState(false);
   const [inviteCode, setInviteCode] = useState('');
@@ -210,6 +224,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         memberIds: selectedIds,
         requireApproval,
         announcementOnly: type === 'channel',
+        category: type === 'channel' ? category : undefined,
       });
       onCreated(conv);
       onClose();
@@ -530,6 +545,28 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                 className="w-full h-10 bg-[#232423] border border-white/[0.08] rounded-xl px-3.5 text-[14px] text-white placeholder-zinc-500 focus:outline-none focus:border-[#22c55e]"
               />
             </div>
+
+            {mode === 'channel' && (
+              <div>
+                <label className="text-[12px] text-zinc-400 block mb-1.5">Channel category</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {CHANNEL_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setCategory(cat)}
+                      className={`px-3 py-1.5 rounded-full text-[11.5px] font-medium transition-colors ${
+                        category === cat
+                          ? 'bg-[#25d366] text-[#09120b] font-semibold'
+                          : 'bg-[#232423] text-zinc-300 hover:bg-white/[0.1]'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {mode === 'group' && (
               <label className="flex items-center justify-between text-[13px] text-zinc-300 bg-[#232423] px-3.5 py-2.5 rounded-xl">

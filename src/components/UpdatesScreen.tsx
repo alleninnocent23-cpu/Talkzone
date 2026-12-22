@@ -1,7 +1,23 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Megaphone, Film } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BadgeCheck,
+  Check,
+  Eye,
+  Film,
+  Loader2,
+  Megaphone,
+  Plus,
+  Search,
+  Share2,
+  X,
+} from 'lucide-react';
 import { api } from '../lib/api';
-import type { ConversationSummary, StatusItem, DbUser } from '../types';
+import type {
+  ConversationSummary,
+  DbUser,
+  DiscoverChannelEntry,
+  StatusItem,
+} from '../types';
 import { parseStatusSlides, serializeStatusSlides } from '../lib/statusSlides';
 import { resolveMediaUrl } from '../lib/endpoints';
 import {
@@ -33,20 +49,15 @@ function loadHiddenStatusIds(): number[] {
 interface UpdatesScreenProps {
   me: DbUser;
   statuses: StatusItem[];
-  channels: Array<{
-    id: number;
-    name: string;
-    description: string | null;
-    avatarUrl: string | null;
-    followerCount: number;
-    isFollowing: boolean;
-  }>;
+  channels: DiscoverChannelEntry[];
   conversations?: ConversationSummary[];
   onRefresh: () => void;
   onOpenChannel: (channelId: number) => void;
   onCreateChannel: () => void;
   onNotify: (title: string, body: string) => void;
 }
+
+const CHANNEL_FILTERS = ['All', 'Creator', 'Tech', 'News', 'Music', 'Sports', 'Gaming', 'Lifestyle', 'Education'];
 
 export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
   me,
@@ -61,6 +72,14 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
   const [viewer, setViewer] = useState<StatusItem | null>(null);
   const [showEditor, setShowEditor] = useState(false);
   const [hiddenIds, setHiddenIds] = useState<number[]>(() => loadHiddenStatusIds());
+  const [channelQuery, setChannelQuery] = useState('');
+  const [channelCategory, setChannelCategory] = useState('All');
+  const [previewingChannel, setPreviewingChannel] = useState<DiscoverChannelEntry | null>(null);
+  const [previewPosts, setPreviewPosts] = useState<
+    Array<{ id: number; type: string; body: string; mediaUrl: string | null; createdAt: string }>
+  >([]);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [copiedChannelId, setCopiedChannelId] = useState<number | null>(null);
   const syncingIdsRef = useRef<Set<number>>(new Set());
 
   const handleHideStatus = (st: StatusItem) => {
@@ -222,6 +241,59 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
     }
   };
 
+  const openChannelPreview = async (ch: DiscoverChannelEntry) => {
+    setPreviewingChannel(ch);
+    setPreviewLoading(true);
+    try {
+      const res = await api.previewChannel(ch.id);
+      setPreviewPosts(res.posts);
+    } catch {
+      setPreviewPosts([]);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleShareChannel = async (ch: DiscoverChannelEntry) => {
+    const shareUrl = ch.inviteCode
+      ? `${window.location.origin}/?join=${encodeURIComponent(ch.inviteCode)}`
+      : window.location.origin;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedChannelId(ch.id);
+      window.setTimeout(() => setCopiedChannelId(null), 1600);
+      onNotify('Channel link copied', `Share ${ch.name} with anyone.`);
+    } catch {
+      onNotify('Invite link', shareUrl);
+    }
+  };
+
+  const filteredChannels = useMemo(() => {
+    const q = channelQuery.trim().toLowerCase();
+    return channels.filter((ch) => {
+      const matchesCat =
+        channelCategory === 'All' ||
+        (ch.category || 'Creator').toLowerCase() === channelCategory.toLowerCase();
+      if (!matchesCat) return false;
+      if (!q) return true;
+      return (
+        ch.name.toLowerCase().includes(q) ||
+        (ch.description || '').toLowerCase().includes(q) ||
+        (ch.creatorName || '').toLowerCase().includes(q) ||
+        (ch.category || '').toLowerCase().includes(q)
+      );
+    });
+  }, [channels, channelQuery, channelCategory]);
+
+  const followingChannels = useMemo(
+    () => filteredChannels.filter((c) => c.isFollowing || c.isOwner),
+    [filteredChannels]
+  );
+  const discoverList = useMemo(
+    () => filteredChannels.filter((c) => !c.isFollowing && !c.isOwner),
+    [filteredChannels]
+  );
+
   return (
     <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-transparent text-[#f4f5f4] overflow-hidden">
       <FadeHeaderScrim height={104} />
@@ -337,64 +409,293 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
           </div>
         </div>
 
-        {/* Channels */}
+        {/* Public Creator Channels */}
         <div className="rounded-[28px] bg-[#181918]/95 border border-white/[0.06] overflow-hidden">
           <div className="px-4 py-3.5 flex items-center justify-between border-b border-white/[0.045]">
-            <h2 className="text-[14px] font-semibold text-white">Channels</h2>
+            <div>
+              <h2 className="text-[14.5px] font-semibold text-white">Creator Channels</h2>
+              <p className="text-[11px] text-zinc-400">
+                Public broadcasts you can follow & react to privately
+              </p>
+            </div>
             <button
               type="button"
               onClick={onCreateChannel}
-              className="text-[12.5px] font-medium text-[#25d366]"
+              className="h-8 px-3 rounded-full bg-[#25d366]/18 border border-[#25d366]/35 text-[12px] font-semibold text-[#25d366] inline-flex items-center gap-1"
             >
+              <Plus className="w-3.5 h-3.5" />
               Create
             </button>
           </div>
 
-          {channels.length === 0 ? (
+          {/* Search & Category filters */}
+          <div className="px-4 pt-3 pb-2 space-y-2.5 border-b border-white/[0.045]">
+            <div className="flex items-center gap-2 rounded-2xl bg-black/30 border border-white/[0.08] px-3 h-9">
+              <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              <input
+                type="text"
+                value={channelQuery}
+                onChange={(e) => setChannelQuery(e.target.value)}
+                placeholder="Search public channels or creators…"
+                className="flex-1 bg-transparent text-[13px] text-white placeholder:text-zinc-500 focus:outline-none"
+              />
+              {channelQuery && (
+                <button
+                  type="button"
+                  onClick={() => setChannelQuery('')}
+                  className="text-zinc-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {CHANNEL_FILTERS.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setChannelCategory(cat)}
+                  className={`px-3 py-1 rounded-full text-[11.5px] font-medium shrink-0 transition-colors ${
+                    channelCategory === cat
+                      ? 'bg-[#25d366] text-[#09120b] font-semibold'
+                      : 'bg-white/[0.06] text-zinc-300 hover:bg-white/[0.11]'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredChannels.length === 0 ? (
             <div className="py-10 px-6 text-center">
               <Megaphone className="w-6 h-6 text-zinc-500 mx-auto mb-2" />
               <p className="text-[13px] text-zinc-400">
-                No channels yet. Create one to broadcast updates to followers.
+                {channelQuery || channelCategory !== 'All'
+                  ? 'No matching channels found.'
+                  : 'No channels yet. Create one to broadcast updates to followers.'}
               </p>
             </div>
           ) : (
-            channels.map((ch, idx) => (
-              <div
-                key={ch.id}
-                className={`px-4 py-3.5 flex items-center justify-between gap-3 ${
-                  idx !== channels.length - 1 ? 'border-b border-white/[0.045]' : ''
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => (ch.isFollowing ? onOpenChannel(ch.id) : toggleFollow(ch.id, false))}
-                  className="flex items-center gap-3 min-w-0 text-left flex-1"
+            <div className="divide-y divide-white/[0.045]">
+              {followingChannels.length > 0 && (
+                <div className="px-4 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Following ({followingChannels.length})
+                </div>
+              )}
+              {followingChannels.map((ch) => (
+                <div
+                  key={ch.id}
+                  className="px-4 py-3 flex items-center justify-between gap-2.5"
                 >
-                  <Avatar src={ch.avatarUrl || undefined} name={ch.name} size="md" />
-                  <div className="min-w-0">
-                    <p className="text-[14.5px] font-semibold text-white truncate">{ch.name}</p>
-                    <p className="text-[12px] text-zinc-400 truncate tabular-nums">
-                      {ch.followerCount} follower{ch.followerCount === 1 ? '' : 's'}
-                      {ch.description ? ` · ${ch.description}` : ''}
-                    </p>
+                  <button
+                    type="button"
+                    onClick={() => onOpenChannel(ch.id)}
+                    className="flex items-center gap-3 min-w-0 text-left flex-1"
+                  >
+                    <Avatar src={ch.avatarUrl || undefined} name={ch.name} size="md" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-[14px] font-semibold text-white truncate">{ch.name}</p>
+                        {ch.verified && (
+                          <BadgeCheck className="w-4 h-4 text-[#25d366] shrink-0" />
+                        )}
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/[0.08] text-zinc-300 shrink-0">
+                          {ch.category || 'Creator'}
+                        </span>
+                      </div>
+                      <p className="text-[12px] text-zinc-300 truncate mt-0.5">
+                        {ch.latestPostBody || ch.description || 'Tap to view channel posts'}
+                      </p>
+                      <p className="text-[11px] text-zinc-500 tabular-nums mt-0.5">
+                        {ch.followerCount} follower{ch.followerCount === 1 ? '' : 's'}
+                        {ch.creatorName ? ` · by ${ch.creatorName}` : ''}
+                      </p>
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleShareChannel(ch)}
+                      aria-label={`Share ${ch.name}`}
+                      className="w-8 h-8 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center"
+                    >
+                      {copiedChannelId === ch.id ? (
+                        <Check className="w-3.5 h-3.5 text-[#25d366]" />
+                      ) : (
+                        <Share2 className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    {!ch.isOwner && (
+                      <button
+                        type="button"
+                        onClick={() => toggleFollow(ch.id, true)}
+                        className="h-8 px-3 rounded-full bg-[#242524] hover:bg-white/[0.12] text-[11.5px] font-semibold text-zinc-200"
+                      >
+                        Following
+                      </button>
+                    )}
                   </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => toggleFollow(ch.id, ch.isFollowing)}
-                  className={`h-8 px-3.5 rounded-full text-[12px] font-semibold shrink-0 transition-colors ${
-                    ch.isFollowing
-                      ? 'bg-[#242524] text-zinc-200'
-                      : 'bg-[#22c55e] text-[#09120b]'
-                  }`}
+                </div>
+              ))}
+
+              {discoverList.length > 0 && (
+                <div className="px-4 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Discover public channels ({discoverList.length})
+                </div>
+              )}
+              {discoverList.map((ch) => (
+                <div
+                  key={ch.id}
+                  className="px-4 py-3 flex items-center justify-between gap-2.5"
                 >
-                  {ch.isFollowing ? 'Following' : 'Follow'}
-                </button>
-              </div>
-            ))
+                  <button
+                    type="button"
+                    onClick={() => void openChannelPreview(ch)}
+                    className="flex items-center gap-3 min-w-0 text-left flex-1"
+                  >
+                    <Avatar src={ch.avatarUrl || undefined} name={ch.name} size="md" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <p className="text-[14px] font-semibold text-white truncate">{ch.name}</p>
+                        {ch.verified && (
+                          <BadgeCheck className="w-4 h-4 text-[#25d366] shrink-0" />
+                        )}
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/[0.08] text-zinc-300 shrink-0">
+                          {ch.category || 'Creator'}
+                        </span>
+                      </div>
+                      <p className="text-[12px] text-zinc-300 truncate mt-0.5">
+                        {ch.latestPostBody || ch.description || 'Tap to preview recent posts'}
+                      </p>
+                      <p className="text-[11px] text-zinc-500 tabular-nums mt-0.5">
+                        {ch.followerCount} follower{ch.followerCount === 1 ? '' : 's'}
+                        {ch.creatorName ? ` · by ${ch.creatorName}` : ''}
+                      </p>
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void openChannelPreview(ch)}
+                      aria-label={`Preview ${ch.name}`}
+                      className="w-8 h-8 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleFollow(ch.id, false)}
+                      className="h-8 px-3.5 rounded-full bg-[#22c55e] hover:bg-[#1fb355] text-[#09120b] text-[12px] font-semibold shrink-0"
+                    >
+                      Follow
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </div>
+
+      {/* Public Channel Pre-follow Preview Modal */}
+      {previewingChannel && (
+        <div
+          className="anim-backdrop-fade fixed inset-0 z-[130] bg-black/80 backdrop-blur-md flex items-end sm:items-center justify-center p-3 sm:p-4"
+          onClick={() => setPreviewingChannel(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="anim-modal-pop liquid-glass-menu w-full max-w-md max-h-[82vh] rounded-[28px] border border-white/[0.14] shadow-2xl flex flex-col overflow-hidden text-white"
+          >
+            <div className="p-4 border-b border-white/[0.08] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <Avatar
+                  src={previewingChannel.avatarUrl || undefined}
+                  name={previewingChannel.name}
+                  size="md"
+                />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="text-[15.5px] font-bold truncate">
+                      {previewingChannel.name}
+                    </h3>
+                    {previewingChannel.verified && (
+                      <BadgeCheck className="w-4 h-4 text-[#25d366] shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-[11.5px] text-zinc-400 truncate">
+                    {previewingChannel.category || 'Creator'} · {previewingChannel.followerCount} followers
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewingChannel(null)}
+                className="w-8 h-8 rounded-full bg-white/[0.08] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {previewingChannel.description && (
+              <p className="px-4 py-2.5 text-[12.5px] text-zinc-300 bg-black/25 border-b border-white/[0.06]">
+                {previewingChannel.description}
+              </p>
+            )}
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2.5 no-scrollbar">
+              {previewLoading ? (
+                <div className="py-10 flex justify-center">
+                  <Loader2 className="w-5 h-5 animate-spin text-[#25d366]" />
+                </div>
+              ) : previewPosts.length === 0 ? (
+                <p className="text-center text-[12.5px] text-zinc-400 py-8">
+                  No broadcasts posted yet. Follow to get notified on the first update.
+                </p>
+              ) : (
+                previewPosts.map((p) => (
+                  <div
+                    key={p.id}
+                    className="rounded-2xl bg-white/[0.05] border border-white/[0.08] p-3 space-y-1"
+                  >
+                    <p className="text-[13.5px] text-white whitespace-pre-wrap break-words">
+                      {p.body || `[${p.type}]`}
+                    </p>
+                    <p className="text-[10.5px] text-zinc-500">
+                      {new Date(p.createdAt).toLocaleString()}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="p-4 border-t border-white/[0.08] flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleShareChannel(previewingChannel)}
+                className="h-10.5 px-4 rounded-full liquid-glass-btn text-[13px] font-medium text-zinc-200 inline-flex items-center gap-1.5"
+              >
+                <Share2 className="w-4 h-4" />
+                Share
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const id = previewingChannel.id;
+                  await toggleFollow(id, previewingChannel.isFollowing);
+                  setPreviewingChannel(null);
+                  onOpenChannel(id);
+                }}
+                className="flex-1 h-10.5 rounded-full liquid-glass-green text-[#07130a] text-[13.5px] font-semibold"
+              >
+                {previewingChannel.isFollowing ? 'Open channel' : 'Follow & open channel'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Multi-slide Status Editor Modal */}
       {showEditor && (

@@ -19,6 +19,10 @@ export function useWebSocket(enabled: boolean, onEvent: (event: WsEvent) => void
     return false;
   }, []);
 
+  const getBufferedAmount = useCallback(() => {
+    return wsRef.current?.bufferedAmount ?? 0;
+  }, []);
+
   useEffect(() => {
     if (!enabled) {
       setConnected(false);
@@ -27,10 +31,25 @@ export function useWebSocket(enabled: boolean, onEvent: (event: WsEvent) => void
 
     let cancelled = false;
     let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
     let attempt = 0;
+
+    const clearPing = () => {
+      if (pingTimer !== null) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+    };
 
     const connect = async () => {
       if (cancelled) return;
+      if (
+        wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
       try {
         const token = await getIdToken();
         if (!token || cancelled) return;
@@ -45,11 +64,22 @@ export function useWebSocket(enabled: boolean, onEvent: (event: WsEvent) => void
           }
           attempt = 0;
           setConnected(true);
+          clearPing();
+          pingTimer = window.setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: 'ping' }));
+              } catch {
+                // ignore
+              }
+            }
+          }, 20_000);
         };
 
         ws.onmessage = (evt) => {
           try {
             const parsed = JSON.parse(String(evt.data)) as WsEvent;
+            if (parsed.type === 'pong') return;
             onEventRef.current(parsed);
           } catch {
             // Ignore malformed event
@@ -57,10 +87,13 @@ export function useWebSocket(enabled: boolean, onEvent: (event: WsEvent) => void
         };
 
         ws.onclose = () => {
+          clearPing();
           if (cancelled) return;
           setConnected(false);
-          wsRef.current = null;
-          const delay = Math.min(12000, 1000 * Math.pow(1.6, attempt++));
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          const delay = Math.min(8000, 600 * Math.pow(1.5, attempt++));
           reconnectTimer = window.setTimeout(connect, delay);
         };
 
@@ -69,16 +102,32 @@ export function useWebSocket(enabled: boolean, onEvent: (event: WsEvent) => void
         };
       } catch {
         if (!cancelled) {
-          const delay = Math.min(12000, 1500 * Math.pow(1.6, attempt++));
+          const delay = Math.min(8000, 900 * Math.pow(1.5, attempt++));
           reconnectTimer = window.setTimeout(connect, delay);
         }
       }
     };
 
-    connect();
+    const handleWakeReconnect = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        const ws = wsRef.current;
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          attempt = 0;
+          void connect();
+        }
+      }
+    };
+
+    window.addEventListener('online', handleWakeReconnect);
+    document.addEventListener('visibilitychange', handleWakeReconnect);
+    void connect();
 
     return () => {
       cancelled = true;
+      clearPing();
+      window.removeEventListener('online', handleWakeReconnect);
+      document.removeEventListener('visibilitychange', handleWakeReconnect);
       if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       if (wsRef.current) {
         wsRef.current.close();
@@ -87,5 +136,5 @@ export function useWebSocket(enabled: boolean, onEvent: (event: WsEvent) => void
     };
   }, [enabled]);
 
-  return { connected, send };
+  return { connected, send, getBufferedAmount };
 }
