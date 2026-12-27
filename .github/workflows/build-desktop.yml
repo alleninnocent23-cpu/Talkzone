@@ -59,11 +59,6 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Set up Python (for icon generation)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Install dependencies & Electron tooling
         env:
           npm_config_legacy_peer_deps: 'true'
@@ -96,30 +91,12 @@ jobs:
           "VIBECHAT_TARGET_URL=$serverUrl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Configured desktop build for $serverUrl"
 
-      - name: Generate crisp Windows app icons (.ico & .png)
+      - name: Verify transparent app icons
         shell: pwsh
         run: |
-          python -m pip install --quiet Pillow
-          @'
-          import os
-          from PIL import Image, ImageDraw
-          src_path = 'public/assets/vibechat-logo.jpg'
-          if not os.path.exists(src_path):
-              print('Logo not found, skipping icon generation')
-              raise SystemExit(0)
-          img = Image.open(src_path).convert('RGBA')
-          w, h = img.size
-          side = min(w, h)
-          sq = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
-          icon_512 = sq.resize((512, 512), Image.Resampling.LANCZOS)
-          mask = Image.new('L', (512, 512), 0)
-          ImageDraw.Draw(mask).rounded_rectangle((0, 0, 511, 511), radius=96, fill=255)
-          rounded = Image.new('RGBA', (512, 512), (0, 0, 0, 0))
-          rounded.paste(icon_512, (0, 0), mask)
-          rounded.save('electron/icon.png')
-          rounded.save('electron/icon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])
-          print('Generated electron/icon.png and electron/icon.ico')
-          '@ | python -
+          if (-not (Test-Path electron/icon.ico)) { throw "electron/icon.ico missing" }
+          if (-not (Test-Path electron/icon.png)) { throw "electron/icon.png missing" }
+          Write-Host "Using transparent background-free electron/icon.ico and electron/icon.png"
 
       - name: Build hardened VibeChat web bundle
         shell: pwsh
@@ -137,16 +114,15 @@ jobs:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
-          $extraArgs = @()
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $cfg = $pkg.build
           if (Test-Path electron/icon.ico) {
-            $extraArgs += '-c.win.icon=electron/icon.ico'
+            $cfg.win | Add-Member -NotePropertyName icon -NotePropertyValue 'electron/icon.ico' -Force
           }
-          npx electron-builder --win nsis portable --x64 --publish never `
-            -c.nsis.oneClick=false `
-            -c.nsis.allowToChangeInstallationDirectory=true `
-            -c.nsis.artifactName='VibeChat-Setup-${version}.${ext}' `
-            -c.portable.artifactName='VibeChat-Portable-${version}.${ext}' `
-            @extraArgs
+          $json = $cfg | ConvertTo-Json -Depth 10
+          [System.IO.File]::WriteAllText("$PWD/electron-builder.ci.json", $json, [System.Text.UTF8Encoding]::new($false))
+          npx electron-builder --win nsis portable --x64 --publish never --config electron-builder.ci.json
+          Remove-Item electron-builder.ci.json -Force -ErrorAction SilentlyContinue
 
       - name: Collect friendly Windows filenames
         shell: pwsh
@@ -230,32 +206,10 @@ jobs:
           print(f"Configured Linux desktop build for {url}")
           PYEOF
 
-      - name: Generate Linux app icon
+      - name: Verify transparent app icon
         run: |
-          if ! python3 -c "import PIL" 2>/dev/null; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil || true
-          fi
-          python3 - <<'PYEOF'
-          import os
-          try:
-              from PIL import Image, ImageDraw
-          except ImportError:
-              raise SystemExit(0)
-          src_path = "public/assets/vibechat-logo.jpg"
-          if not os.path.exists(src_path):
-              raise SystemExit(0)
-          img = Image.open(src_path).convert("RGBA")
-          w, h = img.size
-          side = min(w, h)
-          sq = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
-          icon_512 = sq.resize((512, 512), Image.Resampling.LANCZOS)
-          mask = Image.new("L", (512, 512), 0)
-          ImageDraw.Draw(mask).rounded_rectangle((0, 0, 511, 511), radius=96, fill=255)
-          rounded = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-          rounded.paste(icon_512, (0, 0), mask)
-          rounded.save("electron/icon.png")
-          print("Generated electron/icon.png")
-          PYEOF
+          test -f electron/icon.png
+          echo "Using transparent background-free electron/icon.png"
 
       - name: Build hardened VibeChat web bundle
         env:
@@ -269,13 +223,17 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
-          EXTRA_ARGS=""
-          if [ -f electron/icon.png ]; then
-            EXTRA_ARGS="-c.linux.icon=electron/icon.png"
-          fi
-          npx electron-builder --linux AppImage --x64 --publish never \
-            -c.linux.artifactName='VibeChat-${version}.AppImage' \
-            $EXTRA_ARGS
+          python3 - <<'PYEOF'
+          import json, os
+          with open("package.json", "r", encoding="utf-8") as f:
+              cfg = json.load(f)["build"]
+          if os.path.exists("electron/icon.png"):
+              cfg.setdefault("linux", {})["icon"] = "electron/icon.png"
+          with open("electron-builder.ci.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+          PYEOF
+          npx electron-builder --linux AppImage --x64 --publish never --config electron-builder.ci.json
+          rm -f electron-builder.ci.json
           mkdir -p desktop-out
           cp release/VibeChat-*.AppImage desktop-out/VibeChat.AppImage
           chmod +x desktop-out/VibeChat.AppImage

@@ -69,14 +69,26 @@
     },
     "mac": {
       "category": "public.app-category.social-networking",
+      "icon": "electron/icon.png",
       "target": ["dmg", "zip"]
     },
     "win": {
-      "target": ["nsis"]
+      "icon": "electron/icon.ico",
+      "target": ["nsis", "portable"]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "VibeChat-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "VibeChat-Portable-${version}.${ext}"
     },
     "linux": {
       "category": "Network",
-      "target": ["AppImage"]
+      "icon": "electron/icon.png",
+      "target": ["AppImage"],
+      "artifactName": "VibeChat-${version}.${ext}"
     }
   }
 }
