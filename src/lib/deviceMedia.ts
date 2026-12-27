@@ -147,14 +147,17 @@ export async function saveDeviceMedia(
   opts?: { expiresAt?: number }
 ): Promise<StoredDeviceMedia> {
   const normalizedMime = mime || blob.type || 'application/octet-stream';
-  // Materialize File/content-URI Blobs into an in-memory Blob so Android WebView
-  // IndexedDB structured cloning never fails with DataCloneError or NotReadableError.
+  // Materialize small File/content-URI Blobs (<= 32 MB) into an in-memory Blob so
+  // Android WebView IndexedDB structured cloning never fails with DataCloneError or
+  // NotReadableError, while avoiding OOM crashes on huge videos (up to 2 GB).
   let stableBlob = blob;
-  try {
-    const buf = await blob.arrayBuffer();
-    stableBlob = new Blob([buf], { type: normalizedMime });
-  } catch {
-    stableBlob = blob;
+  if (blob.size <= 32 * 1024 * 1024) {
+    try {
+      const buf = await blob.arrayBuffer();
+      stableBlob = new Blob([buf], { type: normalizedMime });
+    } catch {
+      stableBlob = blob;
+    }
   }
 
   const record: StoredDeviceMedia = {

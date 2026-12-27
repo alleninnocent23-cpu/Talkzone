@@ -1,5 +1,5 @@
 import React from 'react';
-import { MessageSquare, Phone, Video, CircleDot, X } from 'lucide-react';
+import { MessageSquare, Phone, Video, CircleDot, X, BadgeCheck } from 'lucide-react';
 import type { ConversationSummary, StatusItem } from '../types';
 import { Avatar } from './Avatar';
 
@@ -69,13 +69,27 @@ export const ProfilePreviewModal: React.FC<ProfilePreviewModalProps> = ({
               name={conversation.name}
               size="lg"
               isOnline={isOnline}
+              frameId={conversation.otherUser?.equippedFrameId}
+              effectId={conversation.otherUser?.equippedEffectId}
+              badgeId={conversation.otherUser?.equippedBadgeId}
               className="w-24 h-24"
             />
           </button>
 
-          <h3 className="mt-3 text-[16.5px] font-semibold text-white truncate max-w-full">
-            {conversation.name}
-          </h3>
+          <div className="mt-3 flex items-center justify-center gap-1 max-w-full">
+            <h3 className="text-[16.5px] font-semibold text-white truncate">
+              {conversation.name}
+            </h3>
+            {(conversation.otherUser?.businessVerified ||
+              conversation.otherUser?.equippedBadgeId === 'badge-verified-creator') && (
+              <BadgeCheck className="w-4 h-4 text-[#25d366] shrink-0" />
+            )}
+          </div>
+          {conversation.otherUser?.businessName && (
+            <p className="text-[11px] font-medium text-emerald-300 mt-0.5 truncate max-w-full">
+              {conversation.otherUser.businessName}
+            </p>
+          )}
           <p className="text-[12px] text-zinc-400 mt-0.5 line-clamp-2 leading-snug">
             {subtitle}
           </p>

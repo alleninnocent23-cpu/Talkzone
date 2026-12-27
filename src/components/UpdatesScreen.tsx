@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BadgeCheck,
+  Briefcase,
   Check,
+  ExternalLink,
   Eye,
   Film,
   Loader2,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import type {
+  AdCampaignEntry,
   ConversationSummary,
   DbUser,
   DiscoverChannelEntry,
@@ -80,7 +83,52 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
   >([]);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [copiedChannelId, setCopiedChannelId] = useState<number | null>(null);
+  const [discoverAds, setDiscoverAds] = useState<AdCampaignEntry[]>([]);
+  const [businessAnnouncements, setBusinessAnnouncements] = useState<
+    Array<{
+      userId: number;
+      businessName: string;
+      category: string;
+      verified: boolean;
+      announcementText: string;
+      accentColor: string;
+      ownerAvatar: string | null;
+      updatedAt: string;
+    }>
+  >([]);
   const syncingIdsRef = useRef<Set<number>>(new Set());
+  const impressedAdIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getDiscoverAds()
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.adFree ? [] : res.ads;
+        setDiscoverAds(list);
+        for (const ad of list) {
+          if (!impressedAdIdsRef.current.has(ad.id)) {
+            impressedAdIdsRef.current.add(ad.id);
+            void api.recordAdImpression(ad.id);
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDiscoverAds([]);
+      });
+    api
+      .getBusinessAnnouncements()
+      .then((list) => {
+        if (!cancelled) setBusinessAnnouncements(list);
+      })
+      .catch(() => {
+        if (!cancelled) setBusinessAnnouncements([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [me.subscriptionTier, me.isAdFree]);
 
   const handleHideStatus = (st: StatusItem) => {
     setHiddenIds((prev) => {
@@ -594,6 +642,81 @@ export const UpdatesScreen: React.FC<UpdatesScreenProps> = ({
             </div>
           )}
         </div>
+
+        {/* Public Verified Business Announcements */}
+        {businessAnnouncements.length > 0 && (
+          <div className="rounded-[28px] bg-[#181918]/95 border border-white/[0.06] overflow-hidden">
+            <div className="px-4 py-3.5 flex items-center justify-between border-b border-white/[0.045]">
+              <div className="flex items-center gap-2">
+                <Briefcase className="w-4 h-4 text-sky-400" />
+                <div>
+                  <h2 className="text-[14.5px] font-semibold text-white">Business Spotlights</h2>
+                  <p className="text-[11px] text-zinc-400">Announcements from verified VibeChat Businesses</p>
+                </div>
+              </div>
+            </div>
+            <div className="divide-y divide-white/[0.045]">
+              {businessAnnouncements.map((b) => (
+                <div key={`${b.userId}-${b.updatedAt}`} className="px-4 py-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Avatar src={b.ownerAvatar || undefined} name={b.businessName} size="sm" />
+                      <span className="text-[13.5px] font-semibold text-white truncate">
+                        {b.businessName}
+                      </span>
+                      {b.verified && (
+                        <BadgeCheck className="w-4 h-4 text-[#25d366] shrink-0" />
+                      )}
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/[0.08] text-zinc-300 shrink-0">
+                        {b.category}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-[12.5px] text-zinc-200 leading-relaxed">{b.announcementText}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Public Discover Sponsored Promotions (Shown ONLY to Free-tier users in public Discover) */}
+        {!me.isAdFree && discoverAds.length > 0 && (
+          <div className="space-y-3">
+            {discoverAds.map((ad) => (
+              <div
+                key={ad.id}
+                className="rounded-[24px] bg-[#181918]/95 border border-white/[0.08] overflow-hidden p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-white/[0.08] text-zinc-300">
+                    Sponsored · {ad.sponsorName}
+                  </span>
+                </div>
+                {ad.bannerUrl && (
+                  <img
+                    src={resolveMediaUrl(ad.bannerUrl)}
+                    alt={ad.headline}
+                    className="w-full max-h-44 object-cover rounded-2xl border border-white/[0.06]"
+                  />
+                )}
+                <div>
+                  <h3 className="text-[14.5px] font-semibold text-white">{ad.headline}</h3>
+                  <p className="text-[12.5px] text-zinc-300 mt-1">{ad.body}</p>
+                </div>
+                <a
+                  href={ad.destinationUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => void api.recordAdClick(ad.id)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#25d366] text-[#06180b] text-[12.5px] font-semibold"
+                >
+                  <span>{ad.ctaLabel}</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Public Channel Pre-follow Preview Modal */}

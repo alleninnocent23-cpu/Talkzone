@@ -11,9 +11,16 @@ import {
   Share2,
   SlidersHorizontal,
   User,
+  Crown,
+  ShoppingBag,
+  BarChart3,
+  Briefcase,
+  BadgeCheck,
+  Trash2,
 } from 'lucide-react';
 import type { DbUser } from '../types';
-import { api, compressImageFile, fileToDataUrl } from '../lib/api';
+import { getStoreItemById } from '../lib/monetizationCatalog';
+import { api, compressImageFile } from '../lib/api';
 import {
   DEFAULT_AVATAR_FRAME,
   frameStyle,
@@ -31,7 +38,6 @@ import {
 } from '../lib/deviceMedia';
 import { HERO_PROFILE_IMAGE } from '../data';
 import { Avatar } from './Avatar';
-import { FadeHeaderScrim } from './FadeHeader';
 import { QrInviteModal } from './QrInviteModal';
 
 interface ProfileScreenProps {
@@ -40,6 +46,10 @@ interface ProfileScreenProps {
   onBack?: () => void;
   onNotify: (msg: string) => void;
   onScannedInvite?: (payload: { type: 'user' | 'group'; value: string }) => void;
+  onOpenSubscriptions?: () => void;
+  onOpenStore?: () => void;
+  onOpenBusiness?: () => void;
+  onOpenInsights?: () => void;
 }
 
 export const ProfileScreen: React.FC<ProfileScreenProps> = ({
@@ -48,6 +58,10 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   onBack,
   onNotify,
   onScannedInvite,
+  onOpenSubscriptions,
+  onOpenStore,
+  onOpenBusiness,
+  onOpenInsights,
 }) => {
   const [displayName, setDisplayName] = useState(me.displayName);
   const [username, setUsername] = useState(me.username || '');
@@ -102,31 +116,36 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     setError(null);
     try {
       const isVid = isVideoFile(file);
-      if (isVid && file.size > 11.5 * 1024 * 1024) {
-        setError('Profile video must be under 11.5 MB.');
+      if (isVid && file.size > 30 * 1024 * 1024) {
+        setError('Profile video must be under 30 MB.');
         return;
       }
       const mediaId = createLocalMediaId();
-      const payload = isVid
-        ? await fileToDataUrl(file)
-        : await compressImageFile(file, 960, 0.86);
-
-      const localBlob = isVid ? file : dataUrlToBlob(payload);
-      const localMime = isVid
-        ? file.type || 'video/mp4'
-        : localBlob.type || 'image/jpeg';
-      await saveDeviceMedia(mediaId, localBlob, localMime, file.name || 'profile-media');
+      const localBlob = isVid
+        ? file
+        : dataUrlToBlob(await compressImageFile(file, 960, 0.86));
+      const localMime = (
+        isVid ? file.type || 'video/mp4' : localBlob.type || 'image/jpeg'
+      )
+        .split(';')[0]
+        .trim();
+      const uploadName =
+        file.name || (isVid ? 'profile-video.mp4' : 'profile-photo.jpg');
+      await saveDeviceMedia(mediaId, localBlob, localMime, uploadName);
 
       try {
-        const uploaded = await api.uploadDataUrl(payload, file.name);
+        const uploaded = await api.uploadProfileMedia(
+          localBlob,
+          uploadName,
+          localMime
+        );
         registerRemoteLocalMediaAlias(uploaded.url, mediaId, isVid, undefined, true);
-        const updated = await api.updateMe({ avatarUrl: uploaded.url });
-        onUpdated(updated);
+        onUpdated(uploaded.user);
         setShowAdjuster(true);
         onNotify(
           isVid
-            ? 'Profile video updated — adjust framing below'
-            : 'Profile photo updated — adjust framing below'
+            ? 'Profile video saved to cloud storage'
+            : 'Profile photo saved to cloud storage'
         );
       } catch (uploadErr) {
         if (!navigator.onLine) {
@@ -143,6 +162,22 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     } finally {
       setUploading(false);
       e.target.value = '';
+    }
+  };
+
+  const handleRemovePhoto = async () => {
+    if (!me.avatarUrl || uploading) return;
+    setUploading(true);
+    setError(null);
+    try {
+      const updated = await api.updateMe({ avatarUrl: null });
+      onUpdated(updated);
+      setShowAdjuster(false);
+      onNotify('Profile media removed from cloud storage');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove profile media');
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -203,8 +238,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   };
 
   return (
-    <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-transparent text-white overflow-hidden">
-      <FadeHeaderScrim height={84} />
+    <div className="anim-screen-enter relative z-10 flex flex-col h-full bg-[#0c0d0c] text-white overflow-hidden">
       <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 pt-4 pb-3">
         <div className="flex items-center gap-3">
           {onBack && (
@@ -212,27 +246,39 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
               type="button"
               onClick={onBack}
               aria-label="Back"
-              className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center"
+              className="w-10 h-10 rounded-full bg-white/[0.1] backdrop-blur-md border border-white/[0.14] hover:bg-white/[0.16] flex items-center justify-center transition-colors"
             >
               <ArrowLeft className="w-4.5 h-4.5" />
             </button>
           )}
-          <h1 className="text-[20px] font-semibold tracking-tight drop-shadow-[0_2px_8px_rgba(0,0,0,0.45)]">
+          <h1 className="text-[19px] font-semibold tracking-tight drop-shadow-[0_2px_8px_rgba(0,0,0,0.45)]">
             Profile
           </h1>
         </div>
         <button
           type="button"
           onClick={handleShare}
-          className="h-9 px-3.5 rounded-full liquid-glass-btn text-[12.5px] font-medium flex items-center gap-1.5"
+          className="h-9.5 px-3.5 rounded-full bg-white/[0.1] backdrop-blur-md border border-white/[0.14] hover:bg-white/[0.16] text-[12.5px] font-medium flex items-center gap-1.5 transition-colors"
         >
           <Share2 className="w-3.5 h-3.5 text-[#25d366]" />
           Share
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 pt-20 pb-28 no-scrollbar">
-        <div className="flex flex-col items-center mb-5">
+      <div className="flex-1 overflow-y-auto pb-28 md:pb-12 no-scrollbar">
+        {(() => {
+          const effectItem = getStoreItemById(me.equippedEffectId);
+          const effectType = effectItem?.previewConfig?.effectType as string | undefined;
+          const heroBackdropClass =
+            effectType === 'stardust'
+              ? 'bg-[radial-gradient(ellipse_at_top,rgba(245,158,11,0.34),rgba(168,85,247,0.22)_48%,#0c0d0c_85%)]'
+              : effectType === 'aurora'
+              ? 'bg-[radial-gradient(ellipse_at_top,rgba(37,211,102,0.32),rgba(20,184,166,0.2)_48%,#0c0d0c_85%)]'
+              : effectType === 'ember'
+              ? 'bg-[radial-gradient(ellipse_at_top,rgba(249,115,22,0.34),rgba(244,63,94,0.22)_48%,#0c0d0c_85%)]'
+              : 'bg-[radial-gradient(ellipse_at_top,rgba(196,138,94,0.34),rgba(55,41,34,0.26)_48%,#0c0d0c_85%)]';
+          return (
+        <div className={`flex flex-col items-center pt-16 pb-6 px-4 mb-2 ${heroBackdropClass}`}>
           <div className="relative">
             <button
               type="button"
@@ -246,7 +292,10 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 size="xl"
                 isOnline
                 frame={frame}
-                className="ring-2 ring-white/[0.14]"
+                frameId={me.equippedFrameId}
+                effectId={me.equippedEffectId}
+                badgeId={me.equippedBadgeId}
+                className="ring-2 ring-white/[0.18] shadow-[0_18px_40px_rgba(0,0,0,0.48)]"
               />
             </button>
             <button
@@ -271,20 +320,57 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             />
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowAdjuster((v) => !v)}
-            className="mt-3 h-8 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-[12px] font-medium text-zinc-200 inline-flex items-center gap-1.5 transition-colors"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[#25d366]" />
-            {showAdjuster ? 'Hide framing controls' : 'Adjust photo / video framing'}
-          </button>
+          <div className="mt-3 flex items-center gap-2 flex-wrap justify-center">
+            <button
+              type="button"
+              onClick={() => setShowAdjuster((v) => !v)}
+              className="h-8 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-[12px] font-medium text-zinc-200 inline-flex items-center gap-1.5 transition-colors"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[#25d366]" />
+              {showAdjuster ? 'Hide framing controls' : 'Adjust photo / video framing'}
+            </button>
+            {me.avatarUrl && (
+              <button
+                type="button"
+                onClick={handleRemovePhoto}
+                disabled={uploading}
+                className="h-8 px-3 rounded-full bg-rose-500/12 hover:bg-rose-500/20 border border-rose-500/25 text-[12px] font-medium text-rose-300 inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Remove
+              </button>
+            )}
+          </div>
 
           <p className="mt-1.5 text-[11px] text-zinc-500">
-            Supports photos or looping videos (up to 11.5 MB)
+            Saved in cloud storage for everyone (photos or looping videos up to 30 MB)
           </p>
 
-          <h2 className="mt-3 text-[18px] font-semibold">{me.displayName}</h2>
+          <div className="mt-3 flex items-center gap-1.5 flex-wrap justify-center">
+            <h2 className="text-[18px] font-semibold">{me.displayName}</h2>
+            {(me.businessVerified || me.equippedBadgeId === 'badge-verified-creator') && (
+              <BadgeCheck className="w-4.5 h-4.5 text-[#25d366] shrink-0" />
+            )}
+            {me.subscriptionTier === 'pro' && (
+              <span className="text-amber-300 text-[11px] font-semibold uppercase inline-flex items-center gap-1">
+                <Crown className="w-3.5 h-3.5 text-amber-400" /> Pro
+              </span>
+            )}
+            {me.subscriptionTier === 'plus' && (
+              <span className="text-[#4ade80] text-[11px] font-semibold uppercase">
+                Plus
+              </span>
+            )}
+            {me.businessVerified ? (
+              <span className="text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1">
+                <BadgeCheck className="w-3.5 h-3.5 text-[#25d366]" /> Verified Business
+              </span>
+            ) : me.equippedBadgeId === 'badge-verified-creator' ? (
+              <span className="text-emerald-300 text-[11px] font-semibold inline-flex items-center gap-1">
+                <BadgeCheck className="w-3.5 h-3.5 text-[#25d366]" /> Verified Creator
+              </span>
+            ) : null}
+          </div>
           <button
             type="button"
             onClick={handleCopyHandle}
@@ -306,8 +392,56 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             <QrCode className="w-3.5 h-3.5" />
             My QR code & scan
           </button>
-        </div>
 
+          {(onOpenSubscriptions || onOpenStore || onOpenBusiness || onOpenInsights) && (
+            <div className="mt-3.5 flex flex-wrap items-center justify-center gap-2">
+              {onOpenSubscriptions && (
+                <button
+                  type="button"
+                  onClick={onOpenSubscriptions}
+                  className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[11.5px] font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Crown className="w-3.5 h-3.5 text-amber-400" />
+                  {me.subscriptionTier === 'free' ? 'Upgrade' : 'Subscription'}
+                </button>
+              )}
+              {onOpenStore && (
+                <button
+                  type="button"
+                  onClick={onOpenStore}
+                  className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[11.5px] font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <ShoppingBag className="w-3.5 h-3.5 text-[#25d366]" />
+                  Store
+                </button>
+              )}
+              {onOpenBusiness && (
+                <button
+                  type="button"
+                  onClick={onOpenBusiness}
+                  className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[11.5px] font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Briefcase className="w-3.5 h-3.5 text-sky-400" />
+                  Business
+                </button>
+              )}
+              {onOpenInsights && (
+                <button
+                  type="button"
+                  onClick={onOpenInsights}
+                  className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-[11.5px] font-medium text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <BarChart3 className="w-3.5 h-3.5 text-purple-400" />
+                  Insights
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+          );
+        })()}
+
+        <div className="px-4 max-w-2xl mx-auto w-full">
         {/* Interactive Profile Photo / Video Framing Adjuster */}
         {showAdjuster && (
           <div className="mb-5 rounded-[26px] bg-[#181918] border border-white/[0.08] p-4 space-y-3.5">
@@ -500,6 +634,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             {saving ? 'Saving…' : 'Save changes'}
           </button>
         </form>
+        </div>
       </div>
 
       {showQr && (

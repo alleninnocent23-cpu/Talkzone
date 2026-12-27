@@ -16,9 +16,9 @@ import {
   MonitorUp,
   MonitorOff,
   Globe,
-  Aperture,
   Sparkles,
   Hand,
+  Leaf,
 } from 'lucide-react';
 import { Avatar } from './Avatar';
 import { api } from '../lib/api';
@@ -60,6 +60,16 @@ interface RemotePeerMedia {
   relayFrameUrl?: string | null;
 }
 
+const DATA_SAVER_STORAGE_KEY = 'vc_call_data_saver';
+
+function loadSavedDataSaver(): boolean {
+  try {
+    return localStorage.getItem(DATA_SAVER_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
@@ -68,11 +78,14 @@ const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun4.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:global.stun.twilio.com:3478' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
+  { urls: 'stun:stun.nextcloud.com:443' },
 ];
 
 const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   iceServers: FALLBACK_ICE_SERVERS,
-  iceCandidatePoolSize: 6,
+  iceCandidatePoolSize: 10,
+  iceTransportPolicy: 'all',
   bundlePolicy: 'max-bundle',
   rtcpMuxPolicy: 'require',
 };
@@ -92,7 +105,8 @@ async function getGlobalRtcConfig(): Promise<RTCConfiguration> {
     if (res && Array.isArray(res.iceServers) && res.iceServers.length > 0) {
       const cfg: RTCConfiguration = {
         iceServers: res.iceServers,
-        iceCandidatePoolSize: 8,
+        iceCandidatePoolSize: 10,
+        iceTransportPolicy: 'all',
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require',
       };
@@ -105,7 +119,7 @@ async function getGlobalRtcConfig(): Promise<RTCConfiguration> {
   return DEFAULT_RTC_CONFIG;
 }
 
-function optimizeSdpForDistance(sdp?: string): string | undefined {
+function optimizeSdpForDistance(sdp?: string, dataSaver = false): string | undefined {
   if (!sdp) return sdp;
   const lines = sdp.split('\r\n');
   let opusPayload: string | null = null;
@@ -117,15 +131,28 @@ function optimizeSdpForDistance(sdp?: string): string | undefined {
     }
   }
   if (!opusPayload) return sdp;
+  const targetAudioBps = dataSaver ? 18000 : 28000;
+  const setParam = (line: string, key: string, value: string): string => {
+    const re = new RegExp(`(^|[;\\s])${key}=[^;\\s]+`, 'i');
+    if (re.test(line)) {
+      return line.replace(re, `$1${key}=${value}`);
+    }
+    return `${line};${key}=${value}`;
+  };
   const fmtpPrefix = `a=fmtp:${opusPayload} `;
   let updatedFmtp = false;
   const nextLines = lines.map((line) => {
     if (line.startsWith(fmtpPrefix)) {
       updatedFmtp = true;
       let next = line;
-      if (!next.includes('useinbandfec=1')) next += ';useinbandfec=1';
-      if (!next.includes('maxaveragebitrate=')) next += ';maxaveragebitrate=64000';
-      if (!next.includes('minptime=')) next += ';minptime=10';
+      next = setParam(next, 'minptime', '10');
+      next = setParam(next, 'useinbandfec', '1');
+      next = setParam(next, 'usedtx', '1');
+      next = setParam(next, 'stereo', '0');
+      next = setParam(next, 'sprop-stereo', '0');
+      next = setParam(next, 'cbr', '0');
+      next = setParam(next, 'maxplaybackrate', '48000');
+      next = setParam(next, 'maxaveragebitrate', String(targetAudioBps));
       return next;
     }
     return line;
@@ -136,11 +163,46 @@ function optimizeSdpForDistance(sdp?: string): string | undefined {
       nextLines.splice(
         idx + 1,
         0,
-        `a=fmtp:${opusPayload} minptime=10;useinbandfec=1;maxaveragebitrate=64000`
+        `a=fmtp:${opusPayload} minptime=10;useinbandfec=1;usedtx=1;stereo=0;sprop-stereo=0;cbr=0;maxplaybackrate=48000;maxaveragebitrate=${targetAudioBps}`
       );
     }
   }
   return nextLines.join('\r\n');
+}
+
+function preferEfficientVideoCodecs(pc: RTCPeerConnection, dataSaver = false): void {
+  if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') {
+    return;
+  }
+  try {
+    const caps = RTCRtpSender.getCapabilities('video');
+    if (!caps?.codecs?.length) return;
+    const rank = (mime: string): number => {
+      const m = mime.toLowerCase();
+      if (dataSaver) {
+        if (m === 'video/av1') return 0;
+        if (m === 'video/vp9') return 1;
+        if (m === 'video/h264') return 2;
+        if (m === 'video/vp8') return 3;
+      } else {
+        if (m === 'video/vp9') return 0;
+        if (m === 'video/h264') return 1;
+        if (m === 'video/av1') return 2;
+        if (m === 'video/vp8') return 3;
+      }
+      if (m.includes('rtx') || m.includes('red') || m.includes('ulpfec')) return 10;
+      return 5;
+    };
+    const sorted = [...caps.codecs].sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+    for (const t of pc.getTransceivers()) {
+      const kind = t.sender?.track?.kind || t.receiver?.track?.kind;
+      if (kind === 'video' && typeof t.setCodecPreferences === 'function') {
+        t.setCodecPreferences(sorted);
+      }
+    }
+  } catch {
+    // Browser doesn't support codec reordering — continue safely with defaults
+  }
 }
 
 function floatToInt16Base64(float32: Float32Array): string {
@@ -174,11 +236,19 @@ function base64ToFloat32(b64: string): Float32Array {
 
 async function tuneMediaSenders(
   pc: RTCPeerConnection,
-  opts?: { maxBitrate?: number; maxFramerate?: number; scaleResolutionDownBy?: number }
+  opts?: {
+    maxBitrate?: number;
+    maxFramerate?: number;
+    scaleResolutionDownBy?: number;
+    audioBitrate?: number;
+    playoutDelaySec?: number;
+  }
 ): Promise<void> {
-  const maxBitrate = opts?.maxBitrate ?? 3_500_000;
-  const maxFramerate = opts?.maxFramerate ?? 120;
+  const maxBitrate = opts?.maxBitrate ?? 900_000;
+  const maxFramerate = opts?.maxFramerate ?? 30;
   const scaleResolutionDownBy = opts?.scaleResolutionDownBy ?? 1;
+  const audioBitrate = opts?.audioBitrate ?? 28_000;
+  const playoutDelaySec = opts?.playoutDelaySec ?? 0.06;
 
   for (const sender of pc.getSenders()) {
     if (!sender.track || !sender.getParameters || !sender.setParameters) continue;
@@ -187,15 +257,23 @@ async function tuneMediaSenders(
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
+      const enc = params.encodings[0] as RTCRtpEncodingParameters & {
+        priority?: RTCPriorityType;
+        networkPriority?: RTCPriorityType;
+      };
       if (sender.track.kind === 'video') {
-        params.encodings[0].maxBitrate = maxBitrate;
-        params.encodings[0].maxFramerate = maxFramerate;
+        enc.maxBitrate = maxBitrate;
+        enc.maxFramerate = maxFramerate;
         if (scaleResolutionDownBy >= 1) {
-          params.encodings[0].scaleResolutionDownBy = scaleResolutionDownBy;
+          enc.scaleResolutionDownBy = scaleResolutionDownBy;
         }
+        enc.priority = 'medium';
+        enc.networkPriority = 'low';
         params.degradationPreference = 'maintain-framerate';
       } else if (sender.track.kind === 'audio') {
-        params.encodings[0].maxBitrate = 64_000;
+        enc.maxBitrate = audioBitrate;
+        enc.priority = 'high';
+        enc.networkPriority = 'high';
       }
       await sender.setParameters(params);
     } catch {
@@ -205,9 +283,15 @@ async function tuneMediaSenders(
 
   for (const receiver of pc.getReceivers()) {
     try {
-      const r = receiver as RTCRtpReceiver & { playoutDelayHint?: number };
+      const r = receiver as RTCRtpReceiver & {
+        playoutDelayHint?: number;
+        jitterBufferTarget?: number;
+      };
       if ('playoutDelayHint' in r) {
-        r.playoutDelayHint = 0.04;
+        r.playoutDelayHint = playoutDelaySec;
+      }
+      if ('jitterBufferTarget' in r && receiver.track?.kind === 'audio') {
+        r.jitterBufferTarget = Math.round(playoutDelaySec * 1000);
       }
     } catch {
       // ignore
@@ -336,10 +420,10 @@ const RemoteStreamView: React.FC<{
         onSelect ? 'cursor-pointer' : ''
       } ${
         handRaised
-          ? 'bg-gradient-to-b from-amber-950/60 via-[#151713] to-[#0a0f0c] border border-amber-400/80 ring-2 ring-amber-400/60 shadow-[0_0_24px_rgba(251,191,36,0.3)]'
+          ? 'bg-[#1a180d] border border-amber-400 ring-2 ring-amber-400/70'
           : isSpeaking || isSpotlight
-          ? 'bg-gradient-to-b from-emerald-950/75 via-[#111915] to-[#0a0f0c] border border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_26px_rgba(37,211,102,0.45)]'
-          : 'bg-gradient-to-b from-[#171b18] to-[#0d110e] border border-white/[0.1]'
+          ? 'bg-[#0f1712] border border-[#25d366] ring-2 ring-[#25d366]/80'
+          : 'bg-[#131614] border border-white/[0.1]'
       }`}
       style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
     >
@@ -375,9 +459,9 @@ const RemoteStreamView: React.FC<{
       ) : (
         <div className="flex flex-col items-center justify-center p-4 gap-2.5">
           <div
-            className={`rounded-full transition-shadow duration-150 ${
+            className={`rounded-full transition-[border-color] duration-150 ${
               isSpeaking
-                ? 'ring-2 ring-[#25d366] shadow-[0_0_24px_rgba(37,211,102,0.55)]'
+                ? 'ring-2 ring-[#25d366]'
                 : 'ring-1 ring-white/15'
             }`}
           >
@@ -423,12 +507,20 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   const [remoteMediaStream, setRemoteMediaStream] = useState<MediaStream | null>(null);
   const [relayRemoteFrame, setRelayRemoteFrame] = useState<string | null>(null);
   const [relayMode, setRelayMode] = useState(false);
-  const [networkBadge, setNetworkBadge] = useState<string>(call.isVideo ? '120fps' : 'HD Voice');
+  const [dataSaver, setDataSaver] = useState<boolean>(() => loadSavedDataSaver());
+  const dataSaverRef = useRef(dataSaver);
+  dataSaverRef.current = dataSaver;
+  const prevPacketStatsRef = useRef<Map<RTCPeerConnection, { lost: number; sent: number }>>(new Map());
+  const [networkBadge, setNetworkBadge] = useState<string>(() =>
+    loadSavedDataSaver()
+      ? 'Data Saver'
+      : call.isVideo
+      ? 'Smooth'
+      : 'HD Voice'
+  );
   const [elapsed, setElapsed] = useState(0);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [remotePeers, setRemotePeers] = useState<RemotePeerMedia[]>([]);
-  const [bgBlurOn, setBgBlurOn] = useState(false);
-  const [beautyLightOn, setBeautyLightOn] = useState(false);
   const [handRaised, setHandRaised] = useState(false);
   const [raisedHands, setRaisedHands] = useState<Map<number, string>>(() => new Map());
   const [handNotice, setHandNotice] = useState<string | null>(null);
@@ -442,16 +534,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
 
   const rawCameraStreamRef = useRef<MediaStream | null>(null);
-  const processedStreamRef = useRef<MediaStream | null>(null);
-  const effectVideoRef = useRef<HTMLVideoElement | null>(null);
-  const effectCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const blurWorkCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const fgWorkCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const effectRafRef = useRef<number | null>(null);
-  const bgBlurRef = useRef(false);
-  bgBlurRef.current = bgBlurOn;
-  const beautyLightRef = useRef(false);
-  beautyLightRef.current = beautyLightOn;
+  const switchingCamRef = useRef(false);
+  const activeVideoDeviceIdRef = useRef<string | null>(null);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const groupPcsRef = useRef<Map<number, RTCPeerConnection>>(new Map());
@@ -567,7 +651,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       wsSend({ type: 'call:relay:ready', toUserId: call.peerUserId });
     }
 
-    // Audio PCM streaming over wss:// port 443
+    // Audio PCM streaming over wss:// port 443 (16 kHz wideband + silence gate cuts data ~60%)
     const stream = localStreamRef.current;
     if (stream && stream.getAudioTracks().length > 0) {
       try {
@@ -575,7 +659,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           window.AudioContext ||
           (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (Ctx) {
-          const ctx = new Ctx({ sampleRate: 24000 });
+          const ctx = new Ctx({ sampleRate: 16000 });
           relayAudioCtxRef.current = ctx;
           const audioOnly = new MediaStream(stream.getAudioTracks());
           const source = ctx.createMediaStreamSource(audioOnly);
@@ -583,10 +667,23 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           relaySourceRef.current = source;
           relayProcessorRef.current = processor;
 
+          let silentFrames = 0;
           processor.onaudioprocess = (ev) => {
             if (!relayActiveRef.current || mutedRef.current) return;
-            if ((wsBufferedAmount?.() ?? 0) > 120_000) return;
+            if ((wsBufferedAmount?.() ?? 0) > 100_000) return;
             const input = ev.inputBuffer.getChannelData(0);
+            // Simple RMS silence gate (DTX) — skip near-silent frames to save mobile data
+            let sumSq = 0;
+            for (let i = 0; i < input.length; i += 4) {
+              sumSq += input[i] * input[i];
+            }
+            const rms = Math.sqrt(sumSq / Math.max(1, input.length / 4));
+            if (rms < 0.004) {
+              silentFrames += 1;
+              if (silentFrames > 3) return;
+            } else {
+              silentFrames = 0;
+            }
             const pcm = floatToInt16Base64(input);
             if (call.isGroup && call.conversationId) {
               wsSend({
@@ -637,16 +734,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         }
         if (hiddenVid.readyState < 2 || hiddenVid.videoWidth === 0) return;
 
-        // Pace smoothly at ~20-30fps on relay depending on socket queue
+        // Low-data smooth pacing (~10-16fps on relay depending on socket queue & saver mode)
         const buffered = wsBufferedAmount?.() ?? 0;
-        const minInterval = buffered > 70_000 ? 90 : 38;
-        if (nowMs - lastSentAt < minInterval || buffered > 180_000) return;
+        const saver = dataSaverRef.current;
+        const minInterval = buffered > 60_000 || saver ? 110 : 62;
+        if (nowMs - lastSentAt < minInterval || buffered > 140_000) return;
         lastSentAt = nowMs;
 
         const canvas = relayCanvasRef.current!;
-        const targetW = buffered > 60_000 ? 320 : 440;
+        const targetW = buffered > 60_000 || saver ? 280 : 360;
         const ratio = hiddenVid.videoHeight / Math.max(1, hiddenVid.videoWidth);
-        const targetH = Math.max(180, Math.round(targetW * ratio));
+        const targetH = Math.max(158, Math.round(targetW * ratio));
         if (canvas.width !== targetW || canvas.height !== targetH) {
           canvas.width = targetW;
           canvas.height = targetH;
@@ -654,7 +752,16 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         ctx.drawImage(hiddenVid, 0, 0, targetW, targetH);
-        const frame = canvas.toDataURL('image/jpeg', buffered > 60_000 ? 0.56 : 0.7);
+        const q = buffered > 60_000 || saver ? 0.48 : 0.58;
+        let frame = '';
+        try {
+          frame = canvas.toDataURL('image/webp', q);
+          if (!frame.startsWith('data:image/webp')) {
+            frame = canvas.toDataURL('image/jpeg', q);
+          }
+        } catch {
+          frame = canvas.toDataURL('image/jpeg', q);
+        }
         if (call.isGroup && call.conversationId) {
           wsSend({
             type: 'call:relay:video',
@@ -713,26 +820,36 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
       return navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
     }
 
-    const ladders: MediaTrackConstraints[] = [
-      {
-        facingMode,
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 120, min: 30, max: 120 },
-      },
-      {
-        facingMode,
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-        frameRate: { ideal: 60, min: 24, max: 60 },
-      },
-      {
-        facingMode,
-        width: { ideal: 640 },
-        height: { ideal: 480 },
-        frameRate: { ideal: 30, max: 60 },
-      },
-    ];
+    const saver = dataSaverRef.current;
+    const ladders: MediaTrackConstraints[] = saver
+      ? [
+          {
+            facingMode,
+            width: { ideal: 480 },
+            height: { ideal: 360 },
+            frameRate: { ideal: 24, max: 24 },
+          },
+          {
+            facingMode,
+            width: { ideal: 320 },
+            height: { ideal: 240 },
+            frameRate: { ideal: 20, max: 24 },
+          },
+        ]
+      : [
+          {
+            facingMode,
+            width: { ideal: 960 },
+            height: { ideal: 540 },
+            frameRate: { ideal: 30, min: 20, max: 30 },
+          },
+          {
+            facingMode,
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 30, max: 30 },
+          },
+        ];
 
     let lastErr: unknown;
     for (const vConstraints of ladders) {
@@ -797,24 +914,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     }
   };
 
-  const stopCameraEffectsPipeline = () => {
-    if (effectRafRef.current !== null) {
-      cancelAnimationFrame(effectRafRef.current);
-      effectRafRef.current = null;
-    }
-    if (effectVideoRef.current) {
-      effectVideoRef.current.srcObject = null;
-    }
-    if (processedStreamRef.current) {
-      // Only stop generated canvas video tracks; never stop shared hardware mic audio tracks
-      processedStreamRef.current.getVideoTracks().forEach((t) => t.stop());
-      processedStreamRef.current = null;
-    }
-  };
-
   const cleanup = () => {
     stopRelayTransport();
-    stopCameraEffectsPipeline();
     relayPlayCtxRef.current?.close().catch(() => {});
     relayPlayCtxRef.current = null;
     relayPlayCursorRef.current.clear();
@@ -827,13 +928,12 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     localStreamRef.current = null;
     remoteStreamRef.current = null;
     setScreenSharing(false);
-    setBgBlurOn(false);
-    setBeautyLightOn(false);
     setLocalMediaStream(null);
     setRemoteMediaStream(null);
     setRelayRemoteFrame(null);
     pendingIceRef.current = [];
     pendingGroupIceRef.current.clear();
+    prevPacketStatsRef.current.clear();
     if (pcRef.current) {
       pcRef.current.close();
       pcRef.current = null;
@@ -850,7 +950,58 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     return () => clearInterval(t);
   }, [status]);
 
-  // Adaptive network distance monitor (auto-scales bitrate & framerate across continents via getStats)
+  // Toggle low-data mode live during an active call
+  const toggleDataSaver = async () => {
+    const next = !dataSaverRef.current;
+    setDataSaver(next);
+    try {
+      localStorage.setItem(DATA_SAVER_STORAGE_KEY, next ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    const stream = rawCameraStreamRef.current;
+    if (stream && call.isVideo) {
+      for (const track of stream.getVideoTracks()) {
+        try {
+          await track.applyConstraints(
+            next
+              ? { width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 24 } }
+              : { width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 30, max: 30 } }
+          );
+        } catch {
+          // device may ignore dynamic constraint changes
+        }
+      }
+    }
+    const pcs = call.isGroup
+      ? Array.from(groupPcsRef.current.values())
+      : pcRef.current
+      ? [pcRef.current]
+      : [];
+    for (const pc of pcs) {
+      await tuneMediaSenders(
+        pc,
+        next
+          ? {
+              maxBitrate: 280_000,
+              maxFramerate: 24,
+              scaleResolutionDownBy: 1.5,
+              audioBitrate: 18_000,
+              playoutDelaySec: 0.08,
+            }
+          : {
+              maxBitrate: 900_000,
+              maxFramerate: 30,
+              scaleResolutionDownBy: 1,
+              audioBitrate: 28_000,
+              playoutDelaySec: 0.06,
+            }
+      );
+    }
+    setNetworkBadge(next ? 'Data Saver' : call.isVideo ? 'Smooth' : 'HD Voice');
+  };
+
+  // Adaptive network quality monitor (delta packet-loss, RTT & jitter buffer tuning across continents)
   useEffect(() => {
     if (status !== 'connected' || relayActiveRef.current) return;
     const timer = window.setInterval(async () => {
@@ -864,46 +1015,78 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         try {
           const stats = await pc.getStats();
           let rttMs = 0;
-          let lost = 0;
+          let totalLost = 0;
+          let totalSent = 0;
+          let availOutBps = 0;
           stats.forEach((report) => {
-            if (
-              report.type === 'candidate-pair' &&
-              report.state === 'succeeded' &&
-              typeof report.currentRoundTripTime === 'number'
-            ) {
-              rttMs = Math.round(report.currentRoundTripTime * 1000);
+            if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+              if (typeof report.currentRoundTripTime === 'number') {
+                rttMs = Math.round(report.currentRoundTripTime * 1000);
+              }
+              if (typeof report.availableOutgoingBitrate === 'number') {
+                availOutBps = report.availableOutgoingBitrate;
+              }
             } else if (
               report.type === 'remote-inbound-rtp' &&
               typeof report.packetsLost === 'number'
             ) {
-              lost += Math.max(0, report.packetsLost);
+              totalLost += Math.max(0, report.packetsLost);
+            } else if (
+              report.type === 'outbound-rtp' &&
+              typeof report.packetsSent === 'number'
+            ) {
+              totalSent += Math.max(0, report.packetsSent);
             }
           });
-          if (rttMs > 240 || lost > 30) {
+
+          const prev = prevPacketStatsRef.current.get(pc) || { lost: totalLost, sent: totalSent };
+          const dLost = Math.max(0, totalLost - prev.lost);
+          const dSent = Math.max(0, totalSent - prev.sent);
+          prevPacketStatsRef.current.set(pc, { lost: totalLost, sent: totalSent });
+          const lossPct = dSent + dLost >= 10 ? (dLost / (dSent + dLost)) * 100 : 0;
+
+          if (dataSaverRef.current) {
+            const saverVideoBps = rttMs > 280 || lossPct >= 5 ? 180_000 : 280_000;
+            const saverAudioBps = rttMs > 280 || lossPct >= 5 ? 16_000 : 18_000;
             await tuneMediaSenders(pc, {
-              maxBitrate: 950_000,
-              maxFramerate: 60,
-              scaleResolutionDownBy: 1.5,
+              maxBitrate: saverVideoBps,
+              maxFramerate: rttMs > 280 || lossPct >= 5 ? 18 : 24,
+              scaleResolutionDownBy: rttMs > 280 || lossPct >= 5 ? 2 : 1.5,
+              audioBitrate: saverAudioBps,
+              playoutDelaySec: lossPct >= 3 || rttMs > 220 ? 0.12 : 0.08,
             });
-            setNetworkBadge(rttMs > 0 ? `60fps · ${rttMs}ms` : '60fps · Global');
-          } else if (rttMs > 110) {
+            setNetworkBadge(rttMs > 0 ? `Saver · ${rttMs}ms` : 'Data Saver');
+          } else if (rttMs > 260 || lossPct >= 5 || (availOutBps > 0 && availOutBps < 320_000)) {
             await tuneMediaSenders(pc, {
-              maxBitrate: 1_900_000,
-              maxFramerate: 90,
-              scaleResolutionDownBy: 1,
+              maxBitrate: 220_000,
+              maxFramerate: 18,
+              scaleResolutionDownBy: 2,
+              audioBitrate: 16_000,
+              playoutDelaySec: 0.14,
             });
-            setNetworkBadge(rttMs > 0 ? `90fps · ${rttMs}ms` : '90fps');
+            setNetworkBadge(rttMs > 0 ? `Low Data · ${rttMs}ms` : 'Low Data');
+          } else if (rttMs > 120 || lossPct >= 2 || (availOutBps > 0 && availOutBps < 750_000)) {
+            await tuneMediaSenders(pc, {
+              maxBitrate: 480_000,
+              maxFramerate: 24,
+              scaleResolutionDownBy: 1.25,
+              audioBitrate: 24_000,
+              playoutDelaySec: 0.09,
+            });
+            setNetworkBadge(rttMs > 0 ? `Balanced · ${rttMs}ms` : 'Balanced');
           } else {
             await tuneMediaSenders(pc, {
-              maxBitrate: 3_500_000,
-              maxFramerate: 120,
+              maxBitrate: 900_000,
+              maxFramerate: 30,
               scaleResolutionDownBy: 1,
+              audioBitrate: 28_000,
+              playoutDelaySec: 0.06,
             });
             setNetworkBadge(
               call.isVideo
                 ? rttMs > 0
-                  ? `120fps · ${rttMs}ms`
-                  : '120fps HD'
+                  ? `Smooth · ${rttMs}ms`
+                  : 'Smooth'
                 : rttMs > 0
                 ? `HD Voice · ${rttMs}ms`
                 : 'HD Voice'
@@ -914,9 +1097,36 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           // ignore stats read error
         }
       }
-    }, 2000);
+    }, 1500);
     return () => clearInterval(timer);
   }, [status, call.isGroup, call.isVideo, relayMode]);
+
+  // Automatic seamless ICE recovery when switching Wi-Fi / mobile data or reconnecting
+  useEffect(() => {
+    if (status === 'ringing') return;
+    const triggerRecovery = () => {
+      const pc = pcRef.current;
+      if (!pc || pc.signalingState === 'closed' || relayActiveRef.current) return;
+      if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+        try {
+          pc.restartIce();
+          if (call.direction === 'outgoing') {
+            void sendOfferOverPeer(pc, true);
+          }
+        } catch {
+          // fallback handled by state listener
+        }
+      }
+    };
+    window.addEventListener('online', triggerRecovery);
+    const navConn = (navigator as Navigator & { connection?: EventTarget }).connection;
+    navConn?.addEventListener?.('change', triggerRecovery);
+    return () => {
+      window.removeEventListener('online', triggerRecovery);
+      navConn?.removeEventListener?.('change', triggerRecovery);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, call.direction]);
 
   // Keep remote & local streams attached whenever elements mount, unminimize, or switch view
   useEffect(() => {
@@ -938,7 +1148,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         offerToReceiveVideo: call.isVideo,
         ...(iceRestart ? { iceRestart: true } : {}),
       });
-      const tunedSdp = optimizeSdpForDistance(offer.sdp);
+      preferEfficientVideoCodecs(pc, dataSaverRef.current);
+      const tunedSdp = optimizeSdpForDistance(offer.sdp, dataSaverRef.current);
       const nextOffer: RTCSessionDescriptionInit = tunedSdp
         ? { type: offer.type, sdp: tunedSdp }
         : offer;
@@ -1042,7 +1253,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     const stream = await ensureLocalStream(videoEnabled, facingMode);
     if (stream) {
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-      void tuneMediaSenders(pc);
+      preferEfficientVideoCodecs(pc, dataSaverRef.current);
+      void tuneMediaSenders(
+        pc,
+        dataSaverRef.current
+          ? {
+              maxBitrate: 280_000,
+              maxFramerate: 24,
+              scaleResolutionDownBy: 1.5,
+              audioBitrate: 18_000,
+              playoutDelaySec: 0.08,
+            }
+          : undefined
+      );
     }
 
     return pc;
@@ -1063,7 +1286,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         offerToReceiveAudio: true,
         offerToReceiveVideo: call.isVideo,
       });
-      const tunedSdp = optimizeSdpForDistance(answer.sdp);
+      preferEfficientVideoCodecs(pc, dataSaverRef.current);
+      const tunedSdp = optimizeSdpForDistance(answer.sdp, dataSaverRef.current);
       const nextAnswer: RTCSessionDescriptionInit = tunedSdp
         ? { type: answer.type, sdp: tunedSdp }
         : answer;
@@ -1151,7 +1375,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     const stream = await ensureLocalStream(call.isVideo, facing);
     if (stream) {
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-      void tuneMediaSenders(pc);
+      preferEfficientVideoCodecs(pc, dataSaverRef.current);
+      void tuneMediaSenders(
+        pc,
+        dataSaverRef.current
+          ? {
+              maxBitrate: 280_000,
+              maxFramerate: 24,
+              scaleResolutionDownBy: 1.5,
+              audioBitrate: 18_000,
+              playoutDelaySec: 0.08,
+            }
+          : undefined
+      );
     }
     return pc;
   };
@@ -1511,222 +1747,149 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     }
   };
 
-  const applyCameraEffectsPipeline = async (nextBlur: boolean, nextBeauty: boolean) => {
-    const rawStream = rawCameraStreamRef.current;
-    if (!rawStream || rawStream.getVideoTracks().length === 0) return;
-
-    stopCameraEffectsPipeline();
-
-    if (!nextBlur && !nextBeauty) {
-      localStreamRef.current = rawStream;
-      setLocalMediaStream(rawStream);
-      const rawVideoTrack = rawStream.getVideoTracks()[0] || null;
-      if (rawVideoTrack) rawVideoTrack.enabled = !camOffRef.current;
-      if (!screenStreamRef.current) {
-        await replaceOutboundVideoTrack(rawVideoTrack);
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = rawStream;
-          localVideoRef.current.play().catch(() => {});
+  const openCameraVideoOnly = async (
+    targetFacing: 'user' | 'environment',
+    preferredDeviceId?: string
+  ): Promise<MediaStream | null> => {
+    const saver = dataSaverRef.current;
+    const baseVideo: MediaTrackConstraints = saver
+      ? {
+          width: { ideal: 480 },
+          height: { ideal: 360 },
+          frameRate: { ideal: 24, max: 24 },
         }
-      }
-      return;
+      : {
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30, max: 30 },
+        };
+
+    const attempts: MediaTrackConstraints[] = [];
+    if (preferredDeviceId) {
+      attempts.push({ ...baseVideo, deviceId: { exact: preferredDeviceId } });
     }
+    attempts.push({ ...baseVideo, facingMode: { exact: targetFacing } });
+    attempts.push({ ...baseVideo, facingMode: targetFacing });
+    attempts.push(
+      preferredDeviceId
+        ? { deviceId: { exact: preferredDeviceId } }
+        : { facingMode: { exact: targetFacing } }
+    );
+    attempts.push({ facingMode: targetFacing });
 
-    if (!effectVideoRef.current) {
-      const v = document.createElement('video');
-      v.muted = true;
-      v.playsInline = true;
-      v.autoplay = true;
-      effectVideoRef.current = v;
-    }
-    const srcVideo = effectVideoRef.current;
-    srcVideo.srcObject = rawStream;
-    await srcVideo.play().catch(() => {});
-
-    if (!effectCanvasRef.current) {
-      effectCanvasRef.current = document.createElement('canvas');
-    }
-    if (!blurWorkCanvasRef.current) {
-      blurWorkCanvasRef.current = document.createElement('canvas');
-    }
-    if (!fgWorkCanvasRef.current) {
-      fgWorkCanvasRef.current = document.createElement('canvas');
-    }
-
-    const outCanvas = effectCanvasRef.current;
-    outCanvas.width = 720;
-    outCanvas.height = 960;
-
-    const renderFrame = () => {
-      if (!bgBlurRef.current && !beautyLightRef.current) return;
-      effectRafRef.current = requestAnimationFrame(renderFrame);
-
-      if (srcVideo.readyState < 2 || srcVideo.videoWidth === 0) return;
-      const maxEdge = 720;
-      const scale = Math.min(1, maxEdge / Math.max(srcVideo.videoWidth, srcVideo.videoHeight));
-      const w = Math.max(2, Math.round(srcVideo.videoWidth * scale));
-      const h = Math.max(2, Math.round(srcVideo.videoHeight * scale));
-      if (outCanvas.width !== w || outCanvas.height !== h) {
-        outCanvas.width = w;
-        outCanvas.height = h;
-      }
-
-      const ctx = outCanvas.getContext('2d');
-      if (!ctx) return;
-
-      const blurActive = bgBlurRef.current;
-      const beautyActive = beautyLightRef.current;
-      const beautyFilter = beautyActive
-        ? 'brightness(1.17) contrast(1.06) saturate(1.1)'
-        : 'none';
-
-      if (blurActive) {
-        // Step 1: Softly blurred room layer (downscaled pass + CSS blur for smooth GPU bokeh)
-        const blurCanvas = blurWorkCanvasRef.current!;
-        const bw = Math.max(64, Math.round(w / 6));
-        const bh = Math.max(64, Math.round(h / 6));
-        if (blurCanvas.width !== bw || blurCanvas.height !== bh) {
-          blurCanvas.width = bw;
-          blurCanvas.height = bh;
-        }
-        const bctx = blurCanvas.getContext('2d');
-        if (bctx) {
-          bctx.drawImage(srcVideo, 0, 0, bw, bh);
-        }
-        ctx.save();
-        if ('filter' in ctx) {
-          ctx.filter = beautyActive ? 'blur(9px) brightness(1.05)' : 'blur(10px)';
-        }
-        ctx.imageSmoothingEnabled = true;
-        ctx.drawImage(blurCanvas, 0, 0, w, h);
-        ctx.restore();
-
-        // Step 2: Crisp centered feathered portrait silhouette cutout
-        const fgCanvas = fgWorkCanvasRef.current!;
-        if (fgCanvas.width !== w || fgCanvas.height !== h) {
-          fgCanvas.width = w;
-          fgCanvas.height = h;
-        }
-        const fctx = fgCanvas.getContext('2d');
-        if (fctx) {
-          fctx.clearRect(0, 0, w, h);
-          fctx.save();
-          if ('filter' in fctx) fctx.filter = beautyFilter;
-          fctx.drawImage(srcVideo, 0, 0, w, h);
-          fctx.restore();
-
-          fctx.save();
-          fctx.globalCompositeOperation = 'destination-in';
-          fctx.translate(w * 0.5, h * 0.48);
-          fctx.scale(1, (h * 0.48) / Math.max(1, w * 0.36));
-          const rad = w * 0.42;
-          const grad = fctx.createRadialGradient(0, 0, rad * 0.56, 0, 0, rad);
-          grad.addColorStop(0, 'rgba(0,0,0,1)');
-          grad.addColorStop(0.75, 'rgba(0,0,0,0.88)');
-          grad.addColorStop(1, 'rgba(0,0,0,0)');
-          fctx.fillStyle = grad;
-          fctx.beginPath();
-          fctx.arc(0, 0, rad, 0, Math.PI * 2);
-          fctx.fill();
-          fctx.restore();
-
-          ctx.drawImage(fgCanvas, 0, 0, w, h);
-        }
-      } else {
-        // Low-light & Beauty illumination pass without background blur
-        ctx.save();
-        if ('filter' in ctx) {
-          ctx.filter = beautyFilter;
-        }
-        ctx.drawImage(srcVideo, 0, 0, w, h);
-        ctx.restore();
-      }
-
-      if (beautyActive) {
-        // Subtle warm ring-light radiance lift
-        ctx.save();
-        ctx.globalCompositeOperation = 'screen';
-        ctx.globalAlpha = 0.08;
-        ctx.fillStyle = '#fff3e0';
-        ctx.fillRect(0, 0, w, h);
-        ctx.restore();
-      }
-    };
-
-    effectRafRef.current = requestAnimationFrame(renderFrame);
-
-    const canvasCapture = outCanvas.captureStream(60);
-    const outVideoTrack = canvasCapture.getVideoTracks()[0];
-    if (outVideoTrack) {
-      outVideoTrack.enabled = !camOffRef.current;
-      if ('contentHint' in outVideoTrack) {
-        outVideoTrack.contentHint = 'motion';
+    for (const vConstraint of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: false, video: vConstraint });
+      } catch {
+        // Try next constraint strategy
       }
     }
-    const processed = new MediaStream([
-      ...rawStream.getAudioTracks(),
-      ...canvasCapture.getVideoTracks(),
-    ]);
-    processedStreamRef.current = processed;
-    localStreamRef.current = processed;
-    setLocalMediaStream(processed);
-    if (!screenStreamRef.current && outVideoTrack) {
-      await replaceOutboundVideoTrack(outVideoTrack);
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = processed;
-        localVideoRef.current.play().catch(() => {});
-      }
-    }
-  };
-
-  const toggleBackgroundBlur = () => {
-    const next = !bgBlurOn;
-    setBgBlurOn(next);
-    bgBlurRef.current = next;
-    void applyCameraEffectsPipeline(next, beautyLightRef.current);
-  };
-
-  const toggleBeautyLight = () => {
-    const next = !beautyLightOn;
-    setBeautyLightOn(next);
-    beautyLightRef.current = next;
-    void applyCameraEffectsPipeline(bgBlurRef.current, next);
+    return null;
   };
 
   const switchCamera = async () => {
-    const nextFacing = facing === 'user' ? 'environment' : 'user';
-    setFacing(nextFacing);
+    if (switchingCamRef.current || screenSharing) return;
+    switchingCamRef.current = true;
+    const prevFacing = facing;
+    const nextFacing: 'user' | 'environment' = prevFacing === 'user' ? 'environment' : 'user';
+    setMediaError(null);
+
     try {
-      const stream = await getCameraStreamWithLadder(true, nextFacing);
-      const oldVideoTracks = rawCameraStreamRef.current?.getVideoTracks() || [];
-      oldVideoTracks.forEach((t) => t.stop());
-      // Keep original audio track intact so voice never drops during camera flip
       const existingAudio = rawCameraStreamRef.current?.getAudioTracks() || [];
-      let nextRaw: MediaStream;
-      if (existingAudio.length > 0) {
-        stream.getAudioTracks().forEach((t) => t.stop());
-        nextRaw = new MediaStream([...existingAudio, ...stream.getVideoTracks()]);
-      } else {
-        nextRaw = stream;
-      }
-      rawCameraStreamRef.current = nextRaw;
-      const newTrack = nextRaw.getVideoTracks()[0];
-      if (newTrack && 'contentHint' in newTrack) {
-        newTrack.contentHint = 'motion';
-      }
-      if (bgBlurRef.current || beautyLightRef.current) {
-        await applyCameraEffectsPipeline(bgBlurRef.current, beautyLightRef.current);
-      } else {
-        localStreamRef.current = nextRaw;
-        setLocalMediaStream(nextRaw);
-        if (newTrack) await replaceOutboundVideoTrack(newTrack);
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = nextRaw;
-          localVideoRef.current.play().catch(() => {});
+      const currentVideoTrack = rawCameraStreamRef.current?.getVideoTracks()[0];
+      const currentDeviceId =
+        currentVideoTrack?.getSettings?.().deviceId || activeVideoDeviceIdRef.current || null;
+
+      // Release the active hardware camera first (required on many Android/iOS devices)
+      rawCameraStreamRef.current?.getVideoTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // ignore
         }
+      });
+
+      // Tiny yield lets mobile camera HAL fully release before reopening opposite sensor
+      await new Promise((r) => window.setTimeout(r, 80));
+
+      let pickedDeviceId: string | undefined;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const cams = devices.filter((d) => d.kind === 'videoinput');
+        if (cams.length > 1) {
+          const otherCams = cams.filter((d) => d.deviceId && d.deviceId !== currentDeviceId);
+          const wantedPattern =
+            nextFacing === 'environment'
+              ? /back|rear|environment|world/i
+              : /front|user|facetime|selfie/i;
+          const labelMatch = otherCams.find((d) => wantedPattern.test(d.label));
+          pickedDeviceId = (labelMatch || otherCams[0])?.deviceId;
+        }
+      } catch {
+        // ignore enumerate failure
+      }
+
+      let newVideoStream = await openCameraVideoOnly(nextFacing, pickedDeviceId);
+      if (!newVideoStream && pickedDeviceId) {
+        newVideoStream = await openCameraVideoOnly(nextFacing);
+      }
+      if (!newVideoStream) {
+        // Fallback: re-open previous camera so user never gets stuck on black video
+        const restoreStream = await openCameraVideoOnly(prevFacing);
+        if (restoreStream) {
+          const restoreTrack = restoreStream.getVideoTracks()[0];
+          const restored = new MediaStream([...existingAudio, ...restoreStream.getVideoTracks()]);
+          rawCameraStreamRef.current = restored;
+          localStreamRef.current = restored;
+          setLocalMediaStream(restored);
+          if (restoreTrack) {
+            restoreTrack.enabled = !camOffRef.current;
+            activeVideoDeviceIdRef.current = restoreTrack.getSettings?.().deviceId || null;
+            await replaceOutboundVideoTrack(restoreTrack);
+          }
+          if (localVideoRef.current) {
+            localVideoRef.current.srcObject = restored;
+            localVideoRef.current.play().catch(() => {});
+          }
+        }
+        setMediaError('No second camera available on this device.');
+        return;
+      }
+
+      const newTrack = newVideoStream.getVideoTracks()[0];
+      if (newTrack) {
+        newTrack.enabled = !camOffRef.current;
+        if ('contentHint' in newTrack) {
+          newTrack.contentHint = 'motion';
+        }
+        const settings = newTrack.getSettings?.();
+        if (settings?.deviceId) {
+          activeVideoDeviceIdRef.current = settings.deviceId;
+        }
+        if (settings?.facingMode === 'environment' || settings?.facingMode === 'user') {
+          setFacing(settings.facingMode);
+        } else {
+          setFacing(nextFacing);
+        }
+      } else {
+        setFacing(nextFacing);
+      }
+
+      const nextRaw = new MediaStream([...existingAudio, ...newVideoStream.getVideoTracks()]);
+      rawCameraStreamRef.current = nextRaw;
+      localStreamRef.current = nextRaw;
+      setLocalMediaStream(nextRaw);
+      if (newTrack) {
+        await replaceOutboundVideoTrack(newTrack);
+      }
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = nextRaw;
+        localVideoRef.current.play().catch(() => {});
       }
     } catch {
       setMediaError('Camera switch unavailable on this device.');
+    } finally {
+      switchingCamRef.current = false;
     }
   };
 
@@ -1889,7 +2052,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             type="button"
             onClick={() => setMinimized(false)}
             aria-label="Expand call"
-            className="w-8 h-8 rounded-full liquid-glass-btn text-white flex items-center justify-center"
+            className="w-8 h-8 rounded-full bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white flex items-center justify-center"
           >
             <Maximize2 className="w-4 h-4" />
           </button>
@@ -1902,10 +2065,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
     <>
       {audioElement}
       <div
-        className="fixed inset-0 z-[90] flex flex-col justify-between p-4 sm:p-6 text-white overflow-hidden"
+        className="fixed inset-0 z-[90] flex flex-col justify-between p-4 sm:p-6 text-white overflow-hidden bg-[#0a0c0b]"
         style={{
-          background:
-            'radial-gradient(circle at 50% 30%, rgba(16,185,129,0.22) 0%, #0b110e 52%, #060807 100%)',
           transform: 'translate3d(0,0,0)',
           contain: 'layout style paint',
         }}
@@ -1991,7 +2152,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           type="button"
           onClick={() => setMinimized(true)}
           aria-label="Minimize call"
-          className="w-10 h-10 rounded-full liquid-glass-btn flex items-center justify-center active:scale-95 transition-transform"
+          className="w-10 h-10 rounded-full bg-zinc-800 hover:bg-zinc-700 border border-white/10 flex items-center justify-center active:scale-95 transition-transform"
         >
           <Minimize2 className="w-4 h-4" />
         </button>
@@ -2021,6 +2182,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           )}
         </span>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void toggleDataSaver()}
+            aria-label={dataSaver ? 'Turn off Data Saver' : 'Turn on Data Saver'}
+            title={dataSaver ? 'Data Saver ON (low data)' : 'Enable Data Saver'}
+            className={`w-10 h-10 rounded-full flex items-center justify-center active:scale-95 transition-all ${
+              dataSaver
+                ? 'bg-[#25d366] text-[#07130a]'
+                : 'bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white'
+            }`}
+          >
+            <Leaf className="w-4 h-4" />
+          </button>
           {call.conversationId ? (
             <button
               type="button"
@@ -2028,7 +2202,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               aria-label="Share call link"
               title={linkCopied ? 'Link copied!' : 'Share call link'}
               className={`w-10 h-10 rounded-full flex items-center justify-center active:scale-95 transition-all ${
-                linkCopied ? 'liquid-glass-green text-[#07130a]' : 'liquid-glass-btn text-white'
+                linkCopied
+                  ? 'bg-[#25d366] text-[#07130a]'
+                  : 'bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white'
               }`}
             >
               {linkCopied ? <Check className="w-4 h-4" /> : <Link2 className="w-4 h-4" />}
@@ -2047,7 +2223,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               aria-label={spotlightMode ? 'Exit spotlight view' : 'Speaker spotlight view'}
               title={spotlightMode ? 'Grid view' : 'Speaker spotlight'}
               className={`w-10 h-10 rounded-full flex items-center justify-center active:scale-95 transition-all ${
-                spotlightMode ? 'liquid-glass-green text-[#07130a]' : 'liquid-glass-btn text-white'
+                spotlightMode
+                  ? 'bg-[#25d366] text-[#07130a]'
+                  : 'bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white'
               }`}
             >
               {spotlightMode ? <Columns2 className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
@@ -2060,7 +2238,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
               aria-label={splitScreen ? 'Switch to full screen view' : 'Switch to split screen view'}
               title={splitScreen ? 'Full screen' : 'Split screen'}
               className={`w-10 h-10 rounded-full flex items-center justify-center active:scale-95 transition-all ${
-                splitScreen ? 'liquid-glass-green text-[#07130a]' : 'liquid-glass-btn text-white'
+                splitScreen
+                  ? 'bg-[#25d366] text-[#07130a]'
+                  : 'bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-white'
               }`}
             >
               {splitScreen ? <Maximize2 className="w-4 h-4" /> : <Columns2 className="w-4 h-4" />}
@@ -2150,10 +2330,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 spotlightMode && remotePeers.length > 0 ? 'h-[112px] shrink-0' : 'min-h-[160px]'
               } transition-[border-color,box-shadow] duration-150 ${
                 handRaised
-                  ? 'bg-gradient-to-b from-amber-950/60 via-[#151713] to-[#0a0f0c] border border-amber-400/80 ring-2 ring-amber-400/60 shadow-[0_0_24px_rgba(251,191,36,0.3)]'
+                  ? 'bg-[#1a180d] border border-amber-400 ring-2 ring-amber-400/70'
                   : localSpeaking
-                  ? 'bg-gradient-to-b from-emerald-950/75 via-[#111915] to-[#0a0f0c] border border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_26px_rgba(37,211,102,0.45)]'
-                  : 'bg-gradient-to-b from-[#171b18] to-[#0d110e] border border-white/[0.12]'
+                  ? 'bg-[#0f1712] border border-[#25d366] ring-2 ring-[#25d366]/80'
+                  : 'bg-[#131614] border border-white/[0.12]'
               }`}
               style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
             >
@@ -2194,8 +2374,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                       muted
                         ? 'bg-white/10 border-white/15 text-zinc-300'
                         : localSpeaking
-                        ? 'bg-[#25d366]/25 border-[#25d366] text-[#4ade80] shadow-[0_0_22px_rgba(37,211,102,0.55)]'
-                        : 'bg-[#25d366]/15 border-[#25d366]/45 text-[#4ade80]'
+                        ? 'bg-[#25d366]/20 border-[#25d366] text-[#4ade80]'
+                        : 'bg-[#25d366]/12 border-[#25d366]/40 text-[#4ade80]'
                     }`}
                   >
                     {muted ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
@@ -2226,15 +2406,15 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <div
               className={`relative rounded-[28px] overflow-hidden flex flex-col items-center justify-center gap-3 shadow-xl transition-[border-color,box-shadow] duration-150 ${
                 remoteSpeaking
-                  ? 'bg-gradient-to-b from-emerald-950/80 via-[#101914] to-[#090e0b] border border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_28px_rgba(37,211,102,0.45)]'
-                  : 'bg-gradient-to-b from-[#171b18] to-[#0d110e] border border-white/[0.12]'
+                  ? 'bg-[#0f1712] border border-[#25d366] ring-2 ring-[#25d366]/80'
+                  : 'bg-[#131614] border border-white/[0.12]'
               }`}
               style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
             >
               <div
-                className={`rounded-full transition-shadow duration-150 ${
+                className={`rounded-full transition-[border-color] duration-150 ${
                   remoteSpeaking
-                    ? 'ring-3 ring-[#25d366] shadow-[0_0_28px_rgba(37,211,102,0.55)]'
+                    ? 'ring-2 ring-[#25d366]'
                     : 'ring-1 ring-white/15'
                 }`}
               >
@@ -2252,18 +2432,18 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <div
               className={`relative rounded-[28px] overflow-hidden flex flex-col items-center justify-center gap-3 shadow-xl transition-[border-color,box-shadow] duration-150 ${
                 localSpeaking && !muted
-                  ? 'bg-gradient-to-b from-emerald-950/80 via-[#101914] to-[#090e0b] border border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_28px_rgba(37,211,102,0.45)]'
-                  : 'bg-gradient-to-b from-[#171b18] to-[#0d110e] border border-white/[0.12]'
+                  ? 'bg-[#0f1712] border border-[#25d366] ring-2 ring-[#25d366]/80'
+                  : 'bg-[#131614] border border-white/[0.12]'
               }`}
               style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
             >
               <div
-                className={`w-16 h-16 rounded-full flex items-center justify-center border transition-shadow duration-150 ${
+                className={`w-16 h-16 rounded-full flex items-center justify-center border transition-colors duration-150 ${
                   muted
                     ? 'bg-white/10 border-white/15 text-zinc-300'
                     : localSpeaking
-                    ? 'bg-[#25d366]/25 border-[#25d366] text-[#4ade80] shadow-[0_0_24px_rgba(37,211,102,0.55)]'
-                    : 'bg-[#25d366]/15 border-[#25d366]/45 text-[#4ade80]'
+                    ? 'bg-[#25d366]/20 border-[#25d366] text-[#4ade80]'
+                    : 'bg-[#25d366]/12 border-[#25d366]/40 text-[#4ade80]'
                 }`}
               >
                 {muted ? <MicOff className="w-7 h-7" /> : <Mic className="w-7 h-7" />}
@@ -2285,7 +2465,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <div
               className={`relative rounded-[28px] overflow-hidden bg-[#141714] border shadow-xl transition-[border-color,box-shadow] duration-150 ${
                 remoteSpeaking
-                  ? 'border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_26px_rgba(37,211,102,0.45)]'
+                  ? 'border-[#25d366] ring-2 ring-[#25d366]/80'
                   : 'border-white/[0.14]'
               }`}
               style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
@@ -2332,7 +2512,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
             <div
               className={`relative rounded-[28px] overflow-hidden bg-[#141714] border shadow-xl transition-[border-color,box-shadow] duration-150 ${
                 localSpeaking
-                  ? 'border-[#25d366] ring-2 ring-[#25d366]/80 shadow-[0_0_26px_rgba(37,211,102,0.45)]'
+                  ? 'border-[#25d366] ring-2 ring-[#25d366]/80'
                   : 'border-white/[0.14]'
               }`}
               style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
@@ -2402,9 +2582,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
           {(!call.isVideo || status !== 'connected') && (
             <>
               <div
-                className={`rounded-full transition-shadow duration-150 ${
+                className={`rounded-full transition-[border-color] duration-150 ${
                   remoteSpeaking
-                    ? 'ring-4 ring-[#25d366] shadow-[0_0_36px_rgba(37,211,102,0.55)]'
+                    ? 'ring-2 ring-[#25d366]'
                     : 'ring-1 ring-white/15'
                 }`}
               >
@@ -2431,9 +2611,9 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
       {call.isVideo && ((!call.isGroup && !splitScreen) || Boolean(groupFullVideoPeer?.stream || groupFullVideoPeer?.relayFrameUrl)) && (
         <div
-          className={`anim-pop-in absolute bottom-28 right-5 z-20 w-32 h-44 rounded-2xl overflow-hidden border-2 shadow-2xl bg-black transition-[border-color,box-shadow] duration-150 ${
+          className={`anim-pop-in absolute bottom-28 right-5 z-20 w-32 h-44 rounded-2xl overflow-hidden border-2 bg-black transition-[border-color] duration-150 ${
             localSpeaking
-              ? 'border-[#25d366] shadow-[0_0_24px_rgba(37,211,102,0.6)]'
+              ? 'border-[#25d366]'
               : 'border-white/25'
           }`}
           style={{ transform: 'translate3d(0,0,0)', contain: 'layout style paint' }}
@@ -2462,46 +2642,15 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         </div>
       )}
 
-      {call.isVideo && !screenSharing && !camOff && (status === 'connecting' || status === 'connected') && (
-        <div className="absolute bottom-28 left-5 z-20 flex flex-col gap-2">
-          <button
-            type="button"
-            onClick={toggleBackgroundBlur}
-            aria-label={bgBlurOn ? 'Disable background blur' : 'Enable background blur'}
-            className={`min-h-[44px] px-3.5 rounded-full flex items-center gap-2 text-[12px] font-semibold whitespace-nowrap active:scale-95 transition-all ${
-              bgBlurOn
-                ? 'liquid-glass-green text-[#07130a]'
-                : 'bg-black/68 border border-white/[0.16] text-white'
-            }`}
-          >
-            <Aperture className="w-4 h-4 shrink-0" />
-            <span>Blur</span>
-          </button>
-          <button
-            type="button"
-            onClick={toggleBeautyLight}
-            aria-label={beautyLightOn ? 'Disable low-light filter' : 'Enable low-light beauty filter'}
-            className={`min-h-[44px] px-3.5 rounded-full flex items-center gap-2 text-[12px] font-semibold whitespace-nowrap active:scale-95 transition-all ${
-              beautyLightOn
-                ? 'liquid-glass-green text-[#07130a]'
-                : 'bg-black/68 border border-white/[0.16] text-white'
-            }`}
-          >
-            <Sparkles className="w-4 h-4 shrink-0" />
-            <span>Glow</span>
-          </button>
-        </div>
-      )}
-
       <div className="relative z-10 flex items-center justify-center pb-5">
-        <div className="bg-black/72 border border-white/[0.14] shadow-[0_18px_48px_rgba(0,0,0,0.6)] rounded-full p-2.5 flex items-center justify-center gap-3">
+        <div className="bg-zinc-950/92 border border-white/[0.14] rounded-full p-2.5 flex items-center justify-center gap-3">
           {call.direction === 'incoming' && status === 'ringing' ? (
             <>
               <button
                 type="button"
                 onClick={handleReject}
                 aria-label="Decline call"
-                className="w-15 h-15 rounded-full liquid-glass-danger flex items-center justify-center active:scale-95 transition-transform"
+                className="w-15 h-15 rounded-full bg-rose-500 hover:bg-rose-600 text-white flex items-center justify-center active:scale-95 transition-transform"
               >
                 <PhoneOff className="w-6 h-6" />
               </button>
@@ -2509,7 +2658,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 type="button"
                 onClick={handleAccept}
                 aria-label="Accept call"
-                className="w-15 h-15 rounded-full liquid-glass-green text-[#07130a] flex items-center justify-center"
+                className="w-15 h-15 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#07130a] flex items-center justify-center active:scale-95 transition-transform"
               >
                 <Phone className="w-6 h-6" />
               </button>
@@ -2520,8 +2669,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 type="button"
                 onClick={toggleMute}
                 aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-                className={`w-13 h-13 rounded-full flex items-center justify-center ${
-                  muted ? 'liquid-glass-active text-black' : 'liquid-glass-btn text-white'
+                className={`w-13 h-13 rounded-full flex items-center justify-center transition-colors ${
+                  muted ? 'bg-white text-black' : 'bg-zinc-800 hover:bg-zinc-700 text-white border border-white/10'
                 }`}
               >
                 {muted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
@@ -2532,18 +2681,19 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                     type="button"
                     onClick={toggleCam}
                     aria-label={camOff ? 'Turn camera on' : 'Turn camera off'}
-                    className={`w-13 h-13 rounded-full flex items-center justify-center ${
-                      camOff ? 'liquid-glass-active text-black' : 'liquid-glass-btn text-white'
+                    className={`w-13 h-13 rounded-full flex items-center justify-center transition-colors ${
+                      camOff ? 'bg-white text-black' : 'bg-zinc-800 hover:bg-zinc-700 text-white border border-white/10'
                     }`}
                   >
                     {camOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
                   </button>
                   <button
                     type="button"
-                    onClick={switchCamera}
+                    onClick={() => void switchCamera()}
                     disabled={screenSharing}
-                    aria-label="Switch camera"
-                    className="w-13 h-13 rounded-full liquid-glass-btn text-white flex items-center justify-center disabled:opacity-45"
+                    aria-label={facing === 'user' ? 'Switch to back camera' : 'Switch to front camera'}
+                    title={facing === 'user' ? 'Switch to back camera' : 'Switch to front camera'}
+                    className="w-13 h-13 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white border border-white/10 flex items-center justify-center disabled:opacity-45 active:scale-95 transition-transform"
                   >
                     <RefreshCw className="w-5 h-5" />
                   </button>
@@ -2553,8 +2703,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                       onClick={() => void toggleScreenShare()}
                       aria-label={screenSharing ? 'Stop sharing screen' : 'Share screen'}
                       title={screenSharing ? 'Stop sharing screen' : 'Share screen'}
-                      className={`w-13 h-13 rounded-full flex items-center justify-center ${
-                        screenSharing ? 'liquid-glass-green text-[#07130a]' : 'liquid-glass-btn text-white'
+                      className={`w-13 h-13 rounded-full flex items-center justify-center transition-colors ${
+                        screenSharing
+                          ? 'bg-[#25d366] text-[#07130a]'
+                          : 'bg-zinc-800 hover:bg-zinc-700 text-white border border-white/10'
                       }`}
                     >
                       {screenSharing ? <MonitorOff className="w-5 h-5" /> : <MonitorUp className="w-5 h-5" />}
@@ -2580,8 +2732,8 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                   title={handRaised ? 'Lower hand' : 'Raise hand'}
                   className={`w-13 h-13 rounded-full flex items-center justify-center transition-colors ${
                     handRaised
-                      ? 'bg-amber-400 text-[#1a1302] shadow-[0_0_18px_rgba(251,191,36,0.45)]'
-                      : 'liquid-glass-btn text-white'
+                      ? 'bg-amber-400 text-[#1a1302]'
+                      : 'bg-zinc-800 hover:bg-zinc-700 text-white border border-white/10'
                   }`}
                 >
                   <Hand className="w-5 h-5" />
@@ -2591,7 +2743,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
                 type="button"
                 onClick={handleHangup}
                 aria-label="End call"
-                className="w-14 h-14 rounded-full liquid-glass-danger flex items-center justify-center active:scale-95 transition-transform"
+                className="w-14 h-14 rounded-full bg-rose-500 hover:bg-rose-600 text-white flex items-center justify-center active:scale-95 transition-transform"
               >
                 <PhoneOff className="w-6 h-6" />
               </button>

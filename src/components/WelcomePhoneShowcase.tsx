@@ -707,7 +707,7 @@ const PrivacyPhone: React.FC<{ paused: boolean }> = ({ paused }) => {
               Email
             </div>
             <div className="h-7 rounded-full bg-[#25d366]/15 border border-[#25d366]/35 text-[9.5px] text-[#4ade80] flex items-center justify-center">
-              Phone OTP
+              Link account
             </div>
           </div>
         </div>

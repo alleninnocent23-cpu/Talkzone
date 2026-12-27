@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { db } from './index.ts';
 import {
   blockedUsers,
+  businessProfiles,
   callLogs,
   conversationMembers,
   conversations,
@@ -32,43 +33,94 @@ export const verifyPin = (pin: string, stored: string): boolean => {
   return crypto.timingSafeEqual(actual, expected);
 };
 
-export const serializeSelf = (u: typeof users.$inferSelect) => ({
-  id: u.id,
-  uid: u.uid,
-  email: u.email,
-  username: u.username,
-  displayName: u.displayName,
-  phone: u.phone,
-  bio: u.bio,
-  avatarUrl: u.avatarUrl,
-  isOnline: u.isOnline,
-  lastSeenAt: u.lastSeenAt ? u.lastSeenAt.toISOString() : null,
-  privacyLastSeen: u.privacyLastSeen as 'everyone' | 'contacts' | 'nobody',
-  privacyPhoto: u.privacyPhoto as 'everyone' | 'contacts' | 'nobody',
-  privacyAbout: u.privacyAbout as 'everyone' | 'contacts' | 'nobody',
-  readReceipts: u.readReceipts,
-  hasAppLock: Boolean(u.appLockHash),
-  publicKeyJwk: u.publicKeyJwk,
-  theme: (u.theme === 'light' ? 'light' : 'dark') as 'dark' | 'light',
-  createdAt: u.createdAt.toISOString(),
-});
+function isConfiguredAdminEmail(email: string | null | undefined): boolean {
+  const normalized = (email || '').trim().toLowerCase();
+  if (!normalized) return false;
+  const rawList = process.env['ADMIN_EMAILS'] || 'alleninnocent23@gmail.com';
+  const allowed = rawList
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return allowed.includes(normalized);
+}
+
+export const serializeSelf = (
+  u: typeof users.$inferSelect,
+  extras?: { businessVerified?: boolean; businessName?: string | null }
+) => {
+  const effectiveTier =
+    u.subscriptionTier !== 'free' &&
+    u.subscriptionExpiresAt &&
+    u.subscriptionExpiresAt.getTime() <= Date.now()
+      ? 'free'
+      : (u.subscriptionTier as 'free' | 'plus' | 'pro');
+  return {
+    id: u.id,
+    uid: u.uid,
+    email: u.email,
+    username: u.username,
+    displayName: u.displayName,
+    phone: u.phone,
+    bio: u.bio,
+    avatarUrl: u.avatarUrl,
+    isOnline: u.isOnline,
+    lastSeenAt: u.lastSeenAt ? u.lastSeenAt.toISOString() : null,
+    privacyLastSeen: u.privacyLastSeen as 'everyone' | 'contacts' | 'nobody',
+    privacyPhoto: u.privacyPhoto as 'everyone' | 'contacts' | 'nobody',
+    privacyAbout: u.privacyAbout as 'everyone' | 'contacts' | 'nobody',
+    requireMessageApproval: Boolean(u.requireMessageApproval),
+    readReceipts: u.readReceipts,
+    hasAppLock: Boolean(u.appLockHash),
+    publicKeyJwk: u.publicKeyJwk,
+    theme: (u.theme === 'light' ? 'light' : 'dark') as 'dark' | 'light',
+    role: (u.role === 'admin' ? 'admin' : 'user') as 'user' | 'admin',
+    subscriptionTier: effectiveTier,
+    subscriptionStatus: (u.subscriptionStatus as 'active' | 'cancelled' | 'expired') || 'active',
+    subscriptionExpiresAt: u.subscriptionExpiresAt ? u.subscriptionExpiresAt.toISOString() : null,
+    subscriptionCancelAtPeriodEnd: Boolean(u.subscriptionCancelAtPeriodEnd),
+    equippedBadgeId: u.equippedBadgeId ?? null,
+    equippedFrameId: u.equippedFrameId ?? null,
+    equippedEffectId: u.equippedEffectId ?? null,
+    equippedThemeId: u.equippedThemeId ?? null,
+    isAdFree: effectiveTier === 'plus' || effectiveTier === 'pro',
+    businessVerified: extras?.businessVerified ?? false,
+    businessName: extras?.businessName ?? null,
+    createdAt: u.createdAt.toISOString(),
+  };
+};
 
 export const serializePublicUser = (
   u: typeof users.$inferSelect,
-  viewerIsSelf = false
-) => ({
-  id: u.id,
-  username: u.username,
-  displayName: u.displayName,
-  bio: viewerIsSelf || u.privacyAbout !== 'nobody' ? u.bio : '',
-  avatarUrl: viewerIsSelf || u.privacyPhoto !== 'nobody' ? u.avatarUrl : null,
-  isOnline: viewerIsSelf || u.privacyLastSeen !== 'nobody' ? u.isOnline : false,
-  lastSeenAt:
-    viewerIsSelf || u.privacyLastSeen !== 'nobody'
-      ? u.lastSeenAt?.toISOString() ?? null
-      : null,
-  publicKeyJwk: u.publicKeyJwk ?? null,
-});
+  viewerIsSelf = false,
+  biz?: { businessVerified?: boolean; businessName?: string | null }
+) => {
+  const effectiveTier =
+    u.subscriptionTier !== 'free' &&
+    u.subscriptionExpiresAt &&
+    u.subscriptionExpiresAt.getTime() <= Date.now()
+      ? 'free'
+      : (u.subscriptionTier as 'free' | 'plus' | 'pro');
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.displayName,
+    bio: viewerIsSelf || u.privacyAbout !== 'nobody' ? u.bio : '',
+    avatarUrl: viewerIsSelf || u.privacyPhoto !== 'nobody' ? u.avatarUrl : null,
+    isOnline: viewerIsSelf || u.privacyLastSeen !== 'nobody' ? u.isOnline : false,
+    lastSeenAt:
+      viewerIsSelf || u.privacyLastSeen !== 'nobody'
+        ? u.lastSeenAt?.toISOString() ?? null
+        : null,
+    publicKeyJwk: u.publicKeyJwk ?? null,
+    subscriptionTier: effectiveTier,
+    equippedBadgeId: u.equippedBadgeId ?? null,
+    equippedFrameId: u.equippedFrameId ?? null,
+    equippedEffectId: u.equippedEffectId ?? null,
+    businessVerified: biz?.businessVerified ?? false,
+    businessName: biz?.businessName ?? null,
+    requireMessageApproval: Boolean(u.requireMessageApproval),
+  };
+};
 
 export async function getOrCreateUser(params: {
   uid: string;
@@ -85,11 +137,20 @@ export async function getOrCreateUser(params: {
       .limit(1);
 
     if (existing[0]) {
+      if (isConfiguredAdminEmail(existing[0].email || params.email) && existing[0].role !== 'admin') {
+        const [promoted] = await db
+          .update(users)
+          .set({ role: 'admin', updatedAt: new Date() })
+          .where(eq(users.id, existing[0].id))
+          .returning();
+        return promoted;
+      }
       return existing[0];
     }
 
     const safeEmail =
       params.email.trim() || `${params.uid}@phone.talkzone.local`;
+    const initialRole = isConfiguredAdminEmail(safeEmail) ? 'admin' : 'user';
 
     const baseName =
       params.displayName?.trim() ||
@@ -116,6 +177,7 @@ export async function getOrCreateUser(params: {
         displayName: baseName.slice(0, 60),
         avatarUrl: params.avatarUrl || null,
         bio: 'Available on VibeChat',
+        role: initialRole,
       })
       .onConflictDoUpdate({
         target: users.uid,
@@ -273,6 +335,35 @@ export async function listConversationsForUser(userId: number) {
       }
     }
 
+    const otherUserIds = Array.from(otherUserMap.values()).map((u) => u.id);
+    const bizMap = new Map<number, { businessVerified: boolean; businessName: string | null }>();
+    if (otherUserIds.length > 0) {
+      const bizRows = await db
+        .select({
+          userId: businessProfiles.userId,
+          businessName: businessProfiles.businessName,
+          verificationStatus: businessProfiles.verificationStatus,
+          planStatus: businessProfiles.planStatus,
+          planExpiresAt: businessProfiles.planExpiresAt,
+        })
+        .from(businessProfiles)
+        .where(
+          and(
+            inArray(businessProfiles.userId, otherUserIds),
+            eq(businessProfiles.planStatus, 'active')
+          )
+        );
+      const nowMs = Date.now();
+      for (const b of bizRows) {
+        if (!b.planExpiresAt || b.planExpiresAt.getTime() > nowMs) {
+          bizMap.set(b.userId, {
+            businessVerified: b.verificationStatus === 'verified',
+            businessName: b.businessName,
+          });
+        }
+      }
+    }
+
     // Fetch latest visible message per conversation
     const recentMsgs = await db
       .select({
@@ -307,6 +398,8 @@ export async function listConversationsForUser(userId: number) {
         avatarUrl: conv.type === 'direct' && other ? other.avatarUrl : conv.avatarUrl,
         inviteCode: conv.inviteCode,
         requireApproval: conv.requireApproval,
+        requestStatus: (conv.requestStatus || 'accepted') as 'accepted' | 'pending' | 'declined',
+        requestedById: conv.requestedById ?? null,
         announcementOnly: conv.announcementOnly,
         communityId: conv.communityId,
         disappearingSeconds: conv.disappearingSeconds,
@@ -317,7 +410,7 @@ export async function listConversationsForUser(userId: number) {
         isFavorite: member.isFavorite,
         folder: member.folder,
         unreadCount: member.unreadCount,
-        otherUser: other ? serializePublicUser(other) : null,
+        otherUser: other ? serializePublicUser(other, false, bizMap.get(other.id)) : null,
         memberCount: memberCountMap.get(conv.id) ?? 1,
         lastMessage: showLast
           ? {

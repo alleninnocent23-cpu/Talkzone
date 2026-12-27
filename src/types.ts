@@ -59,10 +59,23 @@ export interface DbUser {
   privacyLastSeen: PrivacyLevel;
   privacyPhoto: PrivacyLevel;
   privacyAbout: PrivacyLevel;
+  requireMessageApproval?: boolean;
   readReceipts: boolean;
   hasAppLock: boolean;
   publicKeyJwk: string | null;
   theme: ThemeMode;
+  role?: 'user' | 'admin';
+  subscriptionTier?: 'free' | 'plus' | 'pro';
+  subscriptionStatus?: 'active' | 'cancelled' | 'expired';
+  subscriptionExpiresAt?: string | null;
+  subscriptionCancelAtPeriodEnd?: boolean;
+  equippedBadgeId?: string | null;
+  equippedFrameId?: string | null;
+  equippedEffectId?: string | null;
+  equippedThemeId?: string | null;
+  isAdFree?: boolean;
+  businessVerified?: boolean;
+  businessName?: string | null;
   createdAt?: string;
 }
 
@@ -75,6 +88,13 @@ export interface PublicUser {
   isOnline: boolean;
   lastSeenAt: string | null;
   publicKeyJwk?: string | null;
+  subscriptionTier?: 'free' | 'plus' | 'pro';
+  equippedBadgeId?: string | null;
+  equippedFrameId?: string | null;
+  equippedEffectId?: string | null;
+  businessVerified?: boolean;
+  businessName?: string | null;
+  requireMessageApproval?: boolean;
 }
 
 export interface ReactionSummary {
@@ -135,6 +155,8 @@ export interface ConversationSummary {
   avatarUrl: string | null;
   inviteCode: string | null;
   requireApproval: boolean;
+  requestStatus?: 'accepted' | 'pending' | 'declined';
+  requestedById?: number | null;
   announcementOnly: boolean;
   communityId: number | null;
   disappearingSeconds: number | null;
@@ -233,3 +255,146 @@ export interface UserProfile {
   about: string;
   avatar: string;
 }
+
+export interface StoreItemView {
+  id: string;
+  category:
+    | 'sticker_pack'
+    | 'animated_reaction'
+    | 'theme'
+    | 'wallpaper'
+    | 'profile_frame'
+    | 'profile_effect'
+    | 'profile_badge';
+  title: string;
+  description: string;
+  priceNgn: number;
+  includedInTier: 'plus' | 'pro' | null;
+  previewConfig: Record<string, unknown>;
+  owned: boolean;
+  unlockedBySubscription: boolean;
+  accessible: boolean;
+  equipped: boolean;
+}
+
+export interface PaymentTransactionEntry {
+  id: number;
+  reference: string;
+  provider: 'paystack' | 'flutterwave';
+  providerTxId: string | null;
+  userId: number;
+  userEmail?: string;
+  userDisplayName?: string;
+  purpose: 'subscription' | 'store_item' | 'business_plan';
+  targetId: string;
+  amountNgn: number;
+  currency: string;
+  channel: string;
+  status: 'pending' | 'success' | 'failed' | 'refunded';
+  failureReason: string | null;
+  verifiedAt: string | null;
+  refundedAt: string | null;
+  createdAt: string;
+}
+
+export interface SubscriptionSummary {
+  tier: 'free' | 'plus' | 'pro';
+  status: 'active' | 'cancelled' | 'expired';
+  provider: string | null;
+  amountNgn: number;
+  currentPeriodStart: string | null;
+  currentPeriodEnd: string | null;
+  cancelAtPeriodEnd: boolean;
+  cancelledAt: string | null;
+  isAdFree: boolean;
+}
+
+export interface BusinessQuickReply {
+  id: string;
+  shortcut: string;
+  text: string;
+}
+
+export interface BusinessProfileEntry {
+  id: number;
+  userId: number;
+  businessName: string;
+  category: string;
+  description: string;
+  address: string;
+  website: string;
+  supportEmail: string;
+  phone: string;
+  businessHours: string;
+  planTier: 'none' | 'starter' | 'growth';
+  planStatus: 'inactive' | 'active' | 'cancelled' | 'expired';
+  planExpiresAt: string | null;
+  verificationStatus: 'unverified' | 'pending' | 'verified' | 'rejected';
+  verificationNote: string | null;
+  greetingMessage: string;
+  awayMessage: string;
+  quickReplies: BusinessQuickReply[];
+  announcementText: string;
+  announcementUpdatedAt: string | null;
+  accentColor: string;
+  profileViews: number;
+  inquiriesCount: number;
+  updatedAt: string;
+}
+
+export interface AdCampaignEntry {
+  id: number;
+  title: string;
+  sponsorName: string;
+  headline: string;
+  body: string;
+  bannerUrl: string | null;
+  destinationUrl: string;
+  ctaLabel: string;
+  placement: string;
+  status: 'active' | 'paused' | 'scheduled' | 'ended';
+  startAt: string;
+  endAt: string | null;
+  impressionsCount: number;
+  clicksCount: number;
+  budgetNgn: number;
+  createdAt: string;
+}
+
+export interface AccountInsightsData {
+  tier: 'free' | 'plus' | 'pro';
+  totalMessagesSent: number;
+  messagesLast30Days: number;
+  totalConversations: number;
+  groupCount: number;
+  callsCount: number;
+  totalCallMinutes: number;
+  starredCount: number;
+  statusesPosted: number;
+  dailyActivity: Array<{ date: string; count: number }>;
+  topConversations: Array<{ id: number; name: string; type: string; count: number }>;
+}
+
+export interface AdminRevenueOverview {
+  totalRevenueNgn: number;
+  monthlyRevenueNgn: number;
+  activeSubscribers: number;
+  plusSubscribers: number;
+  proSubscribers: number;
+  freeUsers: number;
+  totalTransactions: number;
+  successfulPayments: number;
+  failedPayments: number;
+  refundedPayments: number;
+  cancellationsCount: number;
+  storePurchasesCount: number;
+  storeRevenueNgn: number;
+  businessRevenueNgn: number;
+  activeBusinessAccounts: number;
+  totalAdImpressions: number;
+  totalAdClicks: number;
+  adCtrPercent: number;
+  revenueSeries: Array<{ date: string; revenueNgn: number; count: number }>;
+  purposeBreakdown: Array<{ purpose: string; revenueNgn: number; count: number }>;
+}
+

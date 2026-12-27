@@ -5,6 +5,7 @@ interface FilterTabsProps {
   activeFilter: string;
   setActiveFilter: (filter: string) => void;
   unreadCount: number;
+  requestCount?: number;
   customFilters: string[];
   onAddCategory: () => void;
 }
@@ -13,12 +14,16 @@ export const FilterTabs: React.FC<FilterTabsProps> = ({
   activeFilter,
   setActiveFilter,
   unreadCount,
+  requestCount = 0,
   customFilters,
   onAddCategory,
 }) => {
   const tabs: Array<{ id: string; label: string; count?: number }> = [
     { id: 'all', label: 'All' },
     { id: 'unread', label: 'Unread', count: unreadCount },
+    ...(requestCount > 0 || activeFilter === 'requests'
+      ? [{ id: 'requests', label: 'Requests', count: requestCount }]
+      : []),
     { id: 'favorites', label: 'Favorites' },
     { id: 'groups', label: 'Groups' },
     ...customFilters.map((f) => ({ id: `custom:${f}`, label: f })),

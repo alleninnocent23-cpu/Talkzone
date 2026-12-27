@@ -2,6 +2,7 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { TALKZONE_LOGO_URL } from '../data';
+import { resolveMediaUrl } from './endpoints';
 
 const ANDROID_CHANNEL_ID = 'vibechat_messages';
 const CHAT_ACTION_TYPE_ID = 'vibechat_chat_reply';
@@ -99,6 +100,11 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
+}
+
+export function canPromptNotificationPermission(): boolean {
+  if (isNative()) return false;
+  return typeof Notification !== 'undefined' && Notification.permission === 'default';
 }
 
 export async function initOutsideNotifications(): Promise<boolean> {
@@ -240,7 +246,7 @@ export async function unregisterBackgroundPush(
   if (isNative()) return;
   try {
     if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+      const reg = await navigator.serviceWorker.getRegistration('/');
       const sub = await reg?.pushManager?.getSubscription();
       if (sub) {
         const endpoint = sub.endpoint;
@@ -290,13 +296,40 @@ export async function minimizeAppIfNative(): Promise<void> {
   }
 }
 
+function resolveSafeNotifIcon(rawUrl?: string | null): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return TALKZONE_LOGO_URL;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\.(mp4|webm|mov|m4v|3gp|mkv|ogg|ogv)(\?|#|$)/i.test(trimmed)) {
+    return TALKZONE_LOGO_URL;
+  }
+  const resolved = resolveMediaUrl(trimmed);
+  if (
+    resolved.startsWith('/api/media/profiles/') ||
+    resolved.startsWith('/uploads/') ||
+    resolved.startsWith('/assets/')
+  ) {
+    return resolved;
+  }
+  try {
+    const parsed = new URL(resolved);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    // fallback
+  }
+  return TALKZONE_LOGO_URL;
+}
+
 export async function sendOutsideNotification(opts: {
   title: string;
   body: string;
   conversationId?: number;
   senderName?: string;
+  senderAvatar?: string | null;
   conversationName?: string;
   isGroup?: boolean;
+  quickReplies?: string[];
   tag?: string;
 }): Promise<boolean> {
   const title = opts.title || 'VibeChat';
@@ -306,6 +339,10 @@ export async function sendOutsideNotification(opts: {
       ? opts.conversationId
       : undefined;
   const tag = opts.tag || (convId ? `vibechat-conv-${convId}` : 'vibechat-alert');
+  const notifIcon = resolveSafeNotifIcon(opts.senderAvatar);
+  const quickReplies = Array.isArray(opts.quickReplies)
+    ? opts.quickReplies.filter((x) => typeof x === 'string' && x.trim()).slice(0, 3)
+    : [];
 
   const line =
     convId && opts.isGroup && opts.senderName
@@ -341,7 +378,7 @@ export async function sendOutsideNotification(opts: {
             iconColor: '#25d366',
             autoCancel: true,
             actionTypeId: convId ? CHAT_ACTION_TYPE_ID : undefined,
-            extra: convId ? { conversationId: convId, title: baseTitle } : undefined,
+            extra: convId ? { conversationId: convId, title: baseTitle, quickReplies } : undefined,
           },
         ],
       });
@@ -358,14 +395,23 @@ export async function sendOutsideNotification(opts: {
 
   try {
     if ('serviceWorker' in navigator) {
-      const reg =
-        (await navigator.serviceWorker.getRegistration()) ||
+      const existingReg =
+        (await navigator.serviceWorker.getRegistration('/')) ||
         (await navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => undefined));
+      const reg =
+        existingReg && existingReg.active
+          ? existingReg
+          : await Promise.race([
+              navigator.serviceWorker.ready,
+              new Promise<ServiceWorkerRegistration | undefined>((resolve) => window.setTimeout(() => resolve(existingReg), 1500)),
+            ]);
       if (reg && typeof reg.showNotification === 'function') {
         let count = stack?.totalCount || 1;
         let lines = stack?.items || [line];
         let resolvedBaseTitle = stack?.baseTitle || baseTitle;
         let replyToken: string | null = null;
+        let resolvedAvatar: string = notifIcon;
+        let resolvedQuickReplies = quickReplies;
 
         try {
           const existing = await reg.getNotifications({ tag });
@@ -375,9 +421,19 @@ export async function sendOutsideNotification(opts: {
             count?: unknown;
             baseTitle?: unknown;
             replyToken?: unknown;
+            senderAvatar?: unknown;
+            quickReplies?: unknown;
           };
           if (typeof prevData.replyToken === 'string') {
             replyToken = prevData.replyToken;
+          }
+          if (resolvedAvatar === TALKZONE_LOGO_URL && typeof prevData.senderAvatar === 'string') {
+            resolvedAvatar = resolveSafeNotifIcon(prevData.senderAvatar);
+          }
+          if (resolvedQuickReplies.length === 0 && Array.isArray(prevData.quickReplies)) {
+            resolvedQuickReplies = prevData.quickReplies
+              .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              .slice(0, 3);
           }
           if (convId && prev) {
             const prevLines = Array.isArray(prevData.lines)
@@ -417,13 +473,15 @@ export async function sendOutsideNotification(opts: {
           }>;
         } = {
           body: displayBody,
-          icon: TALKZONE_LOGO_URL,
+          icon: resolvedAvatar,
           badge: BADGE_LOGO_URL,
           tag,
           renotify: true,
           data: {
             conversationId: convId ?? null,
             replyToken,
+            senderAvatar: resolvedAvatar !== TALKZONE_LOGO_URL ? resolvedAvatar : null,
+            quickReplies: resolvedQuickReplies,
             lines,
             count,
             baseTitle: resolvedBaseTitle,
@@ -436,6 +494,14 @@ export async function sendOutsideNotification(opts: {
                   title: 'Reply',
                   placeholder: 'Type a reply...',
                 },
+                ...(resolvedQuickReplies.length > 0
+                  ? [
+                      {
+                        action: 'smart-reply:0',
+                        title: resolvedQuickReplies[0].slice(0, 24),
+                      },
+                    ]
+                  : []),
                 {
                   action: 'mark-read',
                   title: 'Mark read',
@@ -465,7 +531,7 @@ export async function sendOutsideNotification(opts: {
 
     new Notification(fallbackTitle, {
       body: fallbackBody,
-      icon: TALKZONE_LOGO_URL,
+      icon: notifIcon,
       badge: BADGE_LOGO_URL,
       tag,
     });

@@ -1,24 +1,26 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import { TALKZONE_LOGO_URL } from '../data';
 import {
   ArrowLeft,
   ArrowRight,
+  CheckCircle2,
+  Laptop,
   Loader2,
   Mail,
   MessageCircle,
-  Phone,
+  QrCode,
+  RefreshCw,
   ShieldCheck,
   Video,
 } from 'lucide-react';
 import {
-  createPhoneRecaptcha,
   getFriendlyAuthError,
   registerWithEmail,
-  sendPhoneOtp,
+  saveLinkedSession,
   signInWithEmail,
-  type ConfirmationResult,
-  type RecaptchaVerifier,
 } from '../lib/firebase';
+import { api } from '../lib/api';
 import {
   checkServerHealth,
   getApiBaseUrl,
@@ -31,6 +33,15 @@ interface AuthGateProps {
   onSignIn: () => Promise<void> | void;
   onClearError?: () => void;
   onShowWelcome?: () => void;
+  onLinkedSuccess?: () => void;
+}
+
+interface LinkSessionState {
+  sessionId: string;
+  pollSecret: string;
+  qrPayload: string;
+  pairingCode: string;
+  expiresAtMs: number;
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({
@@ -39,30 +50,130 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   onSignIn,
   onClearError,
   onShowWelcome,
+  onLinkedSuccess,
 }) => {
   const [signingIn, setSigningIn] = useState(false);
-  const [mode, setMode] = useState<'main' | 'email' | 'phone' | 'otp'>('main');
+  const [mode, setMode] = useState<'main' | 'email' | 'link'>('main');
   const [emailSignUp, setEmailSignUp] = useState(false);
   const [nameInput, setNameInput] = useState('');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
-  const [phoneInput, setPhoneInput] = useState('+1');
-  const [otpInput, setOtpInput] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [showServerConfig, setShowServerConfig] = useState(false);
   const [serverUrlInput, setServerUrlInput] = useState(() => getApiBaseUrl());
   const [serverSaving, setServerSaving] = useState(false);
 
-  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
-  const confirmationRef = useRef<ConfirmationResult | null>(null);
+  // QR Account Linking state
+  const [linkSession, setLinkSession] = useState<LinkSessionState | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [linkLoading, setLinkLoading] = useState(false);
+  const [linkExpired, setLinkExpired] = useState(false);
+  const [linkApproved, setLinkApproved] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const pollTimerRef = useRef<number | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+
+  const stopLinkTimers = useCallback(() => {
+    if (pollTimerRef.current) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (countdownTimerRef.current) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+  }, []);
+
+  const startLinkSession = useCallback(async () => {
+    stopLinkTimers();
+    setLinkLoading(true);
+    setLinkExpired(false);
+    setLinkApproved(false);
+    setFormError(null);
+    setQrDataUrl('');
+    try {
+      const created = await api.startDeviceLink();
+      const dataUrl = await QRCode.toDataURL(created.qrPayload, {
+        width: 280,
+        margin: 2,
+        color: { dark: '#0c0d0c', light: '#ffffff' },
+      });
+      const expiresAtMs = new Date(created.expiresAt).getTime();
+      setQrDataUrl(dataUrl);
+      setSecondsLeft(Math.max(0, Math.round((expiresAtMs - Date.now()) / 1000)));
+      setLinkSession({
+        sessionId: created.sessionId,
+        pollSecret: created.pollSecret,
+        qrPayload: created.qrPayload,
+        pairingCode: created.pairingCode,
+        expiresAtMs,
+      });
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Could not generate a link QR code. Check your connection and try again.'
+      );
+      setLinkSession(null);
+    } finally {
+      setLinkLoading(false);
+    }
+  }, [stopLinkTimers]);
 
   useEffect(() => {
-    return () => {
-      recaptchaRef.current?.clear();
-      recaptchaRef.current = null;
-    };
-  }, []);
+    if (mode !== 'link') {
+      stopLinkTimers();
+      return;
+    }
+    void startLinkSession();
+    return () => stopLinkTimers();
+  }, [mode, startLinkSession, stopLinkTimers]);
+
+  useEffect(() => {
+    if (mode !== 'link' || !linkSession || linkExpired || linkApproved) return;
+
+    countdownTimerRef.current = window.setInterval(() => {
+      const left = Math.max(0, Math.round((linkSession.expiresAtMs - Date.now()) / 1000));
+      setSecondsLeft(left);
+      if (left <= 0) {
+        setLinkExpired(true);
+        stopLinkTimers();
+      }
+    }, 1000);
+
+    let polling = false;
+    pollTimerRef.current = window.setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const res = await api.pollDeviceLink(linkSession.sessionId, linkSession.pollSecret);
+        if (res.status === 'expired') {
+          setLinkExpired(true);
+          stopLinkTimers();
+          return;
+        }
+        if (res.status === 'approved') {
+          stopLinkTimers();
+          setLinkApproved(true);
+          saveLinkedSession({
+            deviceToken: res.deviceToken,
+            uid: res.user.uid,
+            email: res.user.email,
+            displayName: res.user.displayName,
+            avatarUrl: res.user.avatarUrl,
+          });
+          onLinkedSuccess?.();
+        }
+      } catch {
+        // transient network hiccup; keep polling until expiry
+      } finally {
+        polling = false;
+      }
+    }, 1500);
+
+    return () => stopLinkTimers();
+  }, [mode, linkSession, linkExpired, linkApproved, stopLinkTimers, onLinkedSuccess]);
 
   const handleGoogleClick = async () => {
     setSigningIn(true);
@@ -133,112 +244,77 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     }
   };
 
-  const handleSendOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
-    const cleaned = phoneInput.replace(/[\s()-]/g, '');
-    if (!/^\+[1-9]\d{6,14}$/.test(cleaned)) {
-      setFormError('Enter a valid international number (e.g. +14155550199).');
-      return;
-    }
-
-    setBusy(true);
-    try {
-      if (!recaptchaRef.current) {
-        recaptchaRef.current = createPhoneRecaptcha('tz-recaptcha-container');
-      }
-      const confirmation = await sendPhoneOtp(cleaned, recaptchaRef.current);
-      confirmationRef.current = confirmation;
-      setOtpInput('');
-      setMode('otp');
-    } catch (err) {
-      recaptchaRef.current?.clear();
-      recaptchaRef.current = null;
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Could not send verification code. Ensure Phone Sign-In is enabled in Firebase Console.';
-      setFormError(msg);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleVerifyOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setFormError(null);
-    const code = otpInput.trim();
-    if (!/^\d{6}$/.test(code)) {
-      setFormError('Enter the 6-digit SMS verification code.');
-      return;
-    }
-    if (!confirmationRef.current) {
-      setFormError('Verification session expired. Please request a new code.');
-      setMode('phone');
-      return;
-    }
-    setBusy(true);
-    try {
-      await confirmationRef.current.confirm(code);
-    } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : 'Invalid verification code. Try again.'
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
+  const formattedCode = linkSession?.pairingCode
+    ? `${linkSession.pairingCode.slice(0, 3)}-${linkSession.pairingCode.slice(3)}`
+    : '';
+  const mins = Math.floor(secondsLeft / 60);
+  const secs = String(secondsLeft % 60).padStart(2, '0');
   const displayError = formError || error;
 
   return (
-    <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center p-0 md:py-6">
-      <div className="relative w-full md:max-w-[412px] min-h-[100dvh] max-h-[100dvh] md:min-h-0 md:h-[852px] bg-[#0c0d0c] md:rounded-[48px] overflow-y-auto no-scrollbar shadow-[0_32px_90px_rgba(0,0,0,0.85)] border-0 md:border-[7px] md:border-[#1c1d1c] flex flex-col justify-between gap-5 px-6 py-7 sm:px-7 sm:py-9">
-        <div
-          className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-80 h-80 rounded-full opacity-25 blur-3xl"
-          style={{ background: 'radial-gradient(circle, #22c55e 0%, transparent 70%)' }}
-        />
+    <div className="min-h-[100dvh] w-full bg-[#060706] flex items-center justify-center p-0 md:px-8 md:py-10 lg:px-12 relative overflow-hidden">
+      <div
+        className="pointer-events-none absolute -top-32 left-1/4 w-[480px] h-[480px] rounded-full opacity-20 blur-3xl"
+        style={{ background: 'radial-gradient(circle, #22c55e 0%, transparent 70%)' }}
+      />
+      <div
+        className="pointer-events-none hidden md:block absolute -bottom-32 right-1/4 w-[420px] h-[420px] rounded-full opacity-12 blur-3xl"
+        style={{ background: 'radial-gradient(circle, #14b8a6 0%, transparent 70%)' }}
+      />
 
-        <div id="tz-recaptcha-container" />
-
-        <div className="relative z-10 flex flex-col items-center text-center pt-2 sm:pt-4">
+      <div className="relative z-10 w-full md:max-w-[1040px] min-h-[100dvh] md:min-h-0 bg-[#0c0d0c] md:bg-transparent overflow-y-auto md:overflow-visible no-scrollbar flex flex-col justify-between md:grid md:grid-cols-[1.08fr_minmax(340px,430px)] md:items-center gap-6 md:gap-12 lg:gap-16 px-6 py-8 sm:px-8 sm:py-10 md:p-0">
+        <div className="relative z-10 flex flex-col items-center text-center md:items-start md:text-left pt-2 sm:pt-4 md:pt-0">
           <img
             src={TALKZONE_LOGO_URL}
             alt="VibeChat logo"
-            className="w-20 h-20 sm:w-24 sm:h-24 rounded-[24px] object-cover bg-black shadow-[0_18px_48px_rgba(34,197,94,0.28)] border border-white/[0.1]"
+            className="w-20 h-20 sm:w-24 sm:h-24 md:w-20 md:h-20 rounded-[24px] object-cover bg-black shadow-[0_18px_48px_rgba(34,197,94,0.28)] border border-white/[0.1]"
           />
-          <h1 className="text-[30px] sm:text-[34px] font-semibold tracking-[-0.03em] text-white mt-3.5 sm:mt-4">
+          <h1 className="text-[30px] sm:text-[36px] md:text-[48px] lg:text-[54px] font-semibold tracking-[-0.035em] leading-[1.05] text-white mt-4 md:mt-6">
             VibeChat
           </h1>
-          <p className="text-[13px] sm:text-[13.5px] text-zinc-400 mt-1 max-w-[280px] leading-relaxed">
-            Real-time private chats, group communities, status updates, videos, and live calling.
+          <p className="text-[13.5px] sm:text-[14.5px] md:text-[16px] text-zinc-400 mt-2 md:mt-3.5 max-w-[300px] md:max-w-[440px] leading-relaxed">
+            Real-time private chats, group communities, status updates, videos, and live calling across your phone and computer.
           </p>
+          <div className="hidden md:flex flex-col gap-3 mt-7 text-[14px] text-zinc-300">
+            <div className="flex items-center gap-3">
+              <MessageCircle className="w-4.5 h-4.5 text-[#25d366] shrink-0" />
+              <span>Instant WebSocket messaging, reactions &amp; voice notes</span>
+            </div>
+            <div className="flex items-center gap-3">
+              <Video className="w-4.5 h-4.5 text-[#25d366] shrink-0" />
+              <span>Smooth low-data voice &amp; video calls worldwide</span>
+            </div>
+            <div className="flex items-center gap-3">
+              <Laptop className="w-4.5 h-4.5 text-[#25d366] shrink-0" />
+              <span>Link your phone account instantly with QR code</span>
+            </div>
+          </div>
           {onShowWelcome && (
             <button
               type="button"
               onClick={onShowWelcome}
-              className="mt-2.5 text-[12.5px] font-medium text-[#4ade80] hover:text-[#86efac] transition-colors underline underline-offset-4 decoration-[#25d366]/40 hover:decoration-[#86efac]"
+              className="mt-3 md:mt-7 text-[12.5px] md:text-[13.5px] font-medium text-[#4ade80] hover:text-[#86efac] transition-colors underline underline-offset-4 decoration-[#25d366]/40 hover:decoration-[#86efac]"
             >
               Replay welcome tour
             </button>
           )}
         </div>
 
-        <div className="relative z-10 space-y-2.5 pb-1">
+        <div className="relative z-10 space-y-2.5 pb-1 md:p-7 md:rounded-[32px] md:bg-[#101210]/90 md:border md:border-white/[0.08] md:shadow-[0_28px_80px_rgba(0,0,0,0.62)]">
           {mode === 'main' && (
             <>
               <div className="rounded-[24px] bg-[#161716] border border-white/[0.06] p-4 space-y-2.5">
                 <div className="flex items-center gap-3 text-[13px] text-zinc-200">
                   <MessageCircle className="w-4 h-4 text-[#25d366] shrink-0" />
-                  <span>Real-time WebSocket messaging & receipts</span>
+                  <span>Real-time WebSocket messaging &amp; receipts</span>
                 </div>
                 <div className="flex items-center gap-3 text-[13px] text-zinc-200">
                   <Video className="w-4 h-4 text-[#25d366] shrink-0" />
-                  <span>WebRTC voice & video calling + video avatars</span>
+                  <span>WebRTC voice &amp; video calling + video avatars</span>
                 </div>
                 <div className="flex items-center gap-3 text-[13px] text-zinc-200">
                   <ShieldCheck className="w-4 h-4 text-[#25d366] shrink-0" />
-                  <span>Google, Email & Phone OTP authentication</span>
+                  <span>Google, Email &amp; QR account linking</span>
                 </div>
               </div>
 
@@ -317,12 +393,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   disabled={loading || signingIn}
                   onClick={() => {
                     setFormError(null);
-                    setMode('phone');
+                    setMode('link');
                   }}
                   className="h-11 rounded-full bg-[#22c55e]/15 hover:bg-[#22c55e]/25 border border-[#25d366]/35 text-[#25d366] font-semibold text-[13.5px] flex items-center justify-center gap-1.5 transition-all disabled:opacity-60"
                 >
-                  <Phone className="w-4 h-4" />
-                  <span>Phone OTP</span>
+                  <QrCode className="w-4 h-4" />
+                  <span>Link account</span>
                 </button>
               </div>
             </>
@@ -421,104 +497,107 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             </form>
           )}
 
-          {mode === 'phone' && (
-            <form onSubmit={handleSendOtp} className="space-y-3.5 rounded-[24px] bg-[#161716] border border-white/[0.08] p-5">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('main');
-                    setFormError(null);
-                  }}
-                  aria-label="Back"
-                  className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center text-white"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <h2 className="text-[16px] font-semibold text-white">Phone verification</h2>
+          {mode === 'link' && (
+            <div className="space-y-3.5 rounded-[24px] bg-[#161716] border border-white/[0.08] p-5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopLinkTimers();
+                      setMode('main');
+                      setFormError(null);
+                    }}
+                    aria-label="Back"
+                    className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center text-white"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                  <h2 className="text-[16px] font-semibold text-white">Link account</h2>
+                </div>
+                {!linkApproved && (
+                  <button
+                    type="button"
+                    disabled={linkLoading}
+                    onClick={() => void startLinkSession()}
+                    aria-label="Refresh QR code"
+                    className="inline-flex items-center gap-1 text-[12px] text-[#25d366] font-medium hover:text-[#4ade80] disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${linkLoading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                )}
               </div>
 
-              <p className="text-[12.5px] text-zinc-400">
-                Enter your phone number with country code to receive a real SMS code via Firebase Auth.
-              </p>
-
-              <input
-                type="tel"
-                autoFocus
-                value={phoneInput}
-                onChange={(e) => setPhoneInput(e.target.value)}
-                placeholder="+1 415 555 0199"
-                className="w-full h-12 px-4 rounded-2xl bg-white/[0.06] border border-white/[0.1] text-[15px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#25d366]"
-              />
-
-              {displayError && (
-                <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-3 py-2 text-[12px] text-rose-300">
-                  {displayError}
+              {linkApproved ? (
+                <div className="py-6 flex flex-col items-center text-center gap-3">
+                  <div className="w-14 h-14 rounded-full bg-[#22c55e]/15 text-[#25d366] flex items-center justify-center">
+                    <CheckCircle2 className="w-7 h-7" />
+                  </div>
+                  <p className="text-[15px] font-semibold text-white">Account linked!</p>
+                  <p className="text-[12.5px] text-zinc-400">Signing you in to VibeChat…</p>
                 </div>
+              ) : (
+                <>
+                  <div className="flex flex-col items-center gap-3">
+                    <div className="relative w-52 h-52 rounded-2xl bg-white p-2.5 flex items-center justify-center overflow-hidden">
+                      {linkLoading ? (
+                        <Loader2 className="w-7 h-7 animate-spin text-[#0c0d0c]" />
+                      ) : qrDataUrl ? (
+                        <img
+                          src={qrDataUrl}
+                          alt="VibeChat account link QR code"
+                          className={`w-full h-full object-contain ${linkExpired ? 'opacity-20' : ''}`}
+                        />
+                      ) : (
+                        <QrCode className="w-10 h-10 text-zinc-400" />
+                      )}
+                      {linkExpired && !linkLoading && (
+                        <button
+                          type="button"
+                          onClick={() => void startLinkSession()}
+                          className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/70 text-white text-[12.5px] font-semibold"
+                        >
+                          <RefreshCw className="w-5 h-5 text-[#25d366]" />
+                          <span>QR expired — tap to reload</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {formattedCode && !linkExpired && (
+                      <div className="w-full rounded-2xl bg-black/40 border border-white/[0.08] px-4 py-2.5 flex items-center justify-between gap-2">
+                        <span className="text-[11.5px] text-zinc-400">Backup code</span>
+                        <span className="text-[16px] font-mono font-semibold tracking-[0.2em] text-white">
+                          {formattedCode}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {displayError && (
+                    <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-3 py-2 text-[12px] text-rose-300 text-center">
+                      {displayError}
+                    </div>
+                  )}
+
+                  <ol className="text-[12px] text-zinc-400 space-y-1.5 list-decimal list-inside px-1">
+                    <li>Open VibeChat on your phone.</li>
+                    <li>
+                      Go to <span className="text-zinc-200 font-medium">Settings → Linked devices</span>.
+                    </li>
+                    <li>
+                      Tap <span className="text-[#4ade80] font-medium">Link desktop</span> and scan this QR code.
+                    </li>
+                  </ol>
+
+                  {!linkExpired && linkSession && (
+                    <p className="text-[11px] text-zinc-500 text-center tabular-nums">
+                      Code expires in {mins}:{secs}
+                    </p>
+                  )}
+                </>
               )}
-
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full h-11 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[14px] flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-                {busy ? 'Sending code…' : 'Send SMS code'}
-              </button>
-
-              <p className="text-[11px] text-zinc-500 text-center">
-                Requires Phone Sign-In enabled in your Firebase Console.
-              </p>
-            </form>
-          )}
-
-          {mode === 'otp' && (
-            <form onSubmit={handleVerifyOtp} className="space-y-3.5 rounded-[24px] bg-[#161716] border border-white/[0.08] p-5">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('phone');
-                    setFormError(null);
-                  }}
-                  aria-label="Back"
-                  className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/[0.14] flex items-center justify-center text-white"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <h2 className="text-[16px] font-semibold text-white">Enter 6-digit code</h2>
-              </div>
-
-              <p className="text-[12.5px] text-zinc-400">
-                We sent a verification code to <span className="text-zinc-200">{phoneInput}</span>.
-              </p>
-
-              <input
-                type="text"
-                inputMode="numeric"
-                autoFocus
-                maxLength={6}
-                value={otpInput}
-                onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
-                placeholder="123456"
-                className="w-full h-12 px-4 rounded-2xl bg-white/[0.06] border border-white/[0.1] text-center tracking-[0.4em] text-[20px] font-semibold text-white placeholder:text-zinc-600 focus:outline-none focus:border-[#25d366]"
-              />
-
-              {displayError && (
-                <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-3 py-2 text-[12px] text-rose-300">
-                  {displayError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full h-11 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[14px] flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-                {busy ? 'Verifying…' : 'Verify & sign in'}
-              </button>
-            </form>
+            </div>
           )}
         </div>
       </div>

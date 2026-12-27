@@ -26,10 +26,20 @@ export const users = pgTable(
     privacyLastSeen: text('privacy_last_seen').notNull().default('everyone'), // everyone | contacts | nobody
     privacyPhoto: text('privacy_photo').notNull().default('everyone'),
     privacyAbout: text('privacy_about').notNull().default('everyone'),
+    requireMessageApproval: boolean('require_message_approval').notNull().default(false),
     readReceipts: boolean('read_receipts').notNull().default(true),
     appLockHash: text('app_lock_hash'),
     publicKeyJwk: text('public_key_jwk'),
     theme: text('theme').notNull().default('dark'),
+    role: text('role').notNull().default('user'), // user | admin
+    subscriptionTier: text('subscription_tier').notNull().default('free'), // free | plus | pro
+    subscriptionStatus: text('subscription_status').notNull().default('active'), // active | cancelled | expired
+    subscriptionExpiresAt: timestamp('subscription_expires_at'),
+    subscriptionCancelAtPeriodEnd: boolean('subscription_cancel_at_period_end').notNull().default(false),
+    equippedBadgeId: text('equipped_badge_id'),
+    equippedFrameId: text('equipped_frame_id'),
+    equippedEffectId: text('equipped_effect_id'),
+    equippedThemeId: text('equipped_theme_id'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
@@ -49,6 +59,8 @@ export const conversations = pgTable(
     avatarUrl: text('avatar_url'),
     inviteCode: text('invite_code').unique(),
     requireApproval: boolean('require_approval').notNull().default(false),
+    requestStatus: text('request_status').notNull().default('accepted'), // accepted | pending | declined
+    requestedById: integer('requested_by_id').references(() => users.id, { onDelete: 'set null' }),
     announcementOnly: boolean('announcement_only').notNull().default(false),
     communityId: integer('community_id'),
     disappearingSeconds: integer('disappearing_seconds'),
@@ -308,3 +320,175 @@ export const scheduledMessages = pgTable(
     index('scheduled_msgs_conv_idx').on(table.conversationId, table.senderId),
   ]
 );
+
+export const subscriptions = pgTable(
+  'subscriptions',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull()
+      .unique(),
+    tier: text('tier').notNull().default('free'), // free | plus | pro
+    status: text('status').notNull().default('active'), // active | cancelled | expired
+    provider: text('provider'), // paystack | flutterwave | system
+    amountNgn: integer('amount_ngn').notNull().default(0),
+    currentPeriodStart: timestamp('current_period_start'),
+    currentPeriodEnd: timestamp('current_period_end'),
+    cancelAtPeriodEnd: boolean('cancel_at_period_end').notNull().default(false),
+    cancelledAt: timestamp('cancelled_at'),
+    lastTransactionId: integer('last_transaction_id'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [index('subscriptions_tier_status_idx').on(table.tier, table.status)]
+);
+
+export const storeItems = pgTable(
+  'store_items',
+  {
+    id: text('id').primaryKey(),
+    category: text('category').notNull(), // sticker_pack | animated_reaction | theme | wallpaper | profile_frame | profile_effect | profile_badge
+    title: text('title').notNull(),
+    description: text('description').notNull(),
+    priceNgn: integer('price_ngn').notNull(),
+    includedInTier: text('included_in_tier'), // null | plus | pro
+    previewConfig: jsonb('preview_config').$type<Record<string, unknown>>().notNull(),
+    active: boolean('active').notNull().default(true),
+    sortOrder: integer('sort_order').notNull().default(0),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('store_items_category_idx').on(table.category, table.active)]
+);
+
+export const userEntitlements = pgTable(
+  'user_entitlements',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    itemId: text('item_id')
+      .references(() => storeItems.id, { onDelete: 'cascade' })
+      .notNull(),
+    source: text('source').notNull().default('purchase'), // purchase | admin_grant
+    transactionId: integer('transaction_id'),
+    grantedAt: timestamp('granted_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('user_entitlement_unique_idx').on(table.userId, table.itemId),
+    index('user_entitlement_user_idx').on(table.userId),
+  ]
+);
+
+export const paymentTransactions = pgTable(
+  'payment_transactions',
+  {
+    id: serial('id').primaryKey(),
+    reference: text('reference').notNull().unique(),
+    provider: text('provider').notNull(), // paystack | flutterwave
+    providerTxId: text('provider_tx_id'),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    purpose: text('purpose').notNull(), // subscription | store_item | business_plan
+    targetId: text('target_id').notNull(),
+    amountNgn: integer('amount_ngn').notNull(),
+    currency: text('currency').notNull().default('NGN'),
+    channel: text('channel').notNull().default('card'), // card | bank_transfer | ussd
+    status: text('status').notNull().default('pending'), // pending | success | failed | refunded
+    failureReason: text('failure_reason'),
+    providerPayload: jsonb('provider_payload').$type<Record<string, unknown> | null>(),
+    fulfilledAt: timestamp('fulfilled_at'),
+    refundedAt: timestamp('refunded_at'),
+    verifiedAt: timestamp('verified_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('payment_tx_user_idx').on(table.userId, table.createdAt),
+    index('payment_tx_status_idx').on(table.status, table.createdAt),
+  ]
+);
+
+export const businessProfiles = pgTable(
+  'business_profiles',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull()
+      .unique(),
+    businessName: text('business_name').notNull(),
+    category: text('category').notNull().default('Retail & Commerce'),
+    description: text('description').notNull().default(''),
+    address: text('address').notNull().default(''),
+    website: text('website').notNull().default(''),
+    supportEmail: text('support_email').notNull().default(''),
+    phone: text('phone').notNull().default(''),
+    businessHours: text('business_hours').notNull().default('Mon–Sat · 9:00 AM – 6:00 PM'),
+    planTier: text('plan_tier').notNull().default('none'), // none | starter | growth
+    planStatus: text('plan_status').notNull().default('inactive'), // inactive | active | cancelled | expired
+    planExpiresAt: timestamp('plan_expires_at'),
+    verificationStatus: text('verification_status').notNull().default('unverified'), // unverified | pending | verified | rejected
+    verificationNote: text('verification_note'),
+    greetingMessage: text('greeting_message').notNull().default(''),
+    awayMessage: text('away_message').notNull().default(''),
+    quickReplies: jsonb('quick_replies')
+      .$type<Array<{ id: string; shortcut: string; text: string }>>()
+      .notNull()
+      .default([]),
+    announcementText: text('announcement_text').notNull().default(''),
+    announcementUpdatedAt: timestamp('announcement_updated_at'),
+    accentColor: text('accent_color').notNull().default('#25d366'),
+    profileViews: integer('profile_views').notNull().default(0),
+    inquiriesCount: integer('inquiries_count').notNull().default(0),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [index('business_verif_idx').on(table.verificationStatus, table.planStatus)]
+);
+
+export const adCampaigns = pgTable(
+  'ad_campaigns',
+  {
+    id: serial('id').primaryKey(),
+    createdById: integer('created_by_id').references(() => users.id, { onDelete: 'set null' }),
+    title: text('title').notNull(),
+    sponsorName: text('sponsor_name').notNull(),
+    headline: text('headline').notNull(),
+    body: text('body').notNull(),
+    bannerUrl: text('banner_url'),
+    destinationUrl: text('destination_url').notNull(),
+    ctaLabel: text('cta_label').notNull().default('Learn more'),
+    placement: text('placement').notNull().default('discover'),
+    status: text('status').notNull().default('active'), // active | paused | scheduled | ended
+    startAt: timestamp('start_at').defaultNow().notNull(),
+    endAt: timestamp('end_at'),
+    impressionsCount: integer('impressions_count').notNull().default(0),
+    clicksCount: integer('clicks_count').notNull().default(0),
+    budgetNgn: integer('budget_ngn').notNull().default(0),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [index('ad_campaigns_status_idx').on(table.status, table.startAt)]
+);
+
+export const auditLogs = pgTable(
+  'audit_logs',
+  {
+    id: serial('id').primaryKey(),
+    actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    action: text('action').notNull(),
+    targetType: text('target_type').notNull(),
+    targetId: text('target_id').notNull(),
+    metadata: jsonb('metadata').$type<Record<string, unknown> | null>(),
+    ipAddress: text('ip_address'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('audit_logs_created_idx').on(table.createdAt),
+    index('audit_logs_actor_idx').on(table.actorUserId),
+  ]
+);
+

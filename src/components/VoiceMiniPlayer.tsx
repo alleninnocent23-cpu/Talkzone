@@ -34,7 +34,7 @@ export const VoiceMiniPlayer: React.FC<VoiceMiniPlayerProps> = ({
 
   return (
     <div
-      className={`anim-pop-in fixed left-3 right-3 ${bottomOffsetClass} z-[65] max-w-[440px] mx-auto liquid-glass-menu rounded-2xl px-3 py-2 flex items-center gap-2.5 shadow-2xl border border-white/[0.12]`}
+      className={`anim-pop-in fixed left-3 right-3 md:left-auto md:right-5 md:bottom-5 md:w-[360px] ${bottomOffsetClass} z-[65] max-w-[440px] mx-auto md:mx-0 liquid-glass-menu rounded-2xl px-3 py-2 flex items-center gap-2.5 shadow-2xl border border-white/[0.12]`}
     >
       <button
         type="button"

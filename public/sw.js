@@ -1,9 +1,10 @@
 const ICON_URL = '/assets/vibechat-logo.jpg';
 const BADGE_URL = '/assets/vibechat-notif-badge.png';
-const SHELL_CACHE = 'vibechat-shell-v2';
+const SHELL_CACHE = 'vibechat-shell-v5';
 const PRECACHE_CORE = ['/', '/index.html', '/manifest.json', ICON_URL, BADGE_URL];
 
 self.addEventListener('install', (event) => {
+  self.skipWaiting();
   event.waitUntil(
     caches
       .open(SHELL_CACHE)
@@ -77,12 +78,17 @@ self.addEventListener('fetch', (event) => {
   // Only handle same-origin HTTP(S) requests
   if (parsedUrl.origin !== self.location.origin) return;
 
-  // Never cache live API, WebSocket, or version check requests
+  // Never cache live API, WebSocket, version check, uploads, or Vite dev module requests
   if (
     parsedUrl.pathname.startsWith('/api/') ||
     parsedUrl.pathname.startsWith('/ws') ||
     parsedUrl.pathname === '/version.json' ||
-    parsedUrl.pathname.startsWith('/uploads/')
+    parsedUrl.pathname.startsWith('/uploads/') ||
+    parsedUrl.pathname.startsWith('/@vite/') ||
+    parsedUrl.pathname.startsWith('/@fs/') ||
+    parsedUrl.pathname.startsWith('/@react-refresh') ||
+    parsedUrl.pathname.startsWith('/node_modules/') ||
+    parsedUrl.pathname.startsWith('/src/')
   ) {
     return;
   }
@@ -116,14 +122,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Brand icons and hashed JS/CSS/font/image assets: cache-first with background refresh
-  const isStaticAsset =
-    parsedUrl.pathname.startsWith('/assets/') ||
-    parsedUrl.pathname.startsWith('/src/assets/') ||
-    parsedUrl.pathname === '/manifest.json' ||
-    /\.(?:js|mjs|css|woff2?|png|jpe?g|webp|svg|ico)$/i.test(parsedUrl.pathname);
+  // Immutable Vite hashed bundles under /assets/: cache-first for fast offline boot
+  const isHashedAsset = /^\/assets\/.+-[A-Za-z0-9_-]{6,}\.(?:js|mjs|css|woff2?|png|jpe?g|webp|svg)$/i.test(
+    parsedUrl.pathname
+  );
 
-  if (isStaticAsset) {
+  if (isHashedAsset) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;
@@ -138,6 +142,27 @@ self.addEventListener('fetch', (event) => {
           .catch(() => cached || new Response('', { status: 504 }));
       })
     );
+    return;
+  }
+
+  // Other static assets (unhashed JS/CSS, icons, manifest): network-first with offline fallback
+  const isStaticAsset =
+    parsedUrl.pathname.startsWith('/assets/') ||
+    parsedUrl.pathname === '/manifest.json' ||
+    /\.(?:js|mjs|css|woff2?|png|jpe?g|webp|svg|ico)$/i.test(parsedUrl.pathname);
+
+  if (isStaticAsset) {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(SHELL_CACHE).then((cache) => cache.put(req, copy).catch(() => {}));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((cached) => cached || new Response('', { status: 504 })))
+    );
   }
 });
 
@@ -151,14 +176,40 @@ async function showNotificationWithFallback(title, options) {
   }
 }
 
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|3gp|mkv|ogg|ogv)(\?|#|$)/i;
+
+function resolveNotificationIcon(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return ICON_URL;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || VIDEO_EXT_RE.test(trimmed)) return ICON_URL;
+  if (
+    trimmed.startsWith('/api/media/profiles/') ||
+    trimmed.startsWith('/uploads/') ||
+    trimmed.startsWith('/assets/')
+  ) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    // fallback below
+  }
+  return ICON_URL;
+}
+
 self.addEventListener('push', (event) => {
   let payload = {
     title: 'VibeChat',
     body: 'New notification',
     conversationId: null,
     senderName: null,
+    senderAvatar: null,
     conversationName: null,
     isGroup: false,
+    quickReplies: [],
     replyToken: null,
     tag: 'vibechat-alert',
   };
@@ -173,8 +224,12 @@ self.addEventListener('push', (event) => {
           body: parsed.body || '',
           conversationId: convId,
           senderName: parsed.senderName || null,
+          senderAvatar: typeof parsed.senderAvatar === 'string' ? parsed.senderAvatar : null,
           conversationName: parsed.conversationName || null,
           isGroup: Boolean(parsed.isGroup),
+          quickReplies: Array.isArray(parsed.quickReplies)
+            ? parsed.quickReplies.filter((x) => typeof x === 'string' && x.trim()).slice(0, 3)
+            : [],
           replyToken: parsed.replyToken || null,
           tag: parsed.tag || (convId ? `vibechat-conv-${convId}` : 'vibechat-alert'),
         };
@@ -230,6 +285,16 @@ self.addEventListener('push', (event) => {
         typeof payload.tag === 'string' &&
         (payload.tag.startsWith('vibechat-call-') || payload.tag.startsWith('vibechat-group-call-'));
 
+      const notifIcon = resolveNotificationIcon(
+        payload.senderAvatar || prevData.senderAvatar || null
+      );
+      const quickReplies =
+        payload.quickReplies.length > 0
+          ? payload.quickReplies
+          : Array.isArray(prevData.quickReplies)
+            ? prevData.quickReplies
+            : [];
+
       const actions = isChat && !isCall
         ? [
             {
@@ -238,6 +303,14 @@ self.addEventListener('push', (event) => {
               title: 'Reply',
               placeholder: 'Type a reply...',
             },
+            ...(quickReplies.length > 0
+              ? [
+                  {
+                    action: 'smart-reply:0',
+                    title: quickReplies[0].slice(0, 24),
+                  },
+                ]
+              : []),
             {
               action: 'mark-read',
               title: 'Mark read',
@@ -254,7 +327,7 @@ self.addEventListener('push', (event) => {
 
       await showNotificationWithFallback(displayTitle, {
         body: displayBody,
-        icon: ICON_URL,
+        icon: notifIcon,
         badge: BADGE_URL,
         tag: payload.tag,
         renotify: true,
@@ -266,6 +339,8 @@ self.addEventListener('push', (event) => {
         data: {
           conversationId: isChat ? convId : null,
           replyToken: payload.replyToken || prevData.replyToken || null,
+          senderAvatar: notifIcon !== ICON_URL ? notifIcon : null,
+          quickReplies,
           lines,
           count,
           baseTitle,
@@ -285,8 +360,16 @@ self.addEventListener('notificationclick', (event) => {
 
   notif.close();
 
-  if (action === 'reply') {
-    const replyText = typeof event.reply === 'string' ? event.reply.trim() : '';
+  if (action === 'reply' || action.startsWith('smart-reply:')) {
+    const smartIdx = action.startsWith('smart-reply:')
+      ? Number(action.slice('smart-reply:'.length))
+      : -1;
+    const replyText =
+      smartIdx >= 0 && Array.isArray(data.quickReplies) && typeof data.quickReplies[smartIdx] === 'string'
+        ? data.quickReplies[smartIdx].trim()
+        : typeof event.reply === 'string'
+          ? event.reply.trim()
+          : '';
     if (!replyText || !Number.isInteger(convId) || convId <= 0) {
       return;
     }

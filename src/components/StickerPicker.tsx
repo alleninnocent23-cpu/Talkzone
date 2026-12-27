@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Trash2, Volume2, X } from 'lucide-react';
 import { getDeviceMediaUrl } from '../lib/deviceMedia';
+import type { StoreItemView } from '../types';
 import {
   deleteCustomStickerAsync,
   getAllStickers,
@@ -9,6 +10,7 @@ import {
   onStickersChange,
   stickerHasSound,
   type StickerItem,
+  type StickerSoundPreset,
 } from '../lib/stickers';
 
 interface StickerTileProps {
@@ -102,6 +104,31 @@ interface StickerPickerProps {
   onClose: () => void;
   refreshToken: number;
   preferredSection?: string | null;
+  storeItems?: StoreItemView[];
+}
+
+function buildStoreStickers(storeItems: StoreItemView[]): StickerItem[] {
+  const out: StickerItem[] = [];
+  for (const item of storeItems) {
+    if (item.category !== 'sticker_pack' || !item.accessible) continue;
+    const section = String(item.previewConfig?.sectionName || item.title);
+    const list = Array.isArray(item.previewConfig?.stickers)
+      ? (item.previewConfig.stickers as Array<Record<string, unknown>>)
+      : [];
+    list.forEach((st, idx) => {
+      out.push({
+        id: String(st.id || `${item.id}-${idx}`),
+        section,
+        label: String(st.label || 'Sticker'),
+        kind: 'emoji',
+        emoji: String(st.emoji || '✨'),
+        bg: String(st.bg || 'linear-gradient(135deg,#059669,#14532d)'),
+        soundPreset: (st.soundPreset as StickerSoundPreset | undefined) || undefined,
+        createdAt: 100 + idx,
+      });
+    });
+  }
+  return out;
 }
 
 export const StickerPicker: React.FC<StickerPickerProps> = ({
@@ -110,8 +137,12 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
   onClose,
   refreshToken,
   preferredSection,
+  storeItems = [],
 }) => {
-  const [stickers, setStickers] = useState<StickerItem[]>(() => getAllStickers());
+  const [stickers, setStickers] = useState<StickerItem[]>(() => [
+    ...getAllStickers(),
+    ...buildStoreStickers(storeItems),
+  ]);
   const sections = getStickerSections(stickers);
   const [activeSection, setActiveSection] = useState<string>('Sound');
 
@@ -120,7 +151,10 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
     const sync = async () => {
       const custom = await loadCustomStickersAsync();
       if (!alive) return;
-      const next = getAllStickers(custom);
+      const storePackStickers = buildStoreStickers(storeItems);
+      const base = getAllStickers(custom);
+      const seen = new Set(base.map((s) => s.id));
+      const next = [...base, ...storePackStickers.filter((s) => !seen.has(s.id))];
       setStickers(next);
       const secs = getStickerSections(next);
       if (preferredSection && secs.includes(preferredSection)) {
@@ -137,7 +171,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
       alive = false;
       unsub();
     };
-  }, [refreshToken, preferredSection]);
+  }, [refreshToken, preferredSection, storeItems]);
 
   const itemsInSection = stickers.filter((s) =>
     activeSection === 'My Stickers'
@@ -147,7 +181,8 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
 
   const handleDelete = async (id: string) => {
     const nextCustom = await deleteCustomStickerAsync(id);
-    setStickers(getAllStickers(nextCustom));
+    const storePackStickers = buildStoreStickers(storeItems);
+    setStickers([...getAllStickers(nextCustom), ...storePackStickers]);
   };
 
   return (

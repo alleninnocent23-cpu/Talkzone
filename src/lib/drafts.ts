@@ -46,6 +46,47 @@ export function saveDraft(conversationId: number, text: string): void {
   window.dispatchEvent(new CustomEvent(DRAFTS_EVENT));
 }
 
+export function saveAllDrafts(next: DraftMap): void {
+  const clean: DraftMap = {};
+  for (const [k, v] of Object.entries(next)) {
+    if (/^\d{1,12}$/.test(k) && typeof v === 'string' && v.trim().length > 0) {
+      clean[k] = v.slice(0, 4000);
+    }
+  }
+  try {
+    localStorage.setItem(DRAFTS_KEY, JSON.stringify(clean));
+  } catch {
+    // ignore storage errors
+  }
+  window.dispatchEvent(new CustomEvent(DRAFTS_EVENT));
+}
+
+export function mergeSyncedDrafts(remote: DraftMap | undefined | null): DraftMap {
+  if (!remote || typeof remote !== 'object') return loadAllDrafts();
+  const local = loadAllDrafts();
+  const merged: DraftMap = { ...local };
+  let changed = false;
+  for (const [k, v] of Object.entries(remote)) {
+    if (!/^\d{1,12}$/.test(k) || typeof v !== 'string') continue;
+    const trimmed = v.slice(0, 4000);
+    if (!trimmed.trim()) continue;
+    // Keep non-empty active local draft; pull remote draft if local is empty
+    if (!(k in merged) || !merged[k].trim()) {
+      merged[k] = trimmed;
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      localStorage.setItem(DRAFTS_KEY, JSON.stringify(merged));
+    } catch {
+      // ignore storage errors
+    }
+    window.dispatchEvent(new CustomEvent(DRAFTS_EVENT));
+  }
+  return merged;
+}
+
 export function clearDraft(conversationId: number): void {
   saveDraft(conversationId, '');
 }

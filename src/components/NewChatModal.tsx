@@ -10,6 +10,7 @@ import {
   UserPlus,
   Share2,
   Copy,
+  Bookmark,
   Mail,
   Trash2,
 } from 'lucide-react';
@@ -276,6 +277,30 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={async () => {
+            try {
+              const saved = await api.getOrCreateSavedChat();
+              onCreated(saved);
+              onNotify('Saved Messages', 'Private space synced across your devices.');
+            } catch (err) {
+              setError(err instanceof Error ? err.message : 'Could not open Saved Messages');
+            }
+          }}
+          className="mb-3 w-full flex items-center gap-3 px-3 py-2.5 rounded-2xl bg-[#25d366]/10 hover:bg-[#25d366]/15 border border-[#25d366]/25 text-left transition-colors"
+        >
+          <span className="w-9 h-9 rounded-full bg-[#25d366] text-[#09120b] flex items-center justify-center shrink-0">
+            <Bookmark className="w-4 h-4 fill-current" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[13.5px] font-semibold text-white">Saved Messages</p>
+            <p className="text-[11.5px] text-zinc-300 truncate">
+              Message yourself — notes, files, voice memos & photos
+            </p>
+          </div>
+        </button>
 
         <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-2 mb-3">
           {[

@@ -72,7 +72,7 @@ const SLIDES: WelcomeSlide[] = [
     label: 'Built for Everywhere',
     title: 'Private by default, ready on every device',
     description:
-      'Sign in smoothly from any browser or Android app with Google, Email, or Phone OTP. Protect chats with a PIN lock and keep avatars cached offline.',
+      'Sign in smoothly from any phone, browser, or desktop app with Google, Email, or QR code account linking. Protect chats with a PIN lock and keep avatars cached offline.',
     highlights: ['Any-browser sign-in', 'PIN app lock', 'Offline avatar cache'],
     durationMs: 5600,
     accentGlow: 'rgba(37, 211, 102, 0.28)',

@@ -58,7 +58,10 @@ function cacheRemoteMediaInBackground(
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return Promise.resolve(null);
   }
-  if (!/^https?:|^\/uploads\//i.test(rawUrl) && !/^https?:|^\/uploads\//i.test(resolvedUrl)) {
+  if (
+    !/^https?:|^\/uploads\/|^\/api\/media\/profiles\//i.test(rawUrl) &&
+    !/^https?:|^\/uploads\/|^\/api\/media\/profiles\//i.test(resolvedUrl)
+  ) {
     return Promise.resolve(null);
   }
   const existing = inflightCache.get(resolvedUrl);

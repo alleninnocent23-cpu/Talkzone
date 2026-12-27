@@ -5,6 +5,7 @@ import {
   Loader2,
   Lock,
   Phone,
+  Plus,
   Search,
   Sparkles,
   Unlock,
@@ -17,11 +18,13 @@ import {
   getActiveAccountSlotId,
   getActiveAuth,
   getFriendlyAuthError,
+  getLinkedSession,
   getSavedAccounts,
   logOut,
   onActiveAccountChange,
   signInWithGoogle,
   upsertSavedAccount,
+  type LinkedSessionEntry,
 } from './lib/firebase';
 import {
   checkServerHealth,
@@ -38,10 +41,14 @@ import {
 } from './lib/chatSounds';
 import {
   decryptDirectText,
+  exportKeyRingSnapshot,
   getOrCreateIdentityKeyPair,
   hydrateCryptoStore,
   isE2eeMetadata,
+  mergeSyncedKeyRing,
+  recallPlaintextForMessage,
 } from './lib/crypto';
+import { GlobalSearchResults, type GlobalSearchHit } from './components/GlobalSearchResults';
 import {
   deleteDeviceMediaBatch,
   extractLocalMediaId,
@@ -57,6 +64,7 @@ import {
 } from './lib/appUpdate';
 import { AppUpdateModal } from './components/AppUpdateModal';
 import {
+  canPromptNotificationPermission,
   clearConversationNotification,
   initOutsideNotifications,
   listenNotificationActions,
@@ -64,6 +72,8 @@ import {
   sendOutsideNotification,
   unregisterBackgroundPush,
 } from './lib/notifications';
+import { mergeSyncedDrafts } from './lib/drafts';
+import { getSmartQuickReplies } from './lib/smartReplies';
 import { hydrateReminders, popDueReminders } from './lib/reminders';
 import {
   addPendingClearChat,
@@ -117,7 +127,7 @@ import {
 } from './lib/lockedChats';
 import { FilterTabs } from './components/FilterTabs';
 import { ChatList } from './components/ChatList';
-import { BottomNav, type NavTab } from './components/BottomNav';
+import { BottomNav, DesktopNavRail, type NavTab } from './components/BottomNav';
 import { ChatRoom, type OfflineQueuedMessage } from './components/ChatRoom';
 import { UpdatesScreen } from './components/UpdatesScreen';
 import { CommunitiesScreen } from './components/CommunitiesScreen';
@@ -134,6 +144,12 @@ import { StatusViewerModal } from './components/StatusViewerModal';
 import { VoiceMiniPlayer } from './components/VoiceMiniPlayer';
 import { LanguageSetupModal } from './components/LanguageSetupModal';
 import { AccountSwitcherModal } from './components/AccountSwitcherModal';
+import { PaymentCheckoutModal, type CheckoutOrder } from './components/PaymentCheckoutModal';
+import { SubscriptionModal } from './components/SubscriptionModal';
+import { VibeStoreModal } from './components/VibeStoreModal';
+import { ProInsightsModal } from './components/ProInsightsModal';
+import { BusinessCenterModal } from './components/BusinessCenterModal';
+import { AdminRevenueDashboard } from './components/AdminRevenueDashboard';
 import {
   hasCompletedLanguageSetup,
   loadPreferredLanguage,
@@ -154,6 +170,10 @@ interface ToastAlert {
   id: number;
   title: string;
   body: string;
+  avatarUrl?: string | null;
+  avatarName?: string;
+  conversationId?: number;
+  quickReplies?: string[];
 }
 
 export default function App() {
@@ -164,6 +184,9 @@ export default function App() {
   }, []);
 
   const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
+  const [linkedSession, setLinkedSession] = useState<LinkedSessionEntry | null>(() =>
+    getLinkedSession()
+  );
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [showWelcome, setShowWelcome] = useState<boolean>(true);
@@ -192,6 +215,10 @@ export default function App() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [globalUserHits, setGlobalUserHits] = useState<PublicUser[]>([]);
+  const [globalMessageHits, setGlobalMessageHits] = useState<GlobalSearchHit[]>([]);
+  const [globalMediaHits, setGlobalMediaHits] = useState<GlobalSearchHit[]>([]);
+  const [globalSearchLoading, setGlobalSearchLoading] = useState(false);
+  const [focusMessageId, setFocusMessageId] = useState<number | null>(null);
   const [activeFilter, setActiveFilter] = useState('all');
   const [showArchived, setShowArchived] = useState(false);
   const [showLockedFolder, setShowLockedFolder] = useState(false);
@@ -226,6 +253,13 @@ export default function App() {
   const [showAssistant, setShowAssistant] = useState(false);
   const [assistantInitialPrompt, setAssistantInitialPrompt] = useState<string | undefined>(undefined);
   const [showLogoModal, setShowLogoModal] = useState(false);
+  const [showSubscriptions, setShowSubscriptions] = useState(false);
+  const [showStore, setShowStore] = useState(false);
+  const [showBusiness, setShowBusiness] = useState(false);
+  const [showInsights, setShowInsights] = useState(false);
+  const [showAdminDashboard, setShowAdminDashboard] = useState(false);
+  const [checkoutOrder, setCheckoutOrder] = useState<CheckoutOrder | null>(null);
+  const [monetizationRefreshToken, setMonetizationRefreshToken] = useState(0);
   const [previewConv, setPreviewConv] = useState<ConversationSummary | null>(null);
   const [viewingStatus, setViewingStatus] = useState<StatusItem | null>(null);
   const [mediaPreview, setMediaPreview] = useState<{
@@ -312,12 +346,16 @@ export default function App() {
   lockedChatIdsRef.current = lockedChatIds;
   lockedFolderUnlockedRef.current = lockedFolderUnlocked;
 
-  const fbUserRef = useRef<FirebaseUser | null>(null);
-  fbUserRef.current = fbUser;
+  const activeUid = fbUser?.uid || linkedSession?.uid || null;
+  const hasSession = Boolean(fbUser || linkedSession);
+
+  const fbUserRef = useRef<{ uid: string } | null>(null);
+  fbUserRef.current = fbUser || (linkedSession ? { uid: linkedSession.uid } : null);
   const refreshAllRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
     return onActiveAccountChange(() => {
+      setLinkedSession(getLinkedSession());
       setSavedAccountsCount(getSavedAccounts().length);
       setActiveChatId(null);
       setShowProfileView(false);
@@ -386,6 +424,9 @@ export default function App() {
         savePreferredLanguage(p.preferredLanguage, profile.id, p.languageSetupDone !== false);
         setPreferredLanguage(p.preferredLanguage);
       }
+      if (p.drafts && typeof p.drafts === 'object') {
+        mergeSyncedDrafts(p.drafts);
+      }
       if (p.theme && p.theme !== profile.theme) {
         setMe((curr) => (curr ? { ...curr, theme: p.theme! } : curr));
       }
@@ -394,13 +435,74 @@ export default function App() {
     }
   }, []);
 
-  const showToast = useCallback((title: string, body = '') => {
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    setToast({ id: Date.now(), title, body });
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3600);
-  }, []);
+  const showToast = useCallback(
+    (
+      title: string,
+      body = '',
+      opts?: {
+        avatarUrl?: string | null;
+        avatarName?: string;
+        conversationId?: number;
+        quickReplies?: string[];
+        durationMs?: number;
+      }
+    ) => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      setToast({
+        id: Date.now(),
+        title,
+        body,
+        avatarUrl: opts?.avatarUrl,
+        avatarName: opts?.avatarName,
+        conversationId: opts?.conversationId,
+        quickReplies: opts?.quickReplies,
+      });
+      const timeout = opts?.durationMs ?? (opts?.quickReplies?.length ? 6500 : 3600);
+      toastTimerRef.current = window.setTimeout(() => setToast(null), timeout);
+    },
+    []
+  );
 
   const notifySimple = useCallback((msg: string) => showToast(msg, ''), [showToast]);
+
+  // Verify gateway callback redirect (?paymentRef=, ?reference=, ?trxref=, ?tx_ref=) on mount
+  useEffect(() => {
+    if (!me?.id || me.id <= 0 || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const ref =
+      params.get('paymentRef') ||
+      params.get('tx_ref') ||
+      params.get('trxref') ||
+      params.get('reference');
+    if (!ref || !/^[a-zA-Z0-9_-]{6,80}$/.test(ref)) return;
+
+    // Clean query params immediately so reloads don't re-verify unnecessarily
+    for (const k of ['paymentRef', 'tx_ref', 'trxref', 'reference', 'status', 'transaction_id']) {
+      params.delete(k);
+    }
+    const cleanSearch = params.toString();
+    const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+
+    api
+      .verifyPayment(ref)
+      .then(async (res) => {
+        if (res.status === 'success') {
+          const updatedMe = await api.getMe().catch(() => null);
+          if (updatedMe) setMe(updatedMe);
+          setMonetizationRefreshToken((n) => n + 1);
+          showToast('Payment verified & activated', ref);
+        } else if (res.status === 'failed') {
+          setMonetizationRefreshToken((n) => n + 1);
+          showToast('Payment was not completed', res.error || ref);
+        } else {
+          showToast('Payment verification pending', 'Check Subscriptions > History shortly');
+        }
+      })
+      .catch(() => {
+        showToast('Could not verify payment status yet', 'Open Subscriptions to re-check');
+      });
+  }, [me?.id, showToast]);
 
   // Message reminders background scheduler (works offline & across chats)
   useEffect(() => {
@@ -410,12 +512,20 @@ export default function App() {
       if (cancelled) return;
       const due = popDueReminders();
       for (const rem of due) {
-        showToast(`Reminder · ${rem.conversationName}`, rem.snippet);
+        const remConv = conversationsRef.current.find((c) => c.id === rem.conversationId);
+        const remAvatar = remConv?.otherUser?.avatarUrl || remConv?.avatarUrl || null;
+        showToast(`Reminder · ${rem.conversationName}`, rem.snippet, {
+          avatarUrl: remAvatar,
+          avatarName: rem.conversationName,
+          conversationId: rem.conversationId,
+          durationMs: 7000,
+        });
         if (pushEnabledRef.current) {
           void sendOutsideNotification({
             conversationId: rem.conversationId,
             title: `Reminder · ${rem.conversationName}`,
             body: rem.snippet,
+            senderAvatar: remAvatar,
           });
         }
       }
@@ -436,15 +546,124 @@ export default function App() {
           subtitle: 'Verify Fingerprint, Face ID, or PIN to open this chat',
           onVerified: () => {
             setLockedFolderUnlocked(true);
+            setShowProfileView(false);
             setActiveChatId(convId);
           },
         });
         return;
       }
+      setShowProfileView(false);
       setActiveChatId(convId);
     },
     []
   );
+
+  const sendQuickReplyForConv = useCallback((convId: number, text: string) => {
+    const currentMe = meRef.current;
+    if (!currentMe) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const clientMsgId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+    const optimisticMsg: ChatMessage = {
+      id: -Date.now(),
+      clientMsgId,
+      conversationId: convId,
+      senderId: currentMe.id,
+      senderName: currentMe.displayName,
+      senderAvatar: currentMe.avatarUrl,
+      type: 'text',
+      body: trimmed,
+      mediaUrl: null,
+      mediaName: null,
+      mediaMime: null,
+      replyToId: null,
+      forwardedFromId: null,
+      metadata: null,
+      isEdited: false,
+      isDeletedEveryone: false,
+      isPinned: false,
+      isStarred: false,
+      reactions: [],
+      expiresAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      status: 'pending',
+    };
+
+    const uid = fbUserRef.current?.uid;
+    if (uid) appendCachedMessage(uid, convId, optimisticMsg);
+    if (activeChatIdRef.current === convId) {
+      setActiveMessages((prev) => [...prev, optimisticMsg]);
+    }
+    setConversations((prev) =>
+      prev
+        .map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                unreadCount: 0,
+                updatedAt: nowIso,
+                lastMessage: {
+                  id: optimisticMsg.id,
+                  type: 'text' as const,
+                  body: trimmed,
+                  senderId: currentMe.id,
+                  senderName: currentMe.displayName,
+                  createdAt: nowIso,
+                  isDeletedEveryone: false,
+                },
+              }
+            : c
+        )
+        .sort((a, b) => {
+          if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+          return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        })
+    );
+
+    const queueForRetry = () => {
+      try {
+        const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+        const list = raw ? (JSON.parse(raw) as OfflineQueuedMessage[]) : [];
+        list.push({
+          clientMsgId,
+          conversationId: convId,
+          type: 'text',
+          body: trimmed,
+          createdAt: nowIso,
+        });
+        localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(list));
+      } catch {
+        // ignore
+      }
+    };
+
+    if (!navigator.onLine) {
+      queueForRetry();
+      return;
+    }
+
+    api
+      .sendMessage(convId, {
+        clientMsgId,
+        type: 'text',
+        body: trimmed,
+      })
+      .then((saved) => {
+        if (uid) appendCachedMessage(uid, convId, saved);
+        if (activeChatIdRef.current === convId) {
+          setActiveMessages((prev) =>
+            prev.map((m) => (m.clientMsgId === clientMsgId ? { ...saved, status: 'sent' } : m))
+          );
+        }
+        api.markRead(convId).catch(() => {});
+      })
+      .catch(() => {
+        queueForRetry();
+      });
+  }, []);
 
   const firePushNotification = useCallback(
     async (
@@ -453,8 +672,10 @@ export default function App() {
       conversationId?: number,
       opts?: {
         senderName?: string;
+        senderAvatar?: string | null;
         conversationName?: string;
         isGroup?: boolean;
+        quickReplies?: string[];
         tag?: string;
       }
     ) => {
@@ -465,8 +686,10 @@ export default function App() {
         body,
         conversationId,
         senderName: opts?.senderName,
+        senderAvatar: opts?.senderAvatar,
         conversationName: opts?.conversationName,
         isGroup: opts?.isGroup,
+        quickReplies: opts?.quickReplies,
         tag: opts?.tag,
       });
     },
@@ -476,11 +699,31 @@ export default function App() {
   // Prepare outside OS notifications, background Web Push subscription & notification click/reply routing
   useEffect(() => {
     if (!me) return;
+    let gestureCleanup: (() => void) | undefined;
+
     if (pushEnabled) {
-      initOutsideNotifications().catch(() => {});
-      registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
-        .then((ok) => setWebPushActive(ok))
-        .catch(() => setWebPushActive(false));
+      initOutsideNotifications()
+        .then((granted) => {
+          if (granted) {
+            return registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
+              .then((ok) => setWebPushActive(ok))
+              .catch(() => setWebPushActive(false));
+          }
+          // Modern browsers block permission prompts until the user interacts once
+          if (canPromptNotificationPermission()) {
+            const onFirstGesture = () => {
+              gestureCleanup?.();
+              gestureCleanup = undefined;
+              registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
+                .then((ok) => setWebPushActive(ok))
+                .catch(() => setWebPushActive(false));
+            };
+            window.addEventListener('pointerdown', onFirstGesture, { once: true, passive: true });
+            gestureCleanup = () => window.removeEventListener('pointerdown', onFirstGesture);
+          }
+          return undefined;
+        })
+        .catch(() => {});
     } else {
       setWebPushActive(false);
     }
@@ -500,115 +743,12 @@ export default function App() {
       // ignore
     }
 
-    return listenNotificationActions({
+    const unsubNotif = listenNotificationActions({
       onOpenConversation: (convId) => {
         openChatGuarded(convId);
       },
       onQuickReply: (convId, text) => {
-        const currentMe = meRef.current;
-        if (!currentMe) return;
-        const trimmed = text.trim();
-        if (!trimmed) return;
-
-        const clientMsgId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const nowIso = new Date().toISOString();
-        const optimisticMsg: ChatMessage = {
-          id: -Date.now(),
-          clientMsgId,
-          conversationId: convId,
-          senderId: currentMe.id,
-          senderName: currentMe.displayName,
-          senderAvatar: currentMe.avatarUrl,
-          type: 'text',
-          body: trimmed,
-          mediaUrl: null,
-          mediaName: null,
-          mediaMime: null,
-          replyToId: null,
-          forwardedFromId: null,
-          metadata: null,
-          isEdited: false,
-          isDeletedEveryone: false,
-          isPinned: false,
-          isStarred: false,
-          reactions: [],
-          expiresAt: null,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-          status: 'pending',
-        };
-
-        const uid = fbUserRef.current?.uid;
-        if (uid) appendCachedMessage(uid, convId, optimisticMsg);
-        if (activeChatIdRef.current === convId) {
-          setActiveMessages((prev) => [...prev, optimisticMsg]);
-        }
-        setConversations((prev) =>
-          prev
-            .map((c) =>
-              c.id === convId
-                ? {
-                    ...c,
-                    unreadCount: 0,
-                    updatedAt: nowIso,
-                    lastMessage: {
-                      id: optimisticMsg.id,
-                      type: 'text' as const,
-                      body: trimmed,
-                      senderId: currentMe.id,
-                      senderName: currentMe.displayName,
-                      createdAt: nowIso,
-                      isDeletedEveryone: false,
-                    },
-                  }
-                : c
-            )
-            .sort((a, b) => {
-              if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-              return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
-            })
-        );
-
-        const queueForRetry = () => {
-          try {
-            const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-            const list = raw ? (JSON.parse(raw) as OfflineQueuedMessage[]) : [];
-            list.push({
-              clientMsgId,
-              conversationId: convId,
-              type: 'text',
-              body: trimmed,
-              createdAt: nowIso,
-            });
-            localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(list));
-          } catch {
-            // ignore
-          }
-        };
-
-        if (!navigator.onLine) {
-          queueForRetry();
-          return;
-        }
-
-        api
-          .sendMessage(convId, {
-            clientMsgId,
-            type: 'text',
-            body: trimmed,
-          })
-          .then((saved) => {
-            if (uid) appendCachedMessage(uid, convId, saved);
-            if (activeChatIdRef.current === convId) {
-              setActiveMessages((prev) =>
-                prev.map((m) => (m.clientMsgId === clientMsgId ? { ...saved, status: 'sent' } : m))
-              );
-            }
-            api.markRead(convId).catch(() => {});
-          })
-          .catch(() => {
-            queueForRetry();
-          });
+        sendQuickReplyForConv(convId, text);
       },
       onQuickReplySent: (convId) => {
         setConversations((prev) =>
@@ -625,7 +765,11 @@ export default function App() {
         }
       },
     });
-  }, [me, pushEnabled, openChatGuarded]);
+    return () => {
+      gestureCleanup?.();
+      unsubNotif();
+    };
+  }, [me, pushEnabled, openChatGuarded, sendQuickReplyForConv]);
 
   // Sync light/dark theme and personalization attributes on shell
   useEffect(() => {
@@ -778,40 +922,30 @@ export default function App() {
   }, []);
   refreshAllRef.current = refreshAll;
 
-  // Auth listener & offline-first bootstrap
+  // Auth listener & offline-first bootstrap (supports Firebase Auth and QR-linked desktop sessions)
   useEffect(() => {
     if (mobileAuthSessionId) return;
-    checkRedirectSignInResult();
-    const activeAuth = getActiveAuth();
-    const unsub = onAuthStateChanged(activeAuth, async (user) => {
-      setFbUser(user);
+    let cancelled = false;
+
+    const bootstrapAccount = async (user: {
+      uid: string;
+      email: string;
+      phoneNumber: string | null;
+      displayName: string | null;
+      photoURL: string | null;
+      isLinked?: boolean;
+    }) => {
       setAuthError(null);
-      if (!user) {
-        setMe(null);
-        setConversations([]);
-        setStatuses([]);
-        setChannels([]);
-        setCalls([]);
-        setActiveChatId(null);
-        setPinUnlocked(false);
-        setShowLockedFolder(false);
-        setLockedFolderUnlocked(false);
-        setLockedChatIds([]);
-        setShowWelcome(true);
-        keySyncedRef.current = false;
-        setAuthLoading(false);
-        return;
-      }
-
-      // 0. Hydrate permanent device E2EE keyring & unlimited plaintext cache BEFORE loading chats or syncing keys
       await hydrateCryptoStore(user.uid);
+      if (cancelled) return;
 
-      // 1. Hydrate immediately from device cache (localStorage + IndexedDB fallback) so account & messages load offline
       let cached = loadOfflineSnapshot(user.uid);
       if (!cached?.me) {
         const kvCached = await loadOfflineSnapshotAsync(user.uid);
         if (kvCached) cached = kvCached;
       }
+      if (cancelled) return;
+
       const hasCachedProfile = Boolean(cached?.me);
       if (cached?.me) {
         setMe(cached.me);
@@ -825,7 +959,6 @@ export default function App() {
         setAuthLoading(false);
         setDataLoading(false);
       } else if (!navigator.onLine) {
-        // First-time launch while offline: synthesize local offline account from Firebase Auth user
         const offlineProfile: DbUser = {
           id: -1,
           uid: user.uid,
@@ -855,7 +988,6 @@ export default function App() {
         setDataLoading(true);
       }
 
-      // 2. Refresh live account & chats from server in background when online
       if (!navigator.onLine && hasCachedProfile) {
         return;
       }
@@ -864,25 +996,29 @@ export default function App() {
       let lastErr: unknown = null;
       const attempts = hasCachedProfile ? 1 : 3;
       for (let attempt = 0; attempt < attempts; attempt++) {
+        if (cancelled) return;
         try {
           if (attempt > 0) {
             await new Promise((r) => setTimeout(r, 900 * attempt));
           }
           const profile = await api.getMe();
+          if (cancelled) return;
           setMe(profile);
           setPinUnlocked((prev) =>
             hasCachedProfile
               ? prev
               : !(profile.hasAppLock || isBiometricEnabledForUser(profile.id))
           );
-          upsertSavedAccount({
-            slotId: getActiveAccountSlotId(),
-            uid: user.uid,
-            email: profile.email || user.email || '',
-            displayName: profile.displayName,
-            avatarUrl: profile.avatarUrl || user.photoURL || null,
-          });
-          setSavedAccountsCount(getSavedAccounts().length);
+          if (!user.isLinked) {
+            upsertSavedAccount({
+              slotId: getActiveAccountSlotId(),
+              uid: user.uid,
+              email: profile.email || user.email || '',
+              displayName: profile.displayName,
+              avatarUrl: profile.avatarUrl || user.photoURL || null,
+            });
+            setSavedAccountsCount(getSavedAccounts().length);
+          }
           saveOfflineSnapshot(user.uid, { me: profile });
           await refreshAll();
           await hydrateCloudPreferences(profile);
@@ -890,16 +1026,39 @@ export default function App() {
             setShowLanguageSetup({ firstSetup: true });
           }
 
-          // Sync local Web Crypto public identity key once per session (after keyring hydration)
           if (!keySyncedRef.current) {
             keySyncedRef.current = true;
+            try {
+              const remote = await api.getSyncedKeyRing();
+              if (remote.keyring) {
+                const merged = await mergeSyncedKeyRing(user.uid, remote.keyring);
+                if (merged.changed && merged.ring) {
+                  api.putSyncedKeyRing(merged.ring).catch(() => {});
+                }
+              }
+            } catch {
+              // Offline or unavailable: fall back to local keyring
+            }
             const kp = await getOrCreateIdentityKeyPair(user.uid);
             if (kp) {
               const jwkStr = JSON.stringify(kp.publicKeyJwk);
               if (profile.publicKeyJwk !== jwkStr) {
                 api.updateMe({ publicKeyJwk: jwkStr }).catch(() => {});
               }
+              const snapshot = await exportKeyRingSnapshot(user.uid);
+              if (snapshot) {
+                api.putSyncedKeyRing(snapshot).catch(() => {});
+              }
             }
+            api.getDynamicLock().catch(() => {});
+            api
+              .getSessions()
+              .then((res) => {
+                if (res.isNewDeviceAlert) {
+                  notifySimple('New sign-in detected — check Settings → Linked devices');
+                }
+              })
+              .catch(() => {});
           }
           loaded = true;
           break;
@@ -910,35 +1069,201 @@ export default function App() {
           }
         }
       }
-      if (!loaded && !hasCachedProfile && navigator.onLine) {
+      if (!cancelled && !loaded && !hasCachedProfile && navigator.onLine) {
         setAuthError(
           lastErr instanceof Error
             ? lastErr.message
             : 'Could not reach VibeChat server. Check your connection and retry.'
         );
       }
-      setDataLoading(false);
+      if (!cancelled) setDataLoading(false);
+    };
+
+    const activeLinked = getLinkedSession();
+    if (activeLinked) {
+      setFbUser(null);
+      setLinkedSession(activeLinked);
+      void bootstrapAccount({
+        uid: activeLinked.uid,
+        email: activeLinked.email,
+        phoneNumber: null,
+        displayName: activeLinked.displayName,
+        photoURL: activeLinked.avatarUrl,
+        isLinked: true,
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setLinkedSession(null);
+    checkRedirectSignInResult();
+    const activeAuth = getActiveAuth();
+    const unsub = onAuthStateChanged(activeAuth, async (user) => {
+      setFbUser(user);
+      setAuthError(null);
+      if (!user) {
+        if (getLinkedSession()) return;
+        setMe(null);
+        setConversations([]);
+        setStatuses([]);
+        setChannels([]);
+        setCalls([]);
+        setActiveChatId(null);
+        setPinUnlocked(false);
+        setShowLockedFolder(false);
+        setLockedFolderUnlocked(false);
+        setLockedChatIds([]);
+        setShowWelcome(true);
+        keySyncedRef.current = false;
+        setAuthLoading(false);
+        return;
+      }
+      await bootstrapAccount({
+        uid: user.uid,
+        email: user.email || '',
+        phoneNumber: user.phoneNumber || null,
+        displayName: user.displayName || null,
+        photoURL: user.photoURL || null,
+      });
     });
-    return () => unsub();
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [mobileAuthSessionId, accountEpoch, refreshAll, hydrateCloudPreferences]);
 
-  // Global user search when typing in Chats search bar
+  // Global search (chats, messages, photos/videos, files/voice notes, people) when typing in Chats search bar
   useEffect(() => {
     const q = searchQuery.trim();
-    if (!me || q.length < 2) {
+    if (!me || q.length < 1) {
       setGlobalUserHits([]);
+      setGlobalMessageHits([]);
+      setGlobalMediaHits([]);
+      setGlobalSearchLoading(false);
       return;
     }
+
+    const ql = q.toLowerCase();
+    const uid = fbUserRef.current?.uid || '';
+    const lockedIds = new Set(lockedChatIds);
+
+    // Immediate local search over cached messages (including decrypted E2EE text) and media
+    const localMsgHits: GlobalSearchHit[] = [];
+    const localMediaHits: GlobalSearchHit[] = [];
+    const seenMsgIds = new Set<number>();
+    const seenMediaIds = new Set<number>();
+
+    if (uid) {
+      for (const conv of conversations) {
+        if (lockedIds.has(conv.id)) continue;
+        const cached = loadCachedMessages(uid, conv.id);
+        for (const m of cached) {
+          if (m.isDeletedEveryone) continue;
+          const isEnc = isE2eeMetadata(m.metadata);
+          const plainText = isEnc
+            ? recallPlaintextForMessage(m.clientMsgId || `id:${m.id}`) ||
+              recallPlaintextForMessage(`msg:${m.id}`) ||
+              recallPlaintextForMessage(`id:${m.id}`) ||
+              ''
+            : m.body || '';
+          const caption =
+            typeof m.metadata?.['caption'] === 'string' ? m.metadata['caption'] : '';
+          const transcript =
+            typeof m.metadata?.['transcript'] === 'string' ? m.metadata['transcript'] : '';
+          const mediaName = m.mediaName || '';
+          const hay = `${plainText} ${caption} ${transcript} ${mediaName} ${conv.name || ''} ${m.senderName || ''}`.toLowerCase();
+
+          const isVisualOrFile =
+            (m.type === 'image' || m.type === 'video' || m.type === 'audio' || m.type === 'file') &&
+            Boolean(m.mediaUrl);
+          const typeKeywordMatch =
+            (m.type === 'image' && /^(photo|photos|image|images|pic|pics|picture|pictures)$/.test(ql)) ||
+            (m.type === 'video' && /^(video|videos|vid|vids|clip|clips)$/.test(ql)) ||
+            (m.type === 'audio' && /^(voice|voices|audio|sound|note|notes|mic|recording)$/.test(ql)) ||
+            (m.type === 'file' && /^(file|files|doc|docs|document|documents|pdf|txt|text|zip)$/.test(ql)) ||
+            (isVisualOrFile && /^(media|all media)$/.test(ql));
+
+          if (isVisualOrFile && (hay.includes(ql) || typeKeywordMatch)) {
+            if (!seenMediaIds.has(m.id)) {
+              seenMediaIds.add(m.id);
+              localMediaHits.push({
+                id: m.id,
+                conversationId: conv.id,
+                type: m.type,
+                body: m.body,
+                mediaUrl: m.mediaUrl,
+                mediaName: m.mediaName,
+                mediaMime: m.mediaMime,
+                metadata: m.metadata,
+                senderName: m.senderName,
+                conversationName: conv.name,
+                createdAt: m.createdAt,
+              });
+            }
+          } else if (m.type === 'text' && plainText && plainText.toLowerCase().includes(ql)) {
+            if (!seenMsgIds.has(m.id)) {
+              seenMsgIds.add(m.id);
+              localMsgHits.push({
+                id: m.id,
+                conversationId: conv.id,
+                type: m.type,
+                body: plainText,
+                senderName: m.senderName,
+                conversationName: conv.name,
+                createdAt: m.createdAt,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    localMsgHits.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    localMediaHits.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    setGlobalMessageHits(localMsgHits.slice(0, 30));
+    setGlobalMediaHits(localMediaHits.slice(0, 40));
+
+    let alive = true;
+    setGlobalSearchLoading(true);
     const timer = window.setTimeout(async () => {
       try {
         const res = await api.globalSearch(q);
-        setGlobalUserHits(res.users);
+        if (!alive) return;
+
+        const mergedMsgs = [...localMsgHits];
+        const msgIdSet = new Set(localMsgHits.map((m) => m.id));
+        for (const m of res.messages || []) {
+          if (lockedIds.has(m.conversationId) || msgIdSet.has(m.id)) continue;
+          msgIdSet.add(m.id);
+          mergedMsgs.push(m);
+        }
+        mergedMsgs.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+        const mergedMedia = [...localMediaHits];
+        const mediaIdSet = new Set(localMediaHits.map((m) => m.id));
+        for (const m of res.media || []) {
+          if (lockedIds.has(m.conversationId) || mediaIdSet.has(m.id)) continue;
+          mediaIdSet.add(m.id);
+          mergedMedia.push(m);
+        }
+        mergedMedia.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+        setGlobalMessageHits(mergedMsgs.slice(0, 40));
+        setGlobalMediaHits(mergedMedia.slice(0, 50));
+        setGlobalUserHits(res.users || []);
       } catch {
-        setGlobalUserHits([]);
+        // Keep local hits if offline or request fails
+      } finally {
+        if (alive) setGlobalSearchLoading(false);
       }
-    }, 260);
-    return () => clearTimeout(timer);
-  }, [searchQuery, me]);
+    }, 220);
+
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [searchQuery, me, conversations, lockedChatIds]);
 
   // Load messages when opening a chat room (offline cache first, then live sync)
   useEffect(() => {
@@ -996,19 +1321,18 @@ export default function App() {
 
   // Persist active chat messages to device offline cache whenever they update
   useEffect(() => {
-    const uid = fbUser?.uid;
-    if (!uid || !activeChatId || activeMessages.length === 0) {
+    if (!activeUid || !activeChatId || activeMessages.length === 0) {
       return;
     }
-    saveCachedMessages(uid, activeChatId, activeMessages);
-  }, [fbUser?.uid, activeChatId, activeMessages]);
+    saveCachedMessages(activeUid, activeChatId, activeMessages);
+  }, [activeUid, activeChatId, activeMessages]);
 
   // Persist profile updates to offline snapshot whenever me changes
   useEffect(() => {
-    if (fbUser?.uid && me) {
-      saveOfflineSnapshot(fbUser.uid, { me });
+    if (activeUid && me) {
+      saveOfflineSnapshot(activeUid, { me });
     }
-  }, [fbUser?.uid, me]);
+  }, [activeUid, me]);
 
   const handleLoadOlderMessages = useCallback(async () => {
     if (!activeChatId || loadingOlder || !hasMoreMessages) return;
@@ -1127,13 +1451,42 @@ export default function App() {
                   msg.conversationId,
                   { tag: `vibechat-locked-${msg.conversationId}` }
                 );
+                if (!document.hidden && !isCurrent) {
+                  showToast('Locked chat', '1 new private message', {
+                    conversationId: msg.conversationId,
+                    durationMs: 5000,
+                  });
+                }
               } else {
                 const title = conv?.name || msg.senderName;
                 const isGroup = conv ? conv.type !== 'direct' : false;
-                const notifOpts = {
-                  senderName: msg.senderName,
-                  conversationName: title,
-                  isGroup,
+                const senderAvatar =
+                  msg.senderAvatar || conv?.otherUser?.avatarUrl || conv?.avatarUrl || null;
+                const deliverIncomingAlert = (previewText: string, encryptedFallback: boolean) => {
+                  const quickReplies = getSmartQuickReplies({
+                    text: previewText,
+                    type: msg.type,
+                    isE2ee: encryptedFallback,
+                  });
+                  firePushNotification(title, previewText, msg.conversationId, {
+                    senderName: msg.senderName,
+                    senderAvatar,
+                    conversationName: title,
+                    isGroup,
+                    quickReplies,
+                  });
+                  if (!document.hidden && !isCurrent) {
+                    showToast(
+                      isGroup ? `${msg.senderName} · ${title}` : title,
+                      previewText,
+                      {
+                        avatarUrl: senderAvatar,
+                        avatarName: msg.senderName || title,
+                        conversationId: msg.conversationId,
+                        quickReplies,
+                      }
+                    );
+                  }
                 };
                 if (msg.type === 'text' && isE2eeMetadata(msg.metadata)) {
                   decryptDirectText({
@@ -1144,19 +1497,15 @@ export default function App() {
                     msgId: msg.id,
                     clientMsgId: msg.clientMsgId,
                   }).then((dec) => {
-                    firePushNotification(
-                      title,
+                    deliverIncomingAlert(
                       dec.decrypted ? dec.text : 'Encrypted message',
-                      msg.conversationId,
-                      notifOpts
+                      !dec.decrypted
                     );
                   });
                 } else {
-                  firePushNotification(
-                    title,
+                  deliverIncomingAlert(
                     msg.type === 'text' ? msg.body : `Sent a ${msg.type}`,
-                    msg.conversationId,
-                    notifOpts
+                    false
                   );
                 }
               }
@@ -1195,9 +1544,42 @@ export default function App() {
               )
             );
           }
+          if (hasPinned && isPinned === true) {
+            const actorId = Number(evt.actorId);
+            if (!actorId || actorId !== myId) {
+              const conv = conversationsRef.current.find((c) => c.id === convId);
+              const actorName = String(evt.actorName || conv?.name || 'Someone');
+              const actorAvatar =
+                (evt.actorAvatar as string | null) || conv?.otherUser?.avatarUrl || conv?.avatarUrl || null;
+              if (!conv?.isMuted && !lockedChatIdsRef.current.includes(convId)) {
+                showToast(
+                  conv?.name ? `Pinned in ${conv.name}` : 'Message pinned',
+                  `${actorName} pinned a message`,
+                  { avatarUrl: actorAvatar, avatarName: actorName, conversationId: convId }
+                );
+                firePushNotification(
+                  conv?.name ? `Pinned in ${conv.name}` : 'Message pinned',
+                  `${actorName} pinned a message`,
+                  convId,
+                  { senderName: actorName, senderAvatar: actorAvatar, tag: `vibechat-pin-${convId}` }
+                );
+              }
+            }
+          }
           break;
         }
         case 'scheduled:sent': {
+          const convId = Number(evt.conversationId);
+          const conv = conversationsRef.current.find((c) => c.id === convId);
+          showToast(
+            'Scheduled message sent',
+            conv?.name ? `Delivered to ${conv.name}` : 'Your scheduled message was delivered',
+            {
+              avatarUrl: conv?.otherUser?.avatarUrl || conv?.avatarUrl || null,
+              avatarName: conv?.name || 'Chat',
+              conversationId: convId || undefined,
+            }
+          );
           void refreshAll();
           break;
         }
@@ -1217,6 +1599,33 @@ export default function App() {
           const convId = Number(evt.conversationId);
           if (activeChatIdRef.current === convId) {
             api.getMessages(convId).then(setActiveMessages).catch(() => {});
+          }
+          const reactorId = Number(evt.reactorId);
+          const targetSenderId = Number(evt.targetSenderId);
+          const emoji = String(evt.emoji || '');
+          if (emoji && reactorId && reactorId !== myId && (!targetSenderId || targetSenderId === myId)) {
+            const conv = conversationsRef.current.find((c) => c.id === convId);
+            if (!conv?.isMuted && !lockedChatIdsRef.current.includes(convId)) {
+              const reactorName = String(evt.reactorName || conv?.name || 'Someone');
+              const reactorAvatar =
+                (evt.reactorAvatar as string | null) || conv?.otherUser?.avatarUrl || conv?.avatarUrl || null;
+              const isCurrent = activeChatIdRef.current === convId && !document.hidden;
+              if (!isCurrent || targetSenderId === myId) {
+                showToast(reactorName, `Reacted ${emoji} to your message`, {
+                  avatarUrl: reactorAvatar,
+                  avatarName: reactorName,
+                  conversationId: convId,
+                });
+              }
+              if (!isCurrent) {
+                firePushNotification(
+                  reactorName,
+                  `Reacted ${emoji} to your message`,
+                  convId,
+                  { senderName: reactorName, senderAvatar: reactorAvatar, tag: `vibechat-react-${convId}` }
+                );
+              }
+            }
           }
           break;
         }
@@ -1252,7 +1661,37 @@ export default function App() {
           }
           break;
         }
-        case 'conversation:updated':
+        case 'conversation:updated': {
+          const reason = String(evt.reason || '');
+          const actorId = Number(evt.actorId);
+          const convId = Number(evt.conversationId);
+          const addedUserId = Number(evt.addedUserId);
+          if (
+            (reason === 'group_created' && actorId && actorId !== myId) ||
+            (reason === 'member_added' && addedUserId === myId && actorId !== myId)
+          ) {
+            const actorName = String(evt.actorName || 'Someone');
+            const actorAvatar = (evt.actorAvatar as string | null) || null;
+            const convName = String(evt.conversationName || 'New group');
+            const body =
+              reason === 'group_created'
+                ? `${actorName} created "${convName}"`
+                : `${actorName} added you to "${convName}"`;
+            showToast(convName, body, {
+              avatarUrl: actorAvatar,
+              avatarName: actorName,
+              conversationId: convId || undefined,
+            });
+            firePushNotification(convName, body, convId || undefined, {
+              senderName: actorName,
+              senderAvatar: actorAvatar,
+              conversationName: convName,
+              isGroup: true,
+            });
+          }
+          refreshAll();
+          break;
+        }
         case 'conversation:deleted': {
           refreshAll();
           break;
@@ -1266,7 +1705,11 @@ export default function App() {
             isVideo ? 'Incoming video call' : 'Incoming voice call',
             peerName,
             undefined,
-            { tag: `vibechat-call-${peerUserId}` }
+            {
+              senderName: peerName,
+              senderAvatar: peerAvatar,
+              tag: `vibechat-call-${peerUserId}`,
+            }
           );
           setActiveCall((prev) => {
             if (prev && !prev.isGroup && prev.peerUserId === peerUserId) return prev;
@@ -1317,7 +1760,11 @@ export default function App() {
             `${resolvedName} is in a ${callLabel}`,
             `${fromName} started a call — Join Now`,
             convId,
-            { tag: `vibechat-group-call-${convId}` }
+            {
+              senderName: fromName,
+              senderAvatar: (evt.fromAvatar as string | null) || conv?.avatarUrl || null,
+              tag: `vibechat-group-call-${convId}`,
+            }
           );
           setGroupCallBanner({
             conversationId: convId,
@@ -1393,16 +1840,12 @@ export default function App() {
           const rec = await getDeviceMedia(mediaId);
           if (rec) {
             try {
-              const dataUrl = await fileToDataUrl(
-                new File([rec.blob], rec.fileName || item.mediaName || 'vibechat-media', {
-                  type: rec.mime,
-                })
-              );
-              const relayed = await api.uploadRelayMedia({
+              const relayed = await api.uploadRelayChunked({
                 mediaId,
                 conversationId: item.conversationId,
-                dataUrl,
-                fileName: rec.fileName || item.mediaName || undefined,
+                file: rec.blob,
+                fileName: rec.fileName || item.mediaName || 'vibechat-media',
+                mime: rec.mime,
               });
               outboundUrl = relayed.mediaUrl;
             } catch {
@@ -1467,17 +1910,17 @@ export default function App() {
   }, [notifySimple, refreshAll]);
 
   useEffect(() => {
-    if (browserOnline && fbUser && meRef.current) {
+    if (browserOnline && activeUid && meRef.current) {
       api
         .getMe()
         .then((profile) => {
           setMe(profile);
-          saveOfflineSnapshot(fbUser.uid, { me: profile });
+          saveOfflineSnapshot(activeUid, { me: profile });
         })
         .catch(() => {});
       refreshAll();
     }
-  }, [browserOnline, fbUser, refreshAll]);
+  }, [browserOnline, activeUid, refreshAll]);
 
   useEffect(() => {
     if (wsConnected && browserOnline && me) {
@@ -1496,7 +1939,7 @@ export default function App() {
   };
 
   const retryProfileLoad = async () => {
-    if (!fbUser) return;
+    if (!activeUid) return;
     setAuthError(null);
     setDataLoading(true);
     try {
@@ -1504,7 +1947,7 @@ export default function App() {
       const profile = await api.getMe();
       setMe(profile);
       setPinUnlocked(!profile.hasAppLock);
-      saveOfflineSnapshot(fbUser.uid, { me: profile });
+      saveOfflineSnapshot(activeUid, { me: profile });
       await refreshAll();
     } catch (err) {
       setAuthError(
@@ -1913,6 +2356,17 @@ export default function App() {
     [conversations, lockedChatSet]
   );
 
+  const pendingRequestCount = useMemo(
+    () =>
+      conversations.filter(
+        (c) =>
+          c.type === 'direct' &&
+          c.requestStatus === 'pending' &&
+          c.requestedById !== me?.id
+      ).length,
+    [conversations, me?.id]
+  );
+
   const missedCallCount = useMemo(
     () => calls.filter((c) => c.direction === 'missed').length,
     [calls]
@@ -1929,6 +2383,12 @@ export default function App() {
         if (isLocked) return false;
         if (showArchived ? !c.isArchived : c.isArchived) return false;
         if (activeFilter === 'unread' && c.unreadCount === 0) return false;
+        if (
+          activeFilter === 'requests' &&
+          !(c.type === 'direct' && c.requestStatus === 'pending' && c.requestedById !== me?.id)
+        ) {
+          return false;
+        }
         if (activeFilter === 'favorites' && !c.isFavorite) return false;
         if (activeFilter === 'groups' && c.type !== 'group' && c.type !== 'community') {
           return false;
@@ -1952,6 +2412,7 @@ export default function App() {
     lockedFolderUnlocked,
     lockedChatSet,
     searchQuery,
+    me?.id,
   ]);
 
   const activeConversation = useMemo(
@@ -2053,7 +2514,7 @@ export default function App() {
     return () => {
       scroller.removeEventListener('scroll', syncScroll);
     };
-  }, [activeTab, me, authLoading, fbUser, activeChatId]);
+  }, [activeTab, me, authLoading, activeUid, activeChatId]);
 
   const currentChatScrollY = chatsScrollRef.current?.scrollTop ?? 0;
   const scrollProgress = Math.min(1, Math.max(0, currentChatScrollY / COLLAPSE_DISTANCE));
@@ -2064,7 +2525,7 @@ export default function App() {
   }
 
   // Render signed-out screen
-  if (authLoading || (fbUser && dataLoading && !me)) {
+  if (authLoading || (hasSession && dataLoading && !me)) {
     return (
       <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center text-white">
         <div className="flex flex-col items-center gap-5">
@@ -2079,7 +2540,7 @@ export default function App() {
     );
   }
 
-  if (fbUser && !me) {
+  if (hasSession && !me) {
     const handleFallbackServerSave = async (e: React.FormEvent) => {
       e.preventDefault();
       const trimmed = fallbackServerInput.trim();
@@ -2165,7 +2626,7 @@ export default function App() {
     );
   }
 
-  if (!fbUser || !me) {
+  if (!hasSession || !me) {
     if (showWelcome) {
       return (
         <WelcomeScreen
@@ -2196,18 +2657,20 @@ export default function App() {
     );
   }
 
+  const hasRightPane = Boolean(activeConversation || showProfileView);
+
   return (
-    <div className="min-h-[100dvh] w-full bg-[#050505] flex items-center justify-center p-0 md:py-5">
+    <div className="h-[100dvh] w-full bg-[#060706] overflow-hidden flex flex-col">
       <div
         ref={frameRef}
-        className="relative w-full md:max-w-[412px] h-[100dvh] md:h-[852px] bg-[#0c0d0c] md:rounded-[48px] overflow-hidden shadow-[0_32px_90px_rgba(0,0,0,0.85)] border-0 md:border-[7px] md:border-[#1c1d1c] flex flex-col"
+        className="relative w-full h-full bg-[#0c0d0c] overflow-hidden flex flex-row"
       >
         {/* Custom UI photo/video background layer (stored on device) */}
         <BackgroundLayer config={appBg} />
 
         {/* Subtle offline / reconnecting banner */}
         {(!browserOnline || !wsConnected) && (
-          <div className="liquid-glass-subtle absolute top-2 left-1/2 -translate-x-1/2 z-50 px-3 py-1 rounded-full border-amber-400/35 flex items-center gap-1.5 text-[11px] text-amber-200 pointer-events-none">
+          <div className="liquid-glass-subtle fixed md:absolute top-2 left-1/2 -translate-x-1/2 z-[100] px-3 py-1 rounded-full border-amber-400/35 flex items-center gap-1.5 text-[11px] text-amber-200 pointer-events-none whitespace-nowrap">
             <WifiOff className="w-3 h-3" />
             <span>{browserOnline ? 'Reconnecting…' : 'Offline — messages queued'}</span>
           </div>
@@ -2216,7 +2679,7 @@ export default function App() {
         {/* Floating Group Call "Join Now" popup notification */}
         {groupCallBanner &&
           !(activeCall?.isGroup && activeCall.conversationId === groupCallBanner.conversationId) && (
-            <div className="anim-pop-in bg-[#131814]/95 backdrop-blur-xl absolute top-14 left-3 right-3 z-[75] rounded-[22px] p-3 flex items-center gap-3 border border-[#25d366]/45 shadow-[0_20px_50px_rgba(0,0,0,0.72),0_0_26px_rgba(37,211,102,0.2)]">
+            <div className="anim-pop-in bg-[#131814]/95 backdrop-blur-xl fixed top-14 left-3 right-3 md:top-4 md:left-auto md:right-5 md:w-[390px] z-[210] rounded-[22px] p-3 flex items-center gap-3 border border-[#25d366]/45 shadow-[0_20px_50px_rgba(0,0,0,0.72),0_0_26px_rgba(37,211,102,0.2)]">
               <div
                 className={`w-12 h-12 rounded-[16px] flex items-center justify-center shrink-0 ${
                   groupCallBanner.isVideo
@@ -2274,87 +2737,112 @@ export default function App() {
             </div>
           )}
 
-        {/* In-app glass push toast */}
-        {toast && !groupCallBanner && (
-          <div className="anim-pop-in bg-[#141815]/95 backdrop-blur-xl absolute top-14 left-3 right-3 z-[60] rounded-[22px] p-3 flex items-center gap-3 border border-white/[0.16] shadow-[0_20px_48px_rgba(0,0,0,0.68),0_0_22px_rgba(37,211,102,0.16)]">
-            <div className="relative w-11 h-11 rounded-[14px] overflow-hidden border border-[#25d366]/35 bg-black shrink-0 shadow-[0_6px_18px_rgba(37,211,102,0.25)]">
-              <img
-                src={TALKZONE_LOGO_URL}
-                alt="VibeChat"
-                className="w-full h-full object-cover"
-              />
+        {/* Floating top-layer notification popup with sender profile picture & smart quick replies */}
+        {toast && (
+          <div
+            className={`anim-pop-in bg-[#141815]/96 backdrop-blur-xl fixed left-3 right-3 mx-auto max-w-[440px] md:left-auto md:right-5 md:mx-0 md:w-[390px] z-[220] rounded-[22px] p-3 border border-white/[0.18] shadow-[0_20px_52px_rgba(0,0,0,0.72),0_0_24px_rgba(37,211,102,0.18)] space-y-2.5 ${
+              groupCallBanner ? 'top-24 md:top-[96px]' : 'top-3 md:top-4'
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  const cid = toast.conversationId;
+                  setToast(null);
+                  if (cid) {
+                    openChatGuarded(cid);
+                    void clearConversationNotification(cid);
+                  }
+                }}
+                className={`flex items-center gap-3 min-w-0 flex-1 text-left ${
+                  toast.conversationId ? 'cursor-pointer' : 'cursor-default'
+                }`}
+              >
+                {toast.avatarUrl || toast.avatarName ? (
+                  <Avatar
+                    src={toast.avatarUrl || undefined}
+                    name={toast.avatarName || toast.title}
+                    size="sm"
+                    className="w-11 h-11 rounded-full shrink-0 ring-1 ring-[#25d366]/40"
+                  />
+                ) : (
+                  <div className="relative w-11 h-11 rounded-[14px] overflow-hidden border border-[#25d366]/35 bg-black shrink-0 shadow-[0_6px_18px_rgba(37,211,102,0.25)]">
+                    <img
+                      src={TALKZONE_LOGO_URL}
+                      alt="VibeChat"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="text-[13px] font-semibold text-white truncate">
+                    {toast.title}
+                  </p>
+                  {toast.body && (
+                    <p className="text-[12px] text-zinc-300 truncate">{toast.body}</p>
+                  )}
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setToast(null)}
+                aria-label="Dismiss notification"
+                className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-400 hover:text-white transition-colors active:scale-90 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <div className="min-w-0 flex-1">
-              <p className="text-[13px] font-semibold text-white truncate">
-                {toast.title}
-              </p>
-              {toast.body && (
-                <p className="text-[12px] text-zinc-300 truncate">{toast.body}</p>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setToast(null)}
-              aria-label="Dismiss notification"
-              className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-400 hover:text-white transition-colors active:scale-90 shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            {toast.conversationId && toast.quickReplies && toast.quickReplies.length > 0 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pl-0.5">
+                {toast.quickReplies.map((reply) => (
+                  <button
+                    key={reply}
+                    type="button"
+                    onClick={() => {
+                      const cid = toast.conversationId!;
+                      sendQuickReplyForConv(cid, reply);
+                      void clearConversationNotification(cid);
+                      setToast(null);
+                    }}
+                    className="shrink-0 h-7 px-3 rounded-full bg-white/[0.08] hover:bg-[#25d366]/20 border border-white/[0.12] hover:border-[#25d366]/45 text-[11.5px] font-medium text-zinc-100 hover:text-[#4ade80] transition-colors active:scale-95"
+                  >
+                    {reply}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
-        {/* Main view stack */}
-        {activeConversation ? (
-          <ChatRoom
-            me={me}
-            conversation={activeConversation}
-            conversations={conversations}
-            messages={activeMessages}
-            typingUsers={typingByConv[activeConversation.id] || []}
-            isOnline={
-              activeConversation.otherUser
-                ? onlineUserIds.has(activeConversation.otherUser.id)
-                : false
-            }
-            customFilters={customFilters}
-            isLocked={lockedChatSet.has(activeConversation.id)}
-            onToggleLock={() => requestToggleLockChat(activeConversation)}
-            hasMoreMessages={hasMoreMessages}
-            loadingOlder={loadingOlder}
-            onLoadOlder={handleLoadOlderMessages}
-            wsSend={wsSend}
-            onBack={() => setActiveChatId(null)}
-            onMessagesChange={setActiveMessages}
-            onRefresh={refreshAll}
-            onStartCall={handleStartCall}
-            onStartGroupCall={handleStartGroupCall}
-            onJoinCallLink={handleJoinCallLink}
-            onCreateFolder={addFolderLabel}
-            onOpenMedia={(url, type, caption, opts) =>
-              setMediaPreview({
-                url,
-                mime: type === 'video' ? 'video/mp4' : 'image/jpeg',
-                name: caption,
-                viewOnce: Boolean(opts?.viewOnce),
-              })
-            }
-            onEnqueueOffline={enqueueOffline}
-            onNotify={notifySimple}
-            onClearChat={() => handleClearChat(activeConversation.id)}
-            onDeleted={() => {
-              setActiveChatId(null);
-              refreshAll();
-            }}
-          />
-        ) : showProfileView ? (
-          <ProfileScreen
-            me={me}
-            onUpdated={(u) => setMe(u)}
-            onBack={() => setShowProfileView(false)}
-            onNotify={notifySimple}
-            onScannedInvite={handleScannedInvite}
-          />
-        ) : (
+        {/* Desktop vertical navigation rail (md+) */}
+        <DesktopNavRail
+          activeTab={activeTab}
+          setActiveTab={(tab) => {
+            setActiveTab(tab);
+            setShowProfileView(false);
+          }}
+          callBadgeCount={missedCallCount}
+          unreadChatCount={totalUnread}
+          profileAvatar={heroAvatar}
+          profileName={me.displayName}
+          onOpenProfile={() => {
+            setActiveChatId(null);
+            setShowProfileView(true);
+          }}
+          onLogoClick={() => {
+            setActiveTab('chats');
+            setShowProfileView(false);
+            setActiveChatId(null);
+          }}
+        />
+
+        {/* Responsive sidebar column: full-screen on phone, fixed left pane on tablet/desktop */}
+        <div
+          className={`relative z-10 h-full w-full md:w-[340px] lg:w-[380px] xl:w-[410px] shrink-0 md:border-r md:border-white/[0.08] bg-[#0c0d0c]/75 backdrop-blur-sm flex-col overflow-hidden ${
+            hasRightPane ? 'hidden md:flex' : 'flex'
+          }`}
+        >
           <div className="relative flex-1 overflow-hidden">
             {activeTab === 'chats' && (
               <div key="tab-chats" className="anim-screen-enter tz-chats-stage relative h-full w-full overflow-hidden">
@@ -2382,8 +2870,11 @@ export default function App() {
                     setNewChatInitialMode('direct');
                     setShowNewChat(true);
                   }}
-                  onOpenCamera={() => setActiveTab('updates')}
-                  onOpenProfile={() => setShowProfileView(true)}
+                  onOpenStore={() => setShowStore(true)}
+                  onOpenProfile={() => {
+                    setActiveChatId(null);
+                    setShowProfileView(true);
+                  }}
                   onOpenLogo={() => setShowLogoModal(true)}
                   savedAccountsCount={savedAccountsCount}
                   onOpenAccountSwitcher={() => setShowAccountSwitcher(true)}
@@ -2419,7 +2910,7 @@ export default function App() {
                           type="text"
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
-                          placeholder="Ask AI or search"
+                          placeholder="Search chats, messages, photos..."
                           className="flex-1 bg-transparent text-[14.5px] text-white placeholder:text-zinc-200/75 focus:outline-none min-w-0"
                         />
                         {searchQuery && (
@@ -2455,6 +2946,7 @@ export default function App() {
                         setActiveFilter(f);
                       }}
                       unreadCount={totalUnread}
+                      requestCount={pendingRequestCount}
                       customFilters={customFilters}
                       onAddCategory={() => setShowAddCategory(true)}
                     />
@@ -2484,10 +2976,14 @@ export default function App() {
                     role="button"
                     tabIndex={0}
                     aria-label="Open profile settings"
-                    onClick={() => setShowProfileView(true)}
+                    onClick={() => {
+                      setActiveChatId(null);
+                      setShowProfileView(true);
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
+                        setActiveChatId(null);
                         setShowProfileView(true);
                       }
                     }}
@@ -2563,80 +3059,73 @@ export default function App() {
                     </button>
                   )}
 
-                  {/* People search results from PostgreSQL */}
-                  {globalUserHits.length > 0 && (
-                    <div className="mx-3 mb-2 rounded-[22px] bg-[#181918]/95 border border-white/[0.06] p-2">
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 px-2 py-1">
-                        People on VibeChat
-                      </p>
-                      {globalUserHits.map((u) => (
-                        <button
-                          key={u.id}
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              const conv = await api.startDirectChat(u.id);
-                              await refreshAll();
-                              setSearchQuery('');
-                              openChatGuarded(conv.id);
-                            } catch (err) {
-                              notifySimple(
-                                err instanceof Error ? err.message : 'Could not open chat'
-                              );
-                            }
-                          }}
-                          className="w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl hover:bg-white/[0.05] text-left"
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <Avatar
-                              src={u.avatarUrl || undefined}
-                              name={u.displayName}
-                              size="sm"
-                              isOnline={onlineUserIds.has(u.id) || u.isOnline}
-                            />
-                            <div className="min-w-0">
-                              <p className="text-[13.5px] font-medium text-white truncate">
-                                {u.displayName}
-                              </p>
-                              <p className="text-[11.5px] text-zinc-400 truncate">
-                                {u.username ? `@${u.username}` : u.bio}
-                              </p>
-                            </div>
-                          </div>
-                          <span className="text-[11.5px] text-[#25d366] font-medium shrink-0">
-                            Message
-                          </span>
-                        </button>
-                      ))}
-                    </div>
+                  {searchQuery.trim().length > 0 ? (
+                    <GlobalSearchResults
+                      query={searchQuery.trim()}
+                      loading={globalSearchLoading}
+                      conversations={conversations}
+                      chatCount={filteredConversations.length}
+                      messages={globalMessageHits}
+                      media={globalMediaHits}
+                      users={globalUserHits}
+                      onlineUserIds={onlineUserIds}
+                      onOpenMessage={(convId, msgId) => {
+                        setFocusMessageId(msgId);
+                        openChatGuarded(convId);
+                      }}
+                      onStartDirectChat={async (u) => {
+                        try {
+                          const conv = await api.startDirectChat(u.id);
+                          await refreshAll();
+                          setSearchQuery('');
+                          openChatGuarded(conv.id);
+                        } catch (err) {
+                          notifySimple(
+                            err instanceof Error ? err.message : 'Could not open chat'
+                          );
+                        }
+                      }}
+                      renderChats={() => (
+                        <ChatList
+                          conversations={filteredConversations}
+                          onlineUserIds={onlineUserIds}
+                          statusUserIds={statusUserIds}
+                          customFilters={customFilters}
+                          lockedChatIds={lockedChatSet}
+                          currentUserId={me.id}
+                          onSelect={(conv) => openChatGuarded(conv.id)}
+                          onAvatarClick={(conv) => setPreviewConv(conv)}
+                          onAction={handleChatAction}
+                          emptyTitle="No matching chats"
+                          emptyHint="Try searching a different chat name or keyword."
+                        />
+                      )}
+                    />
+                  ) : (
+                    <ChatList
+                      conversations={filteredConversations}
+                      onlineUserIds={onlineUserIds}
+                      statusUserIds={statusUserIds}
+                      customFilters={customFilters}
+                      lockedChatIds={lockedChatSet}
+                      currentUserId={me.id}
+                      onSelect={(conv) => openChatGuarded(conv.id)}
+                      onAvatarClick={(conv) => setPreviewConv(conv)}
+                      onAction={handleChatAction}
+                      emptyTitle={
+                        showLockedFolder
+                          ? 'No locked chats'
+                          : showArchived
+                          ? 'No archived chats'
+                          : 'No chats yet'
+                      }
+                      emptyHint={
+                        showLockedFolder
+                          ? 'Lock any chat from its options menu or info screen.'
+                          : 'Tap + in the top corner to find people or start a group.'
+                      }
+                    />
                   )}
-
-                  <ChatList
-                    conversations={filteredConversations}
-                    onlineUserIds={onlineUserIds}
-                    statusUserIds={statusUserIds}
-                    customFilters={customFilters}
-                    lockedChatIds={lockedChatSet}
-                    onSelect={(conv) => openChatGuarded(conv.id)}
-                    onAvatarClick={(conv) => setPreviewConv(conv)}
-                    onAction={handleChatAction}
-                    emptyTitle={
-                      showLockedFolder
-                        ? 'No locked chats'
-                        : searchQuery
-                        ? 'No matching chats'
-                        : showArchived
-                        ? 'No archived chats'
-                        : 'No chats yet'
-                    }
-                    emptyHint={
-                      showLockedFolder
-                        ? 'Lock any chat from its options menu or info screen.'
-                        : searchQuery
-                        ? 'Try searching for a person or ask AI above.'
-                        : 'Tap + in the top corner to find people or start a group.'
-                    }
-                  />
                   </div>
                 </div>
                 </div>
@@ -2687,7 +3176,7 @@ export default function App() {
             {activeTab === 'settings' && (
               <SettingsScreen
                 me={me}
-                uid={fbUser.uid}
+                uid={activeUid || ''}
                 customFilters={customFilters}
                 conversations={conversations}
                 pushEnabled={pushEnabled}
@@ -2700,7 +3189,10 @@ export default function App() {
                   setLockedChatIds(restored.lockedChatIds);
                   setMe((prev) => (prev ? { ...prev, theme: restored.theme } : prev));
                 }}
-                onOpenProfile={() => setShowProfileView(true)}
+                onOpenProfile={() => {
+                  setActiveChatId(null);
+                  setShowProfileView(true);
+                }}
                 onOpenConversation={(convId) => {
                   setActiveTab('chats');
                   openChatGuarded(convId);
@@ -2712,6 +3204,11 @@ export default function App() {
                 onOpenLanguagePicker={() => setShowLanguageSetup({ firstSetup: false })}
                 onOpenAccountSwitcher={() => setShowAccountSwitcher(true)}
                 onCheckUpdates={() => void runUpdateCheck(true)}
+                onOpenSubscriptions={() => setShowSubscriptions(true)}
+                onOpenStore={() => setShowStore(true)}
+                onOpenBusiness={() => setShowBusiness(true)}
+                onOpenInsights={() => setShowInsights(true)}
+                onOpenAdmin={me.role === 'admin' ? () => setShowAdminDashboard(true) : undefined}
                 onNotify={notifySimple}
               />
             )}
@@ -2723,7 +3220,122 @@ export default function App() {
               unreadChatCount={totalUnread}
             />
           </div>
-        )}
+        </div>
+
+        {/* Responsive main workspace stage: full-screen overlay on phone, persistent right pane on tablet/desktop */}
+        <main
+          className={`relative z-10 flex-1 min-w-0 h-full overflow-hidden bg-[#0a0b0a]/55 ${
+            hasRightPane ? 'flex flex-col' : 'hidden md:flex md:flex-col'
+          }`}
+        >
+          {activeConversation ? (
+            <ChatRoom
+              me={me}
+              conversation={activeConversation}
+              conversations={conversations}
+              messages={activeMessages}
+              typingUsers={typingByConv[activeConversation.id] || []}
+              isOnline={
+                activeConversation.otherUser
+                  ? onlineUserIds.has(activeConversation.otherUser.id)
+                  : false
+              }
+              customFilters={customFilters}
+              isLocked={lockedChatSet.has(activeConversation.id)}
+              onToggleLock={() => requestToggleLockChat(activeConversation)}
+              hasMoreMessages={hasMoreMessages}
+              loadingOlder={loadingOlder}
+              onLoadOlder={handleLoadOlderMessages}
+              wsSend={wsSend}
+              onBack={() => setActiveChatId(null)}
+              onMessagesChange={setActiveMessages}
+              onRefresh={refreshAll}
+              onStartCall={handleStartCall}
+              onStartGroupCall={handleStartGroupCall}
+              onJoinCallLink={handleJoinCallLink}
+              onCreateFolder={addFolderLabel}
+              onOpenMedia={(url, type, caption, opts) =>
+                setMediaPreview({
+                  url,
+                  mime: type === 'video' ? 'video/mp4' : 'image/jpeg',
+                  name: caption,
+                  viewOnce: Boolean(opts?.viewOnce),
+                })
+              }
+              onEnqueueOffline={enqueueOffline}
+              onNotify={notifySimple}
+              focusMessageId={focusMessageId}
+              onFocusedMessageHandled={() => setFocusMessageId(null)}
+              onClearChat={() => handleClearChat(activeConversation.id)}
+              onDeleted={() => {
+                setActiveChatId(null);
+                refreshAll();
+              }}
+            />
+          ) : showProfileView ? (
+            <ProfileScreen
+              me={me}
+              onUpdated={(u) => setMe(u)}
+              onBack={() => setShowProfileView(false)}
+              onNotify={notifySimple}
+              onScannedInvite={handleScannedInvite}
+              onOpenSubscriptions={() => setShowSubscriptions(true)}
+              onOpenStore={() => setShowStore(true)}
+              onOpenBusiness={() => setShowBusiness(true)}
+              onOpenInsights={() => setShowInsights(true)}
+            />
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center px-8 text-center select-none relative overflow-hidden">
+              <div
+                className="pointer-events-none absolute w-[460px] h-[460px] rounded-full opacity-[0.12] blur-3xl"
+                style={{ background: 'radial-gradient(circle, #25d366 0%, transparent 70%)' }}
+              />
+              <div className="relative z-10 max-w-md flex flex-col items-center space-y-5">
+                <img
+                  src={TALKZONE_LOGO_URL}
+                  alt="VibeChat"
+                  className="w-20 h-20 rounded-[24px] object-cover bg-black border border-white/[0.12] shadow-[0_18px_48px_rgba(37,211,102,0.22)]"
+                />
+                <div className="space-y-2">
+                  <h2 className="text-[28px] font-semibold tracking-[-0.03em] text-white">
+                    VibeChat for Web & Desktop
+                  </h2>
+                  <p className="text-[14.5px] text-zinc-400 leading-relaxed">
+                    Select any conversation on the left to start messaging, share media, or jump into a smooth voice and video call.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewChatInitialMode('direct');
+                      setShowNewChat(true);
+                    }}
+                    className="h-10 px-5 rounded-full bg-[#25d366] hover:bg-[#1fc35c] text-[#09120b] font-semibold text-[13.5px] inline-flex items-center gap-2 transition-transform active:scale-95 whitespace-nowrap"
+                  >
+                    <Plus className="w-4 h-4 stroke-[2.5]" />
+                    New chat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAssistantInitialPrompt(undefined);
+                      setShowAssistant(true);
+                    }}
+                    className="h-10 px-5 rounded-full liquid-glass-btn text-zinc-100 font-medium text-[13.5px] inline-flex items-center gap-2 transition-transform active:scale-95 whitespace-nowrap"
+                  >
+                    <Sparkles className="w-4 h-4 text-[#4ade80]" />
+                    Ask VibeChat AI
+                  </button>
+                </div>
+                <p className="pt-4 text-[12px] text-zinc-500 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#25d366]/80" />
+                  <span>End-to-end encrypted direct messages</span>
+                </p>
+              </div>
+            </div>
+          )}
+        </main>
 
         {/* Modals & Overlays */}
         {showNewChat && (
@@ -2890,7 +3502,7 @@ export default function App() {
 
         {showAccountSwitcher && (
           <AccountSwitcherModal
-            currentUid={fbUser.uid}
+            currentUid={activeUid || ''}
             onClose={() => setShowAccountSwitcher(false)}
             onNotify={notifySimple}
           />
@@ -2905,6 +3517,66 @@ export default function App() {
             }}
           />
         )}
+
+        <SubscriptionModal
+          open={showSubscriptions}
+          me={me}
+          refreshToken={monetizationRefreshToken}
+          onClose={() => setShowSubscriptions(false)}
+          onUserUpdated={(u) => setMe(u)}
+          onStartCheckout={(order) => setCheckoutOrder(order)}
+        />
+
+        <VibeStoreModal
+          open={showStore}
+          me={me}
+          refreshToken={monetizationRefreshToken}
+          onClose={() => setShowStore(false)}
+          onUserUpdated={(u) => setMe(u)}
+          onStartCheckout={(order) => setCheckoutOrder(order)}
+          onOpenSubscriptions={() => {
+            setShowStore(false);
+            setShowSubscriptions(true);
+          }}
+        />
+
+        <ProInsightsModal
+          open={showInsights}
+          me={me}
+          refreshToken={monetizationRefreshToken}
+          onClose={() => setShowInsights(false)}
+          onOpenSubscriptions={() => {
+            setShowInsights(false);
+            setShowSubscriptions(true);
+          }}
+        />
+
+        <BusinessCenterModal
+          open={showBusiness}
+          me={me}
+          refreshToken={monetizationRefreshToken}
+          onClose={() => setShowBusiness(false)}
+          onStartCheckout={(order) => setCheckoutOrder(order)}
+        />
+
+        {me.role === 'admin' && (
+          <AdminRevenueDashboard
+            open={showAdminDashboard}
+            me={me}
+            onClose={() => setShowAdminDashboard(false)}
+          />
+        )}
+
+        <PaymentCheckoutModal
+          order={checkoutOrder}
+          onClose={() => setCheckoutOrder(null)}
+          onSuccess={async () => {
+            const updatedMe = await api.getMe().catch(() => null);
+            if (updatedMe) setMe(updatedMe);
+            setMonetizationRefreshToken((n) => n + 1);
+            notifySimple('Payment verified and activated');
+          }}
+        />
       </div>
     </div>
   );

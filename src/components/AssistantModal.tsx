@@ -47,7 +47,7 @@ export const AssistantModal: React.FC<AssistantModalProps> = ({ initialPrompt, o
 
   return (
     <div className="anim-backdrop-fade fixed inset-0 z-[80] flex items-center justify-center p-0 md:p-4 bg-black/80 backdrop-blur-md">
-      <div className="anim-modal-pop w-full md:max-w-[412px] h-[100dvh] md:h-[760px] bg-[#0e0f0e] md:rounded-[36px] border border-white/[0.1] flex flex-col overflow-hidden shadow-2xl">
+      <div className="anim-modal-pop w-full md:max-w-[560px] lg:max-w-[640px] h-[100dvh] md:h-[min(780px,90dvh)] bg-[#0e0f0e] md:rounded-[32px] border border-white/[0.1] flex flex-col overflow-hidden shadow-2xl">
         <div className="px-4 py-3.5 bg-[#151615] border-b border-white/[0.07] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-full bg-[#22c55e]/15 text-[#25d366] flex items-center justify-center">

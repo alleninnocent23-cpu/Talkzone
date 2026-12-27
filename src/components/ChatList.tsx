@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import type { ConversationSummary } from '../types';
 import {
+  Bookmark,
   Archive,
   BellOff,
   Eraser,
@@ -15,6 +16,7 @@ import {
   Users,
   Megaphone,
   Check,
+  BadgeCheck,
 } from 'lucide-react';
 import { decryptDirectText, isE2eeMetadata } from '../lib/crypto';
 import { loadAllDrafts, onDraftsChange, type DraftMap } from '../lib/drafts';
@@ -26,6 +28,7 @@ interface ChatListProps {
   statusUserIds?: Set<number>;
   customFilters?: string[];
   lockedChatIds?: Set<number>;
+  currentUserId?: number;
   onSelect: (conv: ConversationSummary) => void;
   onAvatarClick?: (conv: ConversationSummary) => void;
   onAction: (
@@ -59,6 +62,7 @@ export const ChatList: React.FC<ChatListProps> = ({
   statusUserIds,
   customFilters = [],
   lockedChatIds,
+  currentUserId,
   onSelect,
   onAvatarClick,
   onAction,
@@ -72,6 +76,13 @@ export const ChatList: React.FC<ChatListProps> = ({
 
   useEffect(() => {
     return onDraftsChange(() => setDrafts(loadAllDrafts()));
+  }, []);
+
+  const [keyringVersion, setKeyringVersion] = useState(0);
+  useEffect(() => {
+    const onKeyRing = () => setKeyringVersion((v) => v + 1);
+    window.addEventListener('vibechat:keyring-updated', onKeyRing);
+    return () => window.removeEventListener('vibechat:keyring-updated', onKeyRing);
   }, []);
 
   useEffect(() => {
@@ -112,7 +123,7 @@ export const ChatList: React.FC<ChatListProps> = ({
     return () => {
       alive = false;
     };
-  }, [conversations]);
+  }, [conversations, keyringVersion]);
 
   if (conversations.length === 0) {
     return (
@@ -202,12 +213,20 @@ export const ChatList: React.FC<ChatListProps> = ({
                   hasStatus ? 'p-[2px] border-2 border-[#25d366]' : ''
                 }`}
               >
-                <Avatar
-                  src={conv.avatarUrl || undefined}
-                  name={conv.name}
-                  size="md"
-                  isOnline={isPeerOnline}
-                />
+                {conv.type === 'group' && conv.name === 'Saved Messages' ? (
+                  <div className="w-12 h-12 rounded-full bg-[#25d366] text-[#09120b] flex items-center justify-center shadow-sm">
+                    <Bookmark className="w-5.5 h-5.5 fill-current" />
+                  </div>
+                ) : (
+                  <Avatar
+                    src={conv.avatarUrl || undefined}
+                    name={conv.name}
+                    size="md"
+                    isOnline={isPeerOnline}
+                    frameId={conv.otherUser?.equippedFrameId}
+                    badgeId={conv.otherUser?.equippedBadgeId}
+                  />
+                )}
               </button>
 
               <div className="flex-1 min-w-0">
@@ -222,9 +241,29 @@ export const ChatList: React.FC<ChatListProps> = ({
                     <h3 className="text-[15px] font-semibold text-[#f4f5f4] truncate tracking-[-0.01em]">
                       {conv.name}
                     </h3>
+                    {(conv.otherUser?.businessVerified ||
+                      conv.otherUser?.equippedBadgeId === 'badge-verified-creator') && (
+                      <BadgeCheck className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+                    )}
                     {conv.folder && (
                       <span className="text-[10.5px] text-[#25d366]/90 font-medium truncate max-w-[70px]">
                         · {conv.folder}
+                      </span>
+                    )}
+                    {conv.type === 'direct' && conv.requestStatus === 'pending' && (
+                      <span
+                        className={`text-[11px] font-medium shrink-0 ${
+                          currentUserId && conv.requestedById === currentUserId
+                            ? 'text-zinc-400'
+                            : 'text-amber-300'
+                        }`}
+                      >
+                        · {currentUserId && conv.requestedById === currentUserId ? 'Pending' : 'Request'}
+                      </span>
+                    )}
+                    {conv.type === 'direct' && conv.requestStatus === 'declined' && (
+                      <span className="text-[11px] font-medium text-red-400 shrink-0">
+                        · Declined
                       </span>
                     )}
                   </div>

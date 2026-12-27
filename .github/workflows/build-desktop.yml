@@ -1,0 +1,384 @@
+name: Build VibeChat PC Desktop App
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'electron/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'vite.config.ts'
+      - '.github/workflows/build-desktop.yml'
+  pull_request:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'electron/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'vite.config.ts'
+      - '.github/workflows/build-desktop.yml'
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Backend API server URL (leave empty to use default VibeChat server)'
+        required: false
+        type: string
+      include_macos:
+        description: 'Also build macOS DMG/ZIP installers'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  DEFAULT_SERVER_URL: 'https://ais-pre-5qnepskpqb7aiklcr6bjwa-110663197264.us-east5.run.app'
+
+concurrency:
+  group: vibechat-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows PC (.exe installer & portable)
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Python (for icon generation)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies & Electron tooling
+        env:
+          npm_config_legacy_peer_deps: 'true'
+        run: |
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps electron electron-builder
+
+      - name: Check Electron scripts & TypeScript
+        run: |
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+          npm run lint
+
+      - name: Configure server URL & Firebase config
+        shell: pwsh
+        env:
+          FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
+          INPUT_SERVER_URL: ${{ inputs.server_url }}
+          VAR_SERVER_URL: ${{ vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL }}
+        run: |
+          if ($env:FIREBASE_CONFIG_JSON) {
+            Set-Content -Path firebase-applet-config.json -Value $env:FIREBASE_CONFIG_JSON -Encoding UTF8
+          }
+          $serverUrl = if ($env:INPUT_SERVER_URL) { $env:INPUT_SERVER_URL } elseif ($env:VAR_SERVER_URL) { $env:VAR_SERVER_URL } else { $env:DEFAULT_SERVER_URL }
+          if ($serverUrl -notmatch '^https?://') {
+            Write-Error "Invalid server URL: $serverUrl"
+            exit 1
+          }
+          @{ serverUrl = $serverUrl } | ConvertTo-Json | Set-Content -Path electron/app-config.json -Encoding UTF8
+          "VIBECHAT_TARGET_URL=$serverUrl" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Configured desktop build for $serverUrl"
+
+      - name: Generate crisp Windows app icons (.ico & .png)
+        shell: pwsh
+        run: |
+          python -m pip install --quiet Pillow
+          @'
+          import os
+          from PIL import Image, ImageDraw
+          src_path = 'public/assets/vibechat-logo.jpg'
+          if not os.path.exists(src_path):
+              print('Logo not found, skipping icon generation')
+              raise SystemExit(0)
+          img = Image.open(src_path).convert('RGBA')
+          w, h = img.size
+          side = min(w, h)
+          sq = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
+          icon_512 = sq.resize((512, 512), Image.Resampling.LANCZOS)
+          mask = Image.new('L', (512, 512), 0)
+          ImageDraw.Draw(mask).rounded_rectangle((0, 0, 511, 511), radius=96, fill=255)
+          rounded = Image.new('RGBA', (512, 512), (0, 0, 0, 0))
+          rounded.paste(icon_512, (0, 0), mask)
+          rounded.save('electron/icon.png')
+          rounded.save('electron/icon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48),(64,64),(128,128),(256,256)])
+          print('Generated electron/icon.png and electron/icon.ico')
+          '@ | python -
+
+      - name: Build hardened VibeChat web bundle
+        shell: pwsh
+        env:
+          VITE_API_BASE_URL: ${{ env.VIBECHAT_TARGET_URL }}
+        run: |
+          npm run build
+          if (-not (Test-Path dist/index.html)) { throw "dist/index.html missing" }
+          Get-ChildItem -Path dist -Recurse -Include *.map,*.ts,*.tsx | Remove-Item -Force -ErrorAction SilentlyContinue
+
+      - name: Package Windows installers (NSIS & Portable)
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          $extraArgs = @()
+          if (Test-Path electron/icon.ico) {
+            $extraArgs += '-c.win.icon=electron/icon.ico'
+          }
+          npx electron-builder --win nsis portable --x64 --publish never `
+            -c.nsis.oneClick=false `
+            -c.nsis.allowToChangeInstallationDirectory=true `
+            -c.nsis.artifactName='VibeChat-Setup-${version}.${ext}' `
+            -c.portable.artifactName='VibeChat-Portable-${version}.${ext}' `
+            @extraArgs
+
+      - name: Collect friendly Windows filenames
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path desktop-out | Out-Null
+          $setup = Get-ChildItem -Path release -Filter 'VibeChat-Setup-*.exe' | Select-Object -First 1
+          $portable = Get-ChildItem -Path release -Filter 'VibeChat-Portable-*.exe' | Select-Object -First 1
+          if (-not $setup) { throw "NSIS setup installer was not generated" }
+          Copy-Item $setup.FullName desktop-out/VibeChat-Setup.exe -Force
+          if ($portable) {
+            Copy-Item $portable.FullName desktop-out/VibeChat-Portable.exe -Force
+          }
+          Get-ChildItem desktop-out/
+
+      - name: Write Windows build summary
+        shell: pwsh
+        run: |
+          $lines = @(
+            '## VibeChat Windows PC Build Ready',
+            '',
+            "- **Server URL**: ``$env:VIBECHAT_TARGET_URL``",
+            '- **Installer**: `VibeChat-Setup.exe` (NSIS wizard)',
+            '- **Portable**: `VibeChat-Portable.exe` (no install required)',
+            '- **Included**: Same animated welcome screen, responsive desktop layout, smooth blur-free video calls, camera switcher, and **Link account** QR code login.'
+          )
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload Windows PC installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: VibeChat-Windows-PC
+          path: desktop-out/*.exe
+          retention-days: 30
+
+  build-linux:
+    name: Build Linux Desktop (AppImage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies & Electron tooling
+        env:
+          npm_config_legacy_peer_deps: 'true'
+        run: |
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps electron electron-builder
+
+      - name: Check Electron scripts & TypeScript
+        run: |
+          node --check electron/main.cjs
+          node --check electron/preload.cjs
+          npm run lint
+
+      - name: Configure server URL & Firebase config
+        env:
+          FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
+          INPUT_SERVER_URL: ${{ inputs.server_url }}
+          VAR_SERVER_URL: ${{ vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL }}
+        run: |
+          if [ -n "$FIREBASE_CONFIG_JSON" ]; then
+            printf '%s' "$FIREBASE_CONFIG_JSON" > firebase-applet-config.json
+          fi
+          python3 - <<'PYEOF'
+          import json, os, re, sys
+          url = os.environ.get("INPUT_SERVER_URL") or os.environ.get("VAR_SERVER_URL") or os.environ["DEFAULT_SERVER_URL"]
+          if not re.match(r"^https?://", url, re.I):
+              print(f"ERROR: Invalid server URL: {url}", file=sys.stderr)
+              sys.exit(1)
+          with open("electron/app-config.json", "w", encoding="utf-8") as f:
+              json.dump({"serverUrl": url}, f, indent=2)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"VIBECHAT_TARGET_URL={url}\n")
+          print(f"Configured Linux desktop build for {url}")
+          PYEOF
+
+      - name: Generate Linux app icon
+        run: |
+          if ! python3 -c "import PIL" 2>/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil || true
+          fi
+          python3 - <<'PYEOF'
+          import os
+          try:
+              from PIL import Image, ImageDraw
+          except ImportError:
+              raise SystemExit(0)
+          src_path = "public/assets/vibechat-logo.jpg"
+          if not os.path.exists(src_path):
+              raise SystemExit(0)
+          img = Image.open(src_path).convert("RGBA")
+          w, h = img.size
+          side = min(w, h)
+          sq = img.crop(((w - side) // 2, (h - side) // 2, (w + side) // 2, (h + side) // 2))
+          icon_512 = sq.resize((512, 512), Image.Resampling.LANCZOS)
+          mask = Image.new("L", (512, 512), 0)
+          ImageDraw.Draw(mask).rounded_rectangle((0, 0, 511, 511), radius=96, fill=255)
+          rounded = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+          rounded.paste(icon_512, (0, 0), mask)
+          rounded.save("electron/icon.png")
+          print("Generated electron/icon.png")
+          PYEOF
+
+      - name: Build hardened VibeChat web bundle
+        env:
+          VITE_API_BASE_URL: ${{ env.VIBECHAT_TARGET_URL }}
+        run: |
+          npm run build
+          test -f dist/index.html
+          find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) -delete
+
+      - name: Package Linux AppImage
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          EXTRA_ARGS=""
+          if [ -f electron/icon.png ]; then
+            EXTRA_ARGS="-c.linux.icon=electron/icon.png"
+          fi
+          npx electron-builder --linux AppImage --x64 --publish never \
+            -c.linux.artifactName='VibeChat-${version}.AppImage' \
+            $EXTRA_ARGS
+          mkdir -p desktop-out
+          cp release/VibeChat-*.AppImage desktop-out/VibeChat.AppImage
+          chmod +x desktop-out/VibeChat.AppImage
+
+      - name: Upload Linux AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: VibeChat-Linux-AppImage
+          path: desktop-out/VibeChat.AppImage
+          retention-days: 30
+
+  build-macos:
+    name: Build macOS Desktop (DMG & ZIP)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies & Electron tooling
+        env:
+          npm_config_legacy_peer_deps: 'true'
+        run: |
+          npm install --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps electron electron-builder
+
+      - name: Configure server URL & Firebase config
+        env:
+          FIREBASE_CONFIG_JSON: ${{ secrets.FIREBASE_CONFIG_JSON }}
+          INPUT_SERVER_URL: ${{ inputs.server_url }}
+          VAR_SERVER_URL: ${{ vars.VIBECHAT_SERVER_URL || vars.CHATHUB_SERVER_URL || vars.TALKZONE_SERVER_URL }}
+        run: |
+          if [ -n "$FIREBASE_CONFIG_JSON" ]; then
+            printf '%s' "$FIREBASE_CONFIG_JSON" > firebase-applet-config.json
+          fi
+          python3 - <<'PYEOF'
+          import json, os, re, sys
+          url = os.environ.get("INPUT_SERVER_URL") or os.environ.get("VAR_SERVER_URL") or os.environ["DEFAULT_SERVER_URL"]
+          if not re.match(r"^https?://", url, re.I):
+              print(f"ERROR: Invalid server URL: {url}", file=sys.stderr)
+              sys.exit(1)
+          with open("electron/app-config.json", "w", encoding="utf-8") as f:
+              json.dump({"serverUrl": url}, f, indent=2)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"VIBECHAT_TARGET_URL={url}\n")
+          PYEOF
+
+      - name: Build web bundle & macOS installers
+        env:
+          VITE_API_BASE_URL: ${{ env.VIBECHAT_TARGET_URL }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npm run build
+          find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) -delete
+          npx electron-builder --mac dmg zip --publish never
+          mkdir -p desktop-out
+          cp release/*.dmg desktop-out/ 2>/dev/null || true
+          cp release/*.zip desktop-out/ 2>/dev/null || true
+
+      - name: Upload macOS installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: VibeChat-macOS
+          path: desktop-out/*
+          retention-days: 30
+
+  publish-release:
+    name: Publish PC Desktop GitHub Release
+    needs: [build-windows, build-linux, build-macos]
+    if: ${{ always() && github.event_name != 'pull_request' && needs.build-windows.result == 'success' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish to desktop-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          ls -lh release-assets/
+          NOTES="Latest VibeChat Desktop builds (Windows Setup .exe, Windows Portable .exe, Linux AppImage, and optional macOS DMG/ZIP). Open VibeChat Desktop and scan the QR code from Settings -> Linked devices on your phone to sign in."
+          if gh release view desktop-latest >/dev/null 2>&1; then
+            gh release upload desktop-latest release-assets/* --clobber
+            gh release edit desktop-latest --title "VibeChat Desktop (PC)" --notes "$NOTES"
+          else
+            gh release create desktop-latest release-assets/* \
+              --title "VibeChat Desktop (PC)" \
+              --notes "$NOTES" \
+              --target "$SHA"
+          fi
+          echo "Published PC installers at https://github.com/$REPO/releases/tag/desktop-latest"

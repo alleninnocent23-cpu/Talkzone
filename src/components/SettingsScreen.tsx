@@ -33,8 +33,15 @@ import {
   Users,
   Globe,
   AlarmClock,
+  Crown,
+  ShoppingBag,
+  Briefcase,
+  BarChart3,
+  BadgeCheck,
+  ShieldCheck,
 } from 'lucide-react';
 import { loadPreferredLanguage } from '../lib/language';
+import { DynamicLockCard } from './DynamicLockCard';
 import type {
   ConversationSummary,
   DbUser,
@@ -69,6 +76,7 @@ import {
 import { logOut } from '../lib/firebase';
 import {
   decryptDirectText,
+  exportKeyRingSnapshot,
   getOrCreateIdentityKeyPair,
   isE2eeMetadata,
   regenerateIdentityKeyPair,
@@ -102,6 +110,7 @@ import { TALKZONE_LOGO_URL } from '../data';
 import { Avatar } from './Avatar';
 import { FadeHeaderScrim } from './FadeHeader';
 import { QrInviteModal } from './QrInviteModal';
+import { LinkDeviceScannerModal } from './LinkDeviceScannerModal';
 import { KeyTransferModal } from './KeyTransferModal';
 import { StorageManagerModal } from './StorageManagerModal';
 import {
@@ -135,6 +144,11 @@ interface SettingsScreenProps {
   onOpenLanguagePicker?: () => void;
   onOpenAccountSwitcher?: () => void;
   onCheckUpdates?: () => void;
+  onOpenSubscriptions?: () => void;
+  onOpenStore?: () => void;
+  onOpenBusiness?: () => void;
+  onOpenInsights?: () => void;
+  onOpenAdmin?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -158,9 +172,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onOpenLanguagePicker,
   onOpenAccountSwitcher,
   onCheckUpdates,
+  onOpenSubscriptions,
+  onOpenStore,
+  onOpenBusiness,
+  onOpenInsights,
+  onOpenAdmin,
   onNotify,
 }) => {
-  const [sessions, setSessions] = useState<SessionEntry[]>([]);
+  const [sessions, setSessions] = useState<Array<SessionEntry & { isCurrent?: boolean }>>([]);
+  const [newDeviceAlert, setNewDeviceAlert] = useState(false);
+  const [revokingOthers, setRevokingOthers] = useState(false);
   const [blocked, setBlocked] = useState<PublicUser[]>([]);
   const [fingerprint, setFingerprint] = useState<string>('');
   const [pinInput, setPinInput] = useState('');
@@ -175,6 +196,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [exportConvId, setExportConvId] = useState<string>('all');
   const [exporting, setExporting] = useState(false);
   const [showQr, setShowQr] = useState(false);
+  const [showLinkScanner, setShowLinkScanner] = useState(false);
   const [showKeyTransfer, setShowKeyTransfer] = useState(false);
   const [showStorageManager, setShowStorageManager] = useState(false);
   const [reminders, setReminders] = useState<MessageReminder[]>(() => loadReminders());
@@ -222,7 +244,13 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   }, []);
 
   useEffect(() => {
-    api.getSessions().then(setSessions).catch(() => {});
+    api
+      .getSessions()
+      .then((res) => {
+        setSessions(res.sessions);
+        setNewDeviceAlert(Boolean(res.isNewDeviceAlert));
+      })
+      .catch(() => {});
     api.getBlocks().then(setBlocked).catch(() => {});
     api
       .getCloudBackup()
@@ -321,6 +349,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     setFingerprint(kp.fingerprint);
     try {
       const updated = await api.updateMe({ publicKeyJwk: JSON.stringify(kp.publicKeyJwk) });
+      const snapshot = await exportKeyRingSnapshot(uid);
+      if (snapshot) {
+        api.putSyncedKeyRing(snapshot).catch(() => {});
+      }
       onUpdated(updated);
       onNotify('Identity key rotated');
     } catch {
@@ -483,10 +515,27 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             name={me.displayName}
             size="md"
             isOnline
+            frameId={me.equippedFrameId}
+            effectId={me.equippedEffectId}
+            badgeId={me.equippedBadgeId}
             className="w-14 h-14"
           />
           <div className="flex-1 min-w-0">
-            <p className="text-[16px] font-semibold truncate">{me.displayName}</p>
+            <div className="flex items-center gap-1.5">
+              <p className="text-[16px] font-semibold truncate">{me.displayName}</p>
+              {(me.businessVerified || me.equippedBadgeId === 'badge-verified-creator') && (
+                <BadgeCheck className="w-4 h-4 text-[#25d366] shrink-0" />
+              )}
+              {(me.subscriptionTier || 'free') !== 'free' && (
+                <span
+                  className={`text-[10.5px] font-semibold uppercase ${
+                    me.subscriptionTier === 'pro' ? 'text-amber-300' : 'text-[#4ade80]'
+                  }`}
+                >
+                  {me.subscriptionTier}
+                </span>
+              )}
+            </div>
             <p className="text-[12.5px] text-zinc-400 truncate">
               {me.username ? `@${me.username}` : me.email}
             </p>
@@ -494,6 +543,131 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </div>
           <ChevronRight className="w-4.5 h-4.5 text-zinc-500 shrink-0" />
         </button>
+
+        {/* VibeChat Premium, Store, Business & Admin Controls */}
+        {(onOpenSubscriptions || onOpenStore || onOpenBusiness || onOpenInsights || (me.role === 'admin' && onOpenAdmin)) && (
+          <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] divide-y divide-white/[0.05] overflow-hidden">
+            {onOpenSubscriptions && (
+              <button
+                type="button"
+                onClick={onOpenSubscriptions}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center shrink-0">
+                    <Crown className="w-4.5 h-4.5 text-amber-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-medium text-white">VibeChat Plus & Pro</p>
+                    <p className="text-[11.5px] text-zinc-400 truncate">
+                      {(me.subscriptionTier || 'free') === 'free'
+                        ? 'Upgrade from ₦500/mo · Ad-free, themes & insights'
+                        : `Active ${(me.subscriptionTier || 'free').toUpperCase()} plan${
+                            me.subscriptionExpiresAt
+                              ? ` · Expires ${new Date(me.subscriptionExpiresAt).toLocaleDateString()}`
+                              : ''
+                          }`}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-[11.5px] font-semibold text-amber-300">
+                    {me.subscriptionTier === 'free' ? 'Upgrade' : 'Manage'}
+                  </span>
+                  <ChevronRight className="w-4 h-4 text-zinc-500" />
+                </div>
+              </button>
+            )}
+
+            {onOpenStore && (
+              <button
+                type="button"
+                onClick={onOpenStore}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#25d366]/15 border border-[#25d366]/30 flex items-center justify-center shrink-0">
+                    <ShoppingBag className="w-4.5 h-4.5 text-[#25d366]" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-medium text-white">VibeChat Digital Store</p>
+                    <p className="text-[11.5px] text-zinc-400 truncate">
+                      Stickers, animated reactions, themes, frames & badges
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+              </button>
+            )}
+
+            {onOpenBusiness && (
+              <button
+                type="button"
+                onClick={onOpenBusiness}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+                    <Briefcase className="w-4.5 h-4.5 text-sky-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-medium text-white">VibeChat Business</p>
+                    <p className="text-[11.5px] text-zinc-400 truncate">
+                      {me.businessVerified
+                        ? 'Verified business storefront · Analytics & quick replies'
+                        : 'Storefront profile, verification & customer messaging tools'}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+              </button>
+            )}
+
+            {onOpenInsights && (
+              <button
+                type="button"
+                onClick={onOpenInsights}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 hover:bg-white/[0.04] transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-purple-500/15 border border-purple-400/30 flex items-center justify-center shrink-0">
+                    <BarChart3 className="w-4.5 h-4.5 text-purple-300" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-medium text-white">Account Insights</p>
+                    <p className="text-[11.5px] text-zinc-400 truncate">
+                      {me.subscriptionTier === 'pro'
+                        ? 'Messaging velocity, media volume & top active threads'
+                        : 'Pro tool · Unlock activity trends and chat analytics'}
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+              </button>
+            )}
+
+            {me.role === 'admin' && onOpenAdmin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="w-full flex items-center justify-between gap-3 px-4 py-3.5 bg-emerald-500/[0.06] hover:bg-emerald-500/[0.12] transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/35 flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-4.5 h-4.5 text-[#25d366]" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-semibold text-white">Admin Revenue Dashboard</p>
+                    <p className="text-[11.5px] text-emerald-300/90 truncate">
+                      Revenue analytics, ads manager, verification & audit logs
+                    </p>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[#25d366] shrink-0" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Multi-Account Switcher & Language Preferences */}
         {(onOpenAccountSwitcher || onOpenLanguagePicker) && (
@@ -972,6 +1146,33 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               />
             </button>
           </div>
+
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.05]">
+            <div className="min-w-0">
+              <p className="text-[13.5px] text-zinc-200">Approve message requests</p>
+              <p className="text-[11.5px] text-zinc-400 leading-snug">
+                People messaging you online must be agreed and accepted by you first.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(me.requireMessageApproval)}
+              aria-label="Approve message requests"
+              onClick={() =>
+                updatePrivacy({ requireMessageApproval: !me.requireMessageApproval })
+              }
+              className={`w-11 h-6 rounded-full transition-colors relative shrink-0 ${
+                me.requireMessageApproval ? 'bg-[#25d366]' : 'bg-zinc-700'
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${
+                  me.requireMessageApproval ? 'left-5.5' : 'left-0.5'
+                }`}
+              />
+            </button>
+          </div>
         </div>
 
         {/* Security & Cryptography */}
@@ -1060,6 +1261,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {biometricBusy ? 'Working…' : biometricEnabled ? 'Disable' : 'Enable'}
             </button>
           </div>
+
+          <DynamicLockCard onNotify={onNotify} hidden />
 
           <div className="pt-2 border-t border-white/[0.05] space-y-1.5">
             <div className="flex items-center justify-between">
@@ -1228,10 +1431,47 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
 
         {/* Linked devices / Active sessions */}
         <div className="rounded-[26px] bg-[#181918] border border-white/[0.06] p-4 space-y-2.5">
-          <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
-            <Laptop className="w-3.5 h-3.5 text-[#25d366]" />
-            Linked devices ({sessions.length})
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
+              <Laptop className="w-3.5 h-3.5 text-[#25d366]" />
+              Linked devices ({sessions.length})
+            </div>
+            {sessions.length > 1 && (
+              <button
+                type="button"
+                disabled={revokingOthers}
+                onClick={async () => {
+                  setRevokingOthers(true);
+                  try {
+                    await api.removeOtherSessions();
+                    setSessions((prev) => prev.filter((s) => s.isCurrent));
+                    setNewDeviceAlert(false);
+                    onNotify('Logged out all other devices');
+                  } catch {
+                    onNotify('Could not log out other devices');
+                  } finally {
+                    setRevokingOthers(false);
+                  }
+                }}
+                className="text-[11px] font-medium text-red-400 hover:text-red-300 disabled:opacity-50"
+              >
+                {revokingOthers ? 'Removing…' : 'Log out others'}
+              </button>
+            )}
           </div>
+          {newDeviceAlert && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11.5px] text-amber-200">
+              New device sign-in detected. Review your linked devices below and revoke any you don&apos;t recognize.
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowLinkScanner(true)}
+            className="w-full h-10 rounded-full bg-[#22c55e]/15 hover:bg-[#22c55e]/25 border border-[#25d366]/35 text-[#4ade80] font-semibold text-[13px] flex items-center justify-center gap-2 transition-colors"
+          >
+            <QrCode className="w-4 h-4" />
+            Link desktop (scan QR code)
+          </button>
           {sessions.length === 0 ? (
             <p className="text-[12px] text-zinc-500">This browser session is active.</p>
           ) : (
@@ -1239,22 +1479,31 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               {sessions.map((s) => (
                 <div key={s.id} className="flex items-center justify-between py-2 gap-2">
                   <div className="min-w-0">
-                    <p className="text-[13px] truncate">{s.deviceLabel}</p>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <p className="text-[13px] truncate">{s.deviceLabel}</p>
+                      {s.isCurrent && (
+                        <span className="text-[10px] font-medium text-[#4ade80] shrink-0">
+                          This device
+                        </span>
+                      )}
+                    </div>
                     <p className="text-[11px] text-zinc-500">
                       Active {new Date(s.lastActiveAt).toLocaleString()}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await api.removeSession(s.id);
-                      setSessions((prev) => prev.filter((x) => x.id !== s.id));
-                      onNotify('Session removed');
-                    }}
-                    className="text-[11.5px] text-red-400 shrink-0"
-                  >
-                    Revoke
-                  </button>
+                  {!s.isCurrent && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.removeSession(s.id);
+                        setSessions((prev) => prev.filter((x) => x.id !== s.id));
+                        onNotify('Session removed');
+                      }}
+                      className="text-[11.5px] text-red-400 shrink-0"
+                    >
+                      Revoke
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
@@ -1502,10 +1751,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           <div className="flex items-start gap-2.5 px-4 py-3 text-[11.5px] text-zinc-400">
             <Info className="w-4 h-4 text-zinc-500 shrink-0 mt-0.5" />
             <span>
-              Signed in with Google. Email/Password and Phone OTP verification can be enabled anytime in Firebase Authentication settings.
+              Signed in with Google, Email, or a linked QR session. Manage active computers anytime from Linked devices above.
             </span>
           </div>
         </div>
+
+        {showLinkScanner && (
+          <LinkDeviceScannerModal
+            onClose={() => setShowLinkScanner(false)}
+            onLinked={() => {
+              api
+                .getSessions()
+                .then((res) => setSessions(res.sessions))
+                .catch(() => {});
+            }}
+            onNotify={onNotify}
+          />
+        )}
 
         {showQr && (
           <QrInviteModal
@@ -1533,6 +1795,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               getOrCreateIdentityKeyPair(uid)
                 .then((kp) => {
                   if (kp) setFingerprint(kp.fingerprint);
+                })
+                .catch(() => {});
+              exportKeyRingSnapshot(uid)
+                .then((snapshot) => {
+                  if (snapshot) api.putSyncedKeyRing(snapshot).catch(() => {});
                 })
                 .catch(() => {});
             }}

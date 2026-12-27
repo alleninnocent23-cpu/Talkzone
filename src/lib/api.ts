@@ -1,15 +1,24 @@
 import { authFetch } from './firebase';
+import { resolveApiUrl } from './endpoints';
 import type {
+  AccountInsightsData,
+  AdCampaignEntry,
+  AdminRevenueOverview,
+  BusinessProfileEntry,
+  BusinessQuickReply,
   CallLogEntry,
   ChatMessage,
   ConversationMemberInfo,
   ConversationSummary,
   DbUser,
   DiscoverChannelEntry,
+  PaymentTransactionEntry,
   PublicUser,
   SessionEntry,
   StarredMessageEntry,
   StatusItem,
+  StoreItemView,
+  SubscriptionSummary,
 } from '../types';
 
 async function jsonOrThrow<T>(res: Response): Promise<T> {
@@ -53,14 +62,81 @@ export const api = {
     const res = await authFetch('/api/me', { method: 'DELETE' });
     await jsonOrThrow(res);
   },
-  async getSessions(): Promise<SessionEntry[]> {
+  async getSessions(): Promise<{
+    sessions: Array<SessionEntry & { isCurrent?: boolean }>;
+    currentDeviceLabel?: string;
+    isNewDeviceAlert?: boolean;
+  }> {
     const res = await authFetch('/api/me/sessions');
-    const data = await jsonOrThrow<{ sessions: SessionEntry[] }>(res);
-    return data.sessions;
+    return jsonOrThrow(res);
   },
   async removeSession(id: number): Promise<void> {
     const res = await authFetch(`/api/me/sessions/${id}`, { method: 'DELETE' });
     await jsonOrThrow(res);
+  },
+  async removeOtherSessions(): Promise<void> {
+    const res = await authFetch('/api/me/sessions', { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async startDeviceLink(deviceLabel?: string): Promise<{
+    sessionId: string;
+    pollSecret: string;
+    qrPayload: string;
+    pairingCode: string;
+    expiresAt: string;
+  }> {
+    const res = await fetch(resolveApiUrl('/api/auth/link/start'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(deviceLabel ? { deviceLabel } : {}),
+    });
+    return jsonOrThrow(res);
+  },
+  async pollDeviceLink(
+    sessionId: string,
+    pollSecret: string
+  ): Promise<
+    | { status: 'expired' }
+    | { status: 'pending'; expiresAt: string }
+    | {
+        status: 'approved';
+        deviceToken: string;
+        user: {
+          userId: number;
+          uid: string;
+          email: string;
+          displayName: string;
+          avatarUrl: string | null;
+        };
+      }
+  > {
+    const res = await fetch(
+      resolveApiUrl(`/api/auth/link/status?sessionId=${encodeURIComponent(sessionId)}`),
+      {
+        headers: { 'X-Link-Secret': pollSecret },
+      }
+    );
+    return jsonOrThrow(res);
+  },
+  async inspectDeviceLink(input: {
+    qrPayload?: string;
+    pairingCode?: string;
+  }): Promise<{ sessionId: string; deviceLabel: string; expiresAt: string }> {
+    const res = await authFetch('/api/auth/link/inspect', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return jsonOrThrow(res);
+  },
+  async approveDeviceLink(input: {
+    qrPayload?: string;
+    pairingCode?: string;
+  }): Promise<{ ok: boolean; deviceLabel: string }> {
+    const res = await authFetch('/api/auth/link/approve', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return jsonOrThrow(res);
   },
   async searchUsers(q: string): Promise<PublicUser[]> {
     const res = await authFetch(`/api/users/search?q=${encodeURIComponent(q)}`);
@@ -117,6 +193,22 @@ export const api = {
     });
     return jsonOrThrow(res);
   },
+  async uploadProfileMedia(
+    blob: Blob,
+    fileName?: string,
+    mime?: string
+  ): Promise<{ url: string; mime: string; fileName: string; size: number; user: DbUser }> {
+    const resolvedMime = (mime || blob.type || 'application/octet-stream').split(';')[0].trim();
+    const res = await authFetch('/api/me/profile-media', {
+      method: 'POST',
+      headers: {
+        'Content-Type': resolvedMime || 'application/octet-stream',
+        ...(fileName ? { 'X-File-Name': encodeURIComponent(fileName.slice(0, 120)) } : {}),
+      },
+      body: blob,
+    });
+    return jsonOrThrow(res);
+  },
   async uploadRelayMedia(payload: {
     mediaId: string;
     conversationId: number;
@@ -128,6 +220,89 @@ export const api = {
       body: JSON.stringify(payload),
     });
     return jsonOrThrow(res);
+  },
+  async uploadRelayChunked(payload: {
+    mediaId: string;
+    conversationId: number;
+    file: Blob;
+    fileName: string;
+    mime?: string;
+    onProgress?: (percent: number, uploadedBytes: number, totalBytes: number) => void;
+  }): Promise<{ mediaUrl: string; mime: string; fileName: string; size: number }> {
+    const totalSize = payload.file.size;
+    if (totalSize <= 0) {
+      throw new Error('File appears to be empty');
+    }
+    const resolvedMime = (payload.mime || payload.file.type || 'application/octet-stream')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+
+    const initRes = await authFetch('/api/media/relay/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        mediaId: payload.mediaId,
+        conversationId: payload.conversationId,
+        fileName: payload.fileName,
+        mime: resolvedMime,
+        totalSize,
+      }),
+    });
+    const initData = await jsonOrThrow<{ ok: boolean; mediaId: string; mime: string }>(initRes);
+
+    const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB raw binary slices (safe for proxies & Android WebView)
+    let offset = 0;
+    while (offset < totalSize) {
+      const end = Math.min(totalSize, offset + CHUNK_SIZE);
+      const chunk = payload.file.slice(offset, end);
+      let attempt = 0;
+      let uploaded = false;
+      let lastErr: Error | null = null;
+      while (attempt < 3 && !uploaded) {
+        try {
+          const chunkRes = await authFetch(
+            `/api/media/relay/${encodeURIComponent(payload.mediaId)}/chunk?offset=${offset}`,
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: chunk,
+            }
+          );
+          if (!chunkRes.ok) {
+            const errJson = (await chunkRes.json().catch(() => ({}))) as { error?: string };
+            throw new Error(errJson.error || `Chunk upload failed (${chunkRes.status})`);
+          }
+          uploaded = true;
+        } catch (err) {
+          attempt += 1;
+          lastErr = err instanceof Error ? err : new Error('Chunk upload failed');
+          if (attempt < 3) {
+            await new Promise((r) => window.setTimeout(r, 600 * attempt));
+          }
+        }
+      }
+      if (!uploaded) {
+        throw lastErr || new Error('Video upload interrupted');
+      }
+      offset = end;
+      payload.onProgress?.(Math.min(99, Math.round((offset / totalSize) * 100)), offset, totalSize);
+    }
+
+    const doneRes = await authFetch(
+      `/api/media/relay/${encodeURIComponent(payload.mediaId)}/complete`,
+      { method: 'POST' }
+    );
+    const doneData = await jsonOrThrow<{
+      mediaUrl: string;
+      mime: string;
+      fileName: string;
+      size: number;
+    }>(doneRes);
+    payload.onProgress?.(100, totalSize, totalSize);
+    return {
+      ...doneData,
+      mime: doneData.mime || initData.mime || resolvedMime,
+    };
   },
   async fetchRelayMedia(
     mediaId: string
@@ -185,6 +360,13 @@ export const api = {
     const data = await jsonOrThrow<{ conversations: ConversationSummary[] }>(res);
     return data.conversations;
   },
+  async getOrCreateSavedChat(): Promise<ConversationSummary> {
+    const res = await authFetch('/api/conversations/saved', {
+      method: 'POST',
+    });
+    const data = await jsonOrThrow<{ conversation: ConversationSummary }>(res);
+    return data.conversation;
+  },
   async startDirectChat(userId: number): Promise<ConversationSummary> {
     const res = await authFetch('/api/conversations/direct', {
       method: 'POST',
@@ -192,6 +374,16 @@ export const api = {
     });
     const data = await jsonOrThrow<{ conversation: ConversationSummary }>(res);
     return data.conversation;
+  },
+  async respondMessageRequest(
+    convId: number,
+    action: 'accept' | 'decline'
+  ): Promise<{ ok: boolean; requestStatus: 'accepted' | 'pending' | 'declined' }> {
+    const res = await authFetch(`/api/conversations/${convId}/request-respond`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+    return jsonOrThrow(res);
   },
   async createGroup(payload: {
     type: 'group' | 'channel' | 'community';
@@ -507,7 +699,32 @@ export const api = {
     await jsonOrThrow(res);
   },
   async globalSearch(q: string): Promise<{
-    messages: Array<{ id: number; conversationId: number; body: string; senderName: string; createdAt: string }>;
+    messages: Array<{
+      id: number;
+      conversationId: number;
+      type?: string;
+      body: string;
+      mediaUrl?: string | null;
+      mediaName?: string | null;
+      mediaMime?: string | null;
+      metadata?: Record<string, unknown> | null;
+      senderName: string;
+      conversationName?: string | null;
+      createdAt: string;
+    }>;
+    media: Array<{
+      id: number;
+      conversationId: number;
+      type: string;
+      body: string;
+      mediaUrl: string | null;
+      mediaName: string | null;
+      mediaMime: string | null;
+      metadata?: Record<string, unknown> | null;
+      senderName: string;
+      conversationName?: string | null;
+      createdAt: string;
+    }>;
     users: PublicUser[];
   }> {
     const res = await authFetch(`/api/search?q=${encodeURIComponent(q)}`);
@@ -596,6 +813,18 @@ export const api = {
     const data = await jsonOrThrow<{ translation: string }>(res);
     return data.translation;
   },
+  async summarizeText(payload: {
+    mode: 'chat' | 'voice';
+    text: string;
+    title?: string;
+  }): Promise<string> {
+    const res = await authFetch('/api/ai/summarize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await jsonOrThrow<{ summary: string }>(res);
+    return data.summary;
+  },
   async getIceServers(): Promise<{ iceServers: RTCIceServer[]; hasTurn: boolean }> {
     const res = await authFetch('/api/rtc/ice-servers');
     return jsonOrThrow<{ iceServers: RTCIceServer[]; hasTurn: boolean }>(res);
@@ -613,6 +842,7 @@ export const api = {
       biometricEnabled?: boolean;
       preferredLanguage?: string;
       languageSetupDone?: boolean;
+      drafts?: Record<string, string>;
     };
     updatedAt: string | null;
   }> {
@@ -631,10 +861,81 @@ export const api = {
     biometricEnabled?: boolean;
     preferredLanguage?: string;
     languageSetupDone?: boolean;
+    drafts?: Record<string, string>;
   }): Promise<{ preferences: Record<string, unknown>; updatedAt: string }> {
     const res = await authFetch('/api/me/preferences', {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    });
+    return jsonOrThrow(res);
+  },
+  async getDynamicLock(): Promise<{
+    enabled: boolean;
+    rotatedAt: string | null;
+    verifiedCount: number;
+    blockedAttempts: number;
+    serverTimeSec: number;
+    windowCodes: Record<string, string>;
+  }> {
+    const res = await authFetch('/api/security/dynamic-lock');
+    return jsonOrThrow(res);
+  },
+  async toggleDynamicLock(enabled: boolean): Promise<{
+    enabled: boolean;
+    rotatedAt: string | null;
+    verifiedCount: number;
+    blockedAttempts: number;
+    serverTimeSec: number;
+    windowCodes: Record<string, string>;
+  }> {
+    const res = await authFetch('/api/security/dynamic-lock/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    });
+    return jsonOrThrow(res);
+  },
+  async resetDynamicLockSecret(): Promise<{
+    enabled: boolean;
+    rotatedAt: string | null;
+    verifiedCount: number;
+    blockedAttempts: number;
+    serverTimeSec: number;
+    windowCodes: Record<string, string>;
+  }> {
+    const res = await authFetch('/api/security/dynamic-lock/reset-secret', {
+      method: 'POST',
+    });
+    return jsonOrThrow(res);
+  },
+  async verifyDynamicLock(code: string): Promise<{
+    valid: boolean;
+    verifiedCount?: number;
+    blockedAttempts?: number;
+    error?: string;
+  }> {
+    const res = await authFetch('/api/security/dynamic-lock/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    return jsonOrThrow(res);
+  },
+  async getSyncedKeyRing(): Promise<{
+    keyring: {
+      active: { publicKeyJwk: JsonWebKey; privateKeyJwk: JsonWebKey; createdAt: string };
+      history: Array<{ publicKeyJwk: JsonWebKey; privateKeyJwk: JsonWebKey; createdAt: string }>;
+    } | null;
+    updatedAt: string | null;
+  }> {
+    const res = await authFetch('/api/me/keyring');
+    return jsonOrThrow(res);
+  },
+  async putSyncedKeyRing(keyring: {
+    active: { publicKeyJwk: JsonWebKey; privateKeyJwk: JsonWebKey; createdAt: string };
+    history: Array<{ publicKeyJwk: JsonWebKey; privateKeyJwk: JsonWebKey; createdAt: string }>;
+  }): Promise<{ ok: boolean; updatedAt: string }> {
+    const res = await authFetch('/api/me/keyring', {
+      method: 'PUT',
+      body: JSON.stringify({ keyring }),
     });
     return jsonOrThrow(res);
   },
@@ -665,6 +966,329 @@ export const api = {
   async deleteCloudBackup(): Promise<void> {
     const res = await authFetch('/api/me/cloud-backup', { method: 'DELETE' });
     await jsonOrThrow(res);
+  },
+
+  // ---------------- MONETIZATION, PAYMENTS, STORE & INSIGHTS ----------------
+  async getMonetizationConfig(): Promise<{
+    currency: string;
+    providers: {
+      paystack: { configured: boolean; publicKey: string | null; channels: string[] };
+      flutterwave: { configured: boolean; publicKey: string | null; channels: string[] };
+    };
+  }> {
+    const res = await authFetch('/api/monetization/config');
+    return jsonOrThrow(res);
+  },
+  async getMySubscription(): Promise<SubscriptionSummary> {
+    const res = await authFetch('/api/subscriptions/me');
+    const data = await jsonOrThrow<{ subscription: SubscriptionSummary }>(res);
+    return data.subscription;
+  },
+  async cancelSubscription(): Promise<SubscriptionSummary> {
+    const res = await authFetch('/api/subscriptions/cancel', { method: 'POST' });
+    const data = await jsonOrThrow<{ subscription: SubscriptionSummary }>(res);
+    return data.subscription;
+  },
+  async resumeSubscription(): Promise<SubscriptionSummary> {
+    const res = await authFetch('/api/subscriptions/resume', { method: 'POST' });
+    const data = await jsonOrThrow<{ subscription: SubscriptionSummary }>(res);
+    return data.subscription;
+  },
+  async downgradeSubscription(tier: 'free' | 'plus'): Promise<SubscriptionSummary> {
+    const res = await authFetch('/api/subscriptions/downgrade', {
+      method: 'POST',
+      body: JSON.stringify({ tier }),
+    });
+    const data = await jsonOrThrow<{ subscription: SubscriptionSummary }>(res);
+    return data.subscription;
+  },
+  async initializePayment(payload: {
+    provider: 'paystack' | 'flutterwave';
+    channel: 'card' | 'bank_transfer';
+    purpose: 'subscription' | 'store_item' | 'business_plan';
+    targetId: string;
+    callbackUrl?: string;
+  }): Promise<{
+    reference: string;
+    provider: 'paystack' | 'flutterwave';
+    amountNgn: number;
+    currency: string;
+    title: string;
+    authorizationUrl: string;
+  }> {
+    const res = await authFetch('/api/payments/initialize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return jsonOrThrow(res);
+  },
+  async verifyPayment(reference: string): Promise<{
+    status: 'pending' | 'success' | 'failed' | 'refunded';
+    error?: string;
+    alreadyVerified?: boolean;
+    transaction?: PaymentTransactionEntry;
+  }> {
+    const res = await authFetch(`/api/payments/verify/${encodeURIComponent(reference)}`);
+    return jsonOrThrow(res);
+  },
+  async getPaymentHistory(): Promise<PaymentTransactionEntry[]> {
+    const res = await authFetch('/api/payments/history');
+    const data = await jsonOrThrow<{ transactions: PaymentTransactionEntry[] }>(res);
+    return data.transactions;
+  },
+  async getStoreItems(): Promise<StoreItemView[]> {
+    const res = await authFetch('/api/store/items');
+    const data = await jsonOrThrow<{ items: StoreItemView[] }>(res);
+    return data.items;
+  },
+  async equipCosmetic(
+    slot: 'badge' | 'frame' | 'effect' | 'theme',
+    itemId: string | null
+  ): Promise<DbUser> {
+    const res = await authFetch('/api/me/cosmetics', {
+      method: 'POST',
+      body: JSON.stringify({ slot, itemId }),
+    });
+    const data = await jsonOrThrow<{ user: DbUser }>(res);
+    return data.user;
+  },
+  async getAccountInsights(): Promise<AccountInsightsData> {
+    const res = await authFetch('/api/me/insights');
+    const data = await jsonOrThrow<{ insights: AccountInsightsData }>(res);
+    return data.insights;
+  },
+  async getConversationInsights(convId: number): Promise<{
+    totalMessages: number;
+    weeklyMessages: number;
+    topContributors: Array<{ senderId: number; displayName: string; count: number }>;
+  }> {
+    const res = await authFetch(`/api/conversations/${convId}/insights`);
+    const data = await jsonOrThrow<{
+      insights: {
+        totalMessages: number;
+        weeklyMessages: number;
+        topContributors: Array<{ senderId: number; displayName: string; count: number }>;
+      };
+    }>(res);
+    return data.insights;
+  },
+
+  // ---------------- DISCOVER ADS ----------------
+  async getDiscoverAds(): Promise<{ ads: AdCampaignEntry[]; adFree: boolean }> {
+    const res = await authFetch('/api/ads/discover');
+    return jsonOrThrow(res);
+  },
+  async recordAdImpression(adId: number): Promise<void> {
+    await authFetch(`/api/ads/${adId}/impression`, { method: 'POST' }).catch(() => undefined);
+  },
+  async recordAdClick(adId: number): Promise<void> {
+    await authFetch(`/api/ads/${adId}/click`, { method: 'POST' }).catch(() => undefined);
+  },
+
+  // ---------------- VIBECHAT BUSINESS ACCOUNTS ----------------
+  async getMyBusiness(): Promise<{ business: BusinessProfileEntry | null }> {
+    const res = await authFetch('/api/business/me');
+    return jsonOrThrow(res);
+  },
+  async updateMyBusiness(payload: {
+    businessName: string;
+    category: string;
+    description: string;
+    address: string;
+    website: string;
+    supportEmail: string;
+    phone: string;
+    businessHours: string;
+    greetingMessage: string;
+    awayMessage: string;
+    quickReplies: BusinessQuickReply[];
+    announcementText: string;
+    accentColor: string;
+  }): Promise<BusinessProfileEntry> {
+    const res = await authFetch('/api/business/me', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    const data = await jsonOrThrow<{ business: BusinessProfileEntry }>(res);
+    return data.business;
+  },
+  async requestBusinessVerification(): Promise<BusinessProfileEntry> {
+    const res = await authFetch('/api/business/verify-request', { method: 'POST' });
+    const data = await jsonOrThrow<{ business: BusinessProfileEntry }>(res);
+    return data.business;
+  },
+  async getUserBusinessProfile(userId: number): Promise<BusinessProfileEntry | null> {
+    const res = await authFetch(`/api/business/user/${userId}`);
+    const data = await jsonOrThrow<{ business: BusinessProfileEntry | null }>(res);
+    return data.business;
+  },
+  async recordBusinessInquiry(userId: number): Promise<void> {
+    await authFetch(`/api/business/user/${userId}/inquiry`, { method: 'POST' }).catch(() => undefined);
+  },
+  async getBusinessAnnouncements(): Promise<
+    Array<{
+      userId: number;
+      businessName: string;
+      category: string;
+      verified: boolean;
+      announcementText: string;
+      accentColor: string;
+      ownerAvatar: string | null;
+      updatedAt: string;
+    }>
+  > {
+    const res = await authFetch('/api/business/announcements');
+    const data = await jsonOrThrow<{
+      announcements: Array<{
+        userId: number;
+        businessName: string;
+        category: string;
+        verified: boolean;
+        announcementText: string;
+        accentColor: string;
+        ownerAvatar: string | null;
+        updatedAt: string;
+      }>;
+    }>(res);
+    return data.announcements;
+  },
+
+  // ---------------- ADMIN REVENUE DASHBOARD ----------------
+  async getAdminOverview(params?: {
+    range?: '7d' | '30d' | '90d' | 'all';
+    from?: string;
+    to?: string;
+  }): Promise<AdminRevenueOverview> {
+    const sp = new URLSearchParams();
+    if (params?.range) sp.set('range', params.range);
+    if (params?.from) sp.set('from', params.from);
+    if (params?.to) sp.set('to', params.to);
+    const res = await authFetch(`/api/admin/overview?${sp.toString()}`);
+    const data = await jsonOrThrow<{ overview: AdminRevenueOverview }>(res);
+    return data.overview;
+  },
+  async getAdminTransactions(params?: {
+    range?: '7d' | '30d' | '90d' | 'all';
+    from?: string;
+    to?: string;
+    status?: string;
+    provider?: string;
+    q?: string;
+  }): Promise<PaymentTransactionEntry[]> {
+    const sp = new URLSearchParams();
+    if (params?.range) sp.set('range', params.range);
+    if (params?.from) sp.set('from', params.from);
+    if (params?.to) sp.set('to', params.to);
+    if (params?.status) sp.set('status', params.status);
+    if (params?.provider) sp.set('provider', params.provider);
+    if (params?.q) sp.set('q', params.q);
+    const res = await authFetch(`/api/admin/transactions?${sp.toString()}`);
+    const data = await jsonOrThrow<{ transactions: PaymentTransactionEntry[] }>(res);
+    return data.transactions;
+  },
+  async refundAdminTransaction(id: number, reason?: string): Promise<void> {
+    const res = await authFetch(`/api/admin/transactions/${id}/refund`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+    await jsonOrThrow(res);
+  },
+  async getAdminAds(): Promise<AdCampaignEntry[]> {
+    const res = await authFetch('/api/admin/ads');
+    const data = await jsonOrThrow<{ ads: AdCampaignEntry[] }>(res);
+    return data.ads;
+  },
+  async createAdminAd(payload: {
+    title: string;
+    sponsorName: string;
+    headline: string;
+    body: string;
+    bannerUrl?: string | null;
+    destinationUrl: string;
+    ctaLabel: string;
+    status: 'active' | 'paused' | 'scheduled' | 'ended';
+    startAt?: string;
+    endAt?: string | null;
+    budgetNgn?: number;
+  }): Promise<AdCampaignEntry> {
+    const res = await authFetch('/api/admin/ads', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await jsonOrThrow<{ ad: AdCampaignEntry }>(res);
+    return data.ad;
+  },
+  async updateAdminAd(id: number, patch: Partial<AdCampaignEntry>): Promise<void> {
+    const res = await authFetch(`/api/admin/ads/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    await jsonOrThrow(res);
+  },
+  async deleteAdminAd(id: number): Promise<void> {
+    const res = await authFetch(`/api/admin/ads/${id}`, { method: 'DELETE' });
+    await jsonOrThrow(res);
+  },
+  async getAdminBusinesses(): Promise<
+    Array<BusinessProfileEntry & { ownerEmail: string; ownerName: string }>
+  > {
+    const res = await authFetch('/api/admin/businesses');
+    const data = await jsonOrThrow<{
+      businesses: Array<BusinessProfileEntry & { ownerEmail: string; ownerName: string }>;
+    }>(res);
+    return data.businesses;
+  },
+  async updateBusinessVerification(
+    userId: number,
+    status: 'verified' | 'rejected' | 'pending' | 'unverified',
+    note?: string
+  ): Promise<void> {
+    const res = await authFetch(`/api/admin/businesses/${userId}/verification`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status, note }),
+    });
+    await jsonOrThrow(res);
+  },
+  async getAdminUsers(): Promise<DbUser[]> {
+    const res = await authFetch('/api/admin/users');
+    const data = await jsonOrThrow<{ users: DbUser[] }>(res);
+    return data.users;
+  },
+  async updateUserRole(userId: number, role: 'user' | 'admin'): Promise<void> {
+    const res = await authFetch(`/api/admin/users/${userId}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    });
+    await jsonOrThrow(res);
+  },
+  async getAdminAuditLogs(): Promise<
+    Array<{
+      id: number;
+      actorUserId: number | null;
+      actorEmail: string;
+      action: string;
+      targetType: string;
+      targetId: string;
+      metadata: Record<string, unknown> | null;
+      ipAddress: string | null;
+      createdAt: string;
+    }>
+  > {
+    const res = await authFetch('/api/admin/audit-logs');
+    const data = await jsonOrThrow<{
+      logs: Array<{
+        id: number;
+        actorUserId: number | null;
+        actorEmail: string;
+        action: string;
+        targetType: string;
+        targetId: string;
+        metadata: Record<string, unknown> | null;
+        ipAddress: string | null;
+        createdAt: string;
+      }>;
+    }>(res);
+    return data.logs;
   },
 };
 

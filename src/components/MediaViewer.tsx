@@ -1,6 +1,8 @@
 import React from 'react';
 import { X, Download } from 'lucide-react';
 import { useResolvedMedia } from '../lib/useResolvedMedia';
+import { extractLocalMediaId, isLocalMediaRef } from '../lib/deviceMedia';
+import { saveVideoThumbnailFromElement, useVideoThumbnail } from '../lib/videoThumbnail';
 
 interface MediaViewerProps {
   url: string;
@@ -19,6 +21,8 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
 }) => {
   const { url: resolvedUrl, isVideo: resolvedVideo } = useResolvedMedia(url);
   const isVideo = Boolean(mime?.startsWith('video/') || resolvedVideo);
+  const thumbKey = isVideo ? (isLocalMediaRef(url) ? extractLocalMediaId(url) : resolvedUrl || url) : '';
+  const videoThumb = useVideoThumbnail(isVideo ? thumbKey : '', isVideo ? resolvedUrl : null);
 
   return (
     <div
@@ -71,10 +75,16 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
           <video
             key={resolvedUrl}
             src={resolvedUrl}
+            poster={videoThumb || undefined}
             controls
             controlsList={viewOnce ? 'nodownload' : undefined}
             autoPlay
             playsInline
+            onLoadedData={(e) => {
+              if (!viewOnce) {
+                saveVideoThumbnailFromElement(e.currentTarget, thumbKey);
+              }
+            }}
             className="max-h-[82vh] max-w-full rounded-2xl"
           />
         ) : (

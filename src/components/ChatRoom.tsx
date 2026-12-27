@@ -56,8 +56,17 @@ import {
   BarChart3,
   Ban,
   AlarmClock,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Bookmark,
+  Briefcase,
+  Crown,
+  Sparkles,
+  Zap,
 } from 'lucide-react';
 import type {
+  BusinessProfileEntry,
   ChatMessage,
   ConversationMemberInfo,
   ConversationSummary,
@@ -66,6 +75,7 @@ import type {
   EventRsvps,
   PollOption,
   PublicUser,
+  StoreItemView,
 } from '../types';
 import { api, compressImageFile, fileToDataUrl } from '../lib/api';
 import { resolveMediaUrl } from '../lib/endpoints';
@@ -92,13 +102,15 @@ import {
   getChatThemeStyle,
   loadChatBackground,
   loadChatTheme,
+  onAppearanceChange,
   saveChatBackground,
   saveChatTheme,
   type ChatThemeOverride,
   type CustomBackgroundConfig,
 } from '../lib/appearance';
 import { collectAllChatThemes } from '../lib/cloudBackup';
-import { clearDraft, loadDraft, saveDraft } from '../lib/drafts';
+import { clearDraft, loadAllDrafts, loadDraft, onDraftsChange, saveDraft } from '../lib/drafts';
+import { getSmartQuickReplies } from '../lib/smartReplies';
 import { addMessageReminder } from '../lib/reminders';
 import { stickerHasSound, type StickerItem } from '../lib/stickers';
 import {
@@ -133,6 +145,8 @@ import {
   type PendingMediaItem,
   type PreparedMediaOutput,
 } from './MediaPreviewModal';
+import { PhotoStackBubble, PhotoStackModal } from './PhotoStackBubble';
+import { ReactionPickerPopup } from './ReactionBar';
 import { StickerPicker } from './StickerPicker';
 import { StickerCreatorModal } from './StickerCreatorModal';
 import { StickerMessage } from './StickerMessage';
@@ -220,17 +234,61 @@ function formatStartedDate(iso: string): string {
   });
 }
 
+function isTextDocument(fileName: string, mime?: string | null, metadata?: Record<string, unknown> | null): boolean {
+  if (metadata?.['isTextFile']) return true;
+  if (mime && mime.toLowerCase().startsWith('text/plain')) return true;
+  return fileName.toLowerCase().endsWith('.txt');
+}
+
+function formatFileBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function triggerTextBlobDownload(content: string, fileName: string) {
+  const safeName = (fileName || 'message.txt').toLowerCase().endsWith('.txt')
+    ? fileName || 'message.txt'
+    : `${fileName}.txt`;
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = safeName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
 const LocalFileAttachment: React.FC<{
   mediaUrl: string;
   fileName: string;
+  mediaMime?: string | null;
+  metadata?: Record<string, unknown> | null;
+  onOpenTextFile?: (info: {
+    fileName: string;
+    mediaUrl: string;
+    mediaMime?: string | null;
+    metadata?: Record<string, unknown> | null;
+  }) => void;
   onNotify: (msg: string) => void;
-}> = ({ mediaUrl, fileName, onNotify }) => {
+}> = ({ mediaUrl, fileName, mediaMime, metadata, onOpenTextFile, onNotify }) => {
   const [downloading, setDownloading] = useState(false);
+  const textDoc = isTextDocument(fileName, mediaMime, metadata);
 
   const handleDownload = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     if (downloading) return;
+
+    const inlineContent =
+      typeof metadata?.['textContent'] === 'string' ? metadata['textContent'] : null;
+    if (textDoc && inlineContent !== null) {
+      triggerTextBlobDownload(inlineContent, fileName || 'message.txt');
+      return;
+    }
 
     if (!isLocalMediaRef(mediaUrl)) {
       const resolved = resolveMediaUrl(mediaUrl);
@@ -258,21 +316,60 @@ const LocalFileAttachment: React.FC<{
     }
   };
 
+  const handlePrimaryClick = (e: React.MouseEvent) => {
+    if (textDoc && onOpenTextFile) {
+      e.preventDefault();
+      e.stopPropagation();
+      onOpenTextFile({ fileName, mediaUrl, mediaMime, metadata });
+      return;
+    }
+    void handleDownload(e);
+  };
+
+  const metaSize =
+    typeof metadata?.['sizeBytes'] === 'number'
+      ? metadata['sizeBytes']
+      : typeof metadata?.['size'] === 'number'
+      ? metadata['size']
+      : null;
+  const metaLines =
+    typeof metadata?.['lineCount'] === 'number' ? metadata['lineCount'] : null;
+
   return (
-    <button
-      type="button"
-      onClick={handleDownload}
-      disabled={downloading}
-      className="flex items-center gap-2.5 p-2 rounded-xl bg-black/25 hover:bg-black/35 transition-colors text-left"
-    >
-      <FileText className="w-5 h-5 text-[#25d366] shrink-0" />
-      <span className="text-[13px] truncate max-w-[180px]">{fileName}</span>
-      {downloading ? (
-        <Loader2 className="w-4 h-4 text-[#25d366] animate-spin shrink-0" />
-      ) : (
-        <Download className="w-4 h-4 text-zinc-400 shrink-0" />
-      )}
-    </button>
+    <div className="flex items-center gap-2 p-2 rounded-xl bg-black/25 hover:bg-black/35 transition-colors max-w-[260px]">
+      <button
+        type="button"
+        onClick={handlePrimaryClick}
+        className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+      >
+        <div className="w-9 h-9 rounded-lg bg-[#25d366]/15 flex items-center justify-center shrink-0">
+          <FileText className="w-4.5 h-4.5 text-[#25d366]" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-medium text-white truncate">
+            {fileName || 'message.txt'}
+          </p>
+          <p className="text-[11px] text-zinc-400 truncate tabular-nums">
+            {textDoc ? 'Tap to view' : 'Document'}
+            {metaLines ? ` · ${metaLines} ${metaLines === 1 ? 'line' : 'lines'}` : ''}
+            {metaSize ? ` · ${formatFileBytes(metaSize)}` : ''}
+          </p>
+        </div>
+      </button>
+      <button
+        type="button"
+        onClick={handleDownload}
+        disabled={downloading}
+        aria-label={`Download ${fileName || 'file'}`}
+        className="w-8 h-8 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-300 hover:text-white shrink-0 transition-colors"
+      >
+        {downloading ? (
+          <Loader2 className="w-4 h-4 text-[#25d366] animate-spin" />
+        ) : (
+          <Download className="w-4 h-4" />
+        )}
+      </button>
+    </div>
   );
 };
 
@@ -318,6 +415,8 @@ interface ChatRoomProps {
   ) => void;
   onEnqueueOffline: (item: OfflineQueuedMessage) => void;
   onNotify: (msg: string) => void;
+  focusMessageId?: number | null;
+  onFocusedMessageHandled?: () => void;
   onClearChat?: () => Promise<void> | void;
   onDeleted: () => void;
 }
@@ -353,9 +452,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   onOpenMedia,
   onEnqueueOffline,
   onNotify,
+  focusMessageId = null,
+  onFocusedMessageHandled,
   onClearChat,
   onDeleted,
 }) => {
+  const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
+  useEffect(() => {
+    if (!focusMessageId) return;
+    const found = messages.some((m) => m.id === focusMessageId);
+    if (!found) return;
+    const el = document.querySelector(`[data-msg-id="${focusMessageId}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMsgId(focusMessageId);
+      const t = window.setTimeout(() => setHighlightedMsgId(null), 2200);
+      onFocusedMessageHandled?.();
+      return () => window.clearTimeout(t);
+    }
+  }, [focusMessageId, messages, onFocusedMessageHandled]);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
@@ -364,6 +479,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [forwardSearch, setForwardSearch] = useState('');
   const [forwardSelectedIds, setForwardSelectedIds] = useState<number[]>([]);
   const [forwardingBusy, setForwardingBusy] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ label: string; percent: number } | null>(null);
   const [decryptedMap, setDecryptedMap] = useState<Record<string, string>>({});
   const [activeMsgMenu, setActiveMsgMenu] = useState<number | null>(null);
   const [activeEmojiMsg, setActiveEmojiMsg] = useState<number | null>(null);
@@ -381,8 +497,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [showEmoji, setShowEmoji] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
+  const [searchMatchIdx, setSearchMatchIdx] = useState(0);
+  const [showSummaryModal, setShowSummaryModal] = useState(false);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryText, setSummaryText] = useState('');
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [showInfo, setShowInfo] = useState(false);
-  const [infoGalleryTab, setInfoGalleryTab] = useState<'media' | 'files' | 'links' | 'starred'>('media');
+  const [infoGalleryTab, setInfoGalleryTab] = useState<'media' | 'voice' | 'files' | 'links' | 'starred'>('media');
   const [newFolderInput, setNewFolderInput] = useState('');
   const [confirmClearChat, setConfirmClearChat] = useState(false);
   const [members, setMembers] = useState<ConversationMemberInfo[]>([]);
@@ -407,6 +528,17 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [showScheduledList, setShowScheduledList] = useState(false);
   const [showGroupQr, setShowGroupQr] = useState(false);
+  const [activePhotoStackIds, setActivePhotoStackIds] = useState<number[] | null>(null);
+  const activePhotoStack = useMemo(() => {
+    if (!activePhotoStackIds || activePhotoStackIds.length === 0) return null;
+    const byId = new Map(messages.map((m) => [m.id, m]));
+    const live = activePhotoStackIds
+      .map((id) => byId.get(id))
+      .filter((m): m is ChatMessage => Boolean(m));
+    return live.length > 0 ? live : null;
+  }, [activePhotoStackIds, messages]);
+  const infoGalleryRef = useRef<HTMLDivElement>(null);
+  const infoMoreRef = useRef<HTMLDivElement>(null);
   const [showLocationSheet, setShowLocationSheet] = useState(false);
   const [remindingMsg, setRemindingMsg] = useState<ChatMessage | null>(null);
   const [remindCustomAt, setRemindCustomAt] = useState('');
@@ -441,6 +573,26 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [liveTranscript, setLiveTranscript] = useState('');
   const [slideCancelDx, setSlideCancelDx] = useState(0);
   const [pendingVoice, setPendingVoice] = useState<PendingVoiceDraft | null>(null);
+  const [pendingTextFile, setPendingTextFile] = useState<{
+    fileName: string;
+    content: string;
+    sizeBytes: number;
+    lineCount: number;
+  } | null>(null);
+  const [viewingTextFile, setViewingTextFile] = useState<{
+    fileName: string;
+    content: string;
+    mediaUrl: string;
+    sizeBytes?: number;
+    lineCount?: number;
+    loading?: boolean;
+    error?: string | null;
+  } | null>(null);
+  const [textFileSearch, setTextFileSearch] = useState('');
+  const [textFileMatchIdx, setTextFileMatchIdx] = useState(0);
+  const [textFileCopied, setTextFileCopied] = useState(false);
+  const activeTextMatchRef = useRef<HTMLElement | null>(null);
+  const [respondingRequest, setRespondingRequest] = useState(false);
   const [wallpaper, setWallpaper] = useState(() => {
     try {
       return localStorage.getItem(`tz_wp_${conversation.id}`) || 'obsidian';
@@ -451,10 +603,88 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const [customBg, setCustomBg] = useState<CustomBackgroundConfig | null>(() =>
     loadChatBackground(conversation.id)
   );
+  const [storeWallpaper, setStoreWallpaper] = useState<{
+    id: string;
+    title: string;
+    cssBackground: string;
+  } | null>(() => {
+    try {
+      const raw = localStorage.getItem('tz_store_wallpaper_v1');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [storeItems, setStoreItems] = useState<StoreItemView[]>([]);
+  const [peerBusiness, setPeerBusiness] = useState<BusinessProfileEntry | null>(null);
+  const [myBusiness, setMyBusiness] = useState<BusinessProfileEntry | null>(null);
+  const [showQuickReplies, setShowQuickReplies] = useState(false);
+  const [groupInsights, setGroupInsights] = useState<{
+    totalMessages: number;
+    weeklyMessages: number;
+    topContributors: Array<{ senderId: number; displayName: string; count: number }>;
+  } | null>(null);
+  const [groupInsightsLoading, setGroupInsightsLoading] = useState(false);
+  const sentBusinessInquiryRef = useRef<number | null>(null);
 
   useEffect(() => {
     setCustomBg(loadChatBackground(conversation.id));
   }, [conversation.id]);
+
+  useEffect(() => {
+    return onAppearanceChange(() => {
+      try {
+        const raw = localStorage.getItem('tz_store_wallpaper_v1');
+        setStoreWallpaper(raw ? JSON.parse(raw) : null);
+      } catch {
+        setStoreWallpaper(null);
+      }
+      setCustomBg(loadChatBackground(conversation.id));
+    });
+  }, [conversation.id]);
+
+  useEffect(() => {
+    if (!navigator.onLine) return;
+    api.getStoreItems().then(setStoreItems).catch(() => {});
+    api
+      .getMyBusiness()
+      .then((res) => {
+        if (res.business && res.business.planTier !== 'none') {
+          setMyBusiness(res.business);
+        } else {
+          setMyBusiness(null);
+        }
+      })
+      .catch(() => {});
+  }, [me.id, me.subscriptionTier]);
+
+  useEffect(() => {
+    setPeerBusiness(null);
+    const otherId = conversation.otherUser?.id;
+    if (!otherId || conversation.type !== 'direct' || !navigator.onLine) return;
+    if (!conversation.otherUser?.businessName && !conversation.otherUser?.businessVerified) return;
+    api
+      .getUserBusinessProfile(otherId)
+      .then((biz) => setPeerBusiness(biz))
+      .catch(() => {});
+  }, [conversation.id, conversation.type, conversation.otherUser?.id, conversation.otherUser?.businessName, conversation.otherUser?.businessVerified]);
+
+  const isConvGroupLike =
+    conversation.type === 'group' ||
+    conversation.type === 'community' ||
+    conversation.type === 'channel';
+
+  useEffect(() => {
+    if (!showInfo || !isConvGroupLike || me.subscriptionTier !== 'pro' || !navigator.onLine) {
+      return;
+    }
+    setGroupInsightsLoading(true);
+    api
+      .getConversationInsights(conversation.id)
+      .then(setGroupInsights)
+      .catch(() => setGroupInsights(null))
+      .finally(() => setGroupInsightsLoading(false));
+  }, [showInfo, isConvGroupLike, me.subscriptionTier, conversation.id]);
 
   const endRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -557,9 +787,36 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     conversation.type === 'community' ||
     conversation.type === 'channel';
   const isAdmin = conversation.role === 'owner' || conversation.role === 'admin';
-  const cannotPost = conversation.announcementOnly && !isAdmin;
+  const isDirectRequestPending =
+    conversation.type === 'direct' && conversation.requestStatus === 'pending';
+  const isDirectRequestDeclined =
+    conversation.type === 'direct' && conversation.requestStatus === 'declined';
+  const isRequestRecipient =
+    (isDirectRequestPending || isDirectRequestDeclined) &&
+    conversation.requestedById !== me.id;
+  const isRequestSender =
+    (isDirectRequestPending || isDirectRequestDeclined) &&
+    conversation.requestedById === me.id;
+  const senderAlreadySentRequest = useMemo(
+    () =>
+      isDirectRequestPending &&
+      isRequestSender &&
+      messages.some((m) => m.senderId === me.id && m.type !== 'system' && !m.isDeletedEveryone),
+    [isDirectRequestPending, isRequestSender, messages, me.id]
+  );
+  const blockedByRequest =
+    isDirectRequestDeclined ||
+    (isDirectRequestPending && (isRequestRecipient || senderAlreadySentRequest));
+  const cannotPost = (conversation.announcementOnly && !isAdmin) || blockedByRequest;
   const isDirectE2ee =
     conversation.type === 'direct' && Boolean(conversation.otherUser?.publicKeyJwk);
+
+  const [keyringVersion, setKeyringVersion] = useState(0);
+  useEffect(() => {
+    const onKeyRing = () => setKeyringVersion((v) => v + 1);
+    window.addEventListener('vibechat:keyring-updated', onKeyRing);
+    return () => window.removeEventListener('vibechat:keyring-updated', onKeyRing);
+  }, []);
 
   // Transparently decrypt any E2EE direct messages in this chat
   useEffect(() => {
@@ -596,7 +853,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     return () => {
       alive = false;
     };
-  }, [messages, conversation.otherUser?.publicKeyJwk]);
+  }, [messages, conversation.otherUser?.publicKeyJwk, keyringVersion]);
 
   const getDisplayBody = (msg: ChatMessage): string => {
     if (msg.isDeletedEveryone) return 'This message was deleted';
@@ -610,16 +867,75 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     [messages]
   );
 
-  const displayedMessages = useMemo(() => {
+  const searchMatches = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    if (!q) return messages;
+    if (!q) return [];
     return messages.filter((m) => {
-      const txt = m.isDeletedEveryone
-        ? ''
-        : decryptedMap[m.clientMsgId || `id:${m.id}`] ?? m.body;
-      return txt.toLowerCase().includes(q);
+      if (m.isDeletedEveryone) return false;
+      const txt = decryptedMap[m.clientMsgId || `id:${m.id}`] ?? m.body ?? '';
+      const caption = typeof m.metadata?.['caption'] === 'string' ? m.metadata['caption'] : '';
+      const transcript =
+        typeof m.metadata?.['transcript'] === 'string' ? m.metadata['transcript'] : '';
+      const name = m.mediaName || '';
+      return `${txt} ${caption} ${transcript} ${name}`.toLowerCase().includes(q);
     });
   }, [messages, searchTerm, decryptedMap]);
+
+  useEffect(() => {
+    setSearchMatchIdx(0);
+  }, [searchTerm]);
+
+  const jumpToSearchMatch = (idx: number) => {
+    if (searchMatches.length === 0) return;
+    const wrapped = ((idx % searchMatches.length) + searchMatches.length) % searchMatches.length;
+    setSearchMatchIdx(wrapped);
+    const target = searchMatches[wrapped];
+    const el = document.querySelector(`[data-msg-id="${target.id}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMsgId(target.id);
+      window.setTimeout(() => setHighlightedMsgId(null), 1800);
+    }
+  };
+
+  const handleSummarizeChat = async () => {
+    setShowSummaryModal(true);
+    setSummaryLoading(true);
+    setSummaryError(null);
+    setSummaryText('');
+    try {
+      const recent = messages
+        .filter((m) => !m.isDeletedEveryone && m.type !== 'system')
+        .slice(-40)
+        .map((m) => {
+          const text =
+            m.type === 'audio'
+              ? typeof m.metadata?.['transcript'] === 'string' && m.metadata['transcript'].trim()
+                ? `[Voice note] ${m.metadata['transcript'].trim()}`
+                : ''
+              : decryptedMap[m.clientMsgId || `id:${m.id}`] ?? m.body ?? '';
+          return text ? `${m.senderName}: ${text}` : '';
+        })
+        .filter(Boolean)
+        .join('\n');
+      if (recent.length < 15) {
+        setSummaryError('Not enough messages in this chat to summarize yet.');
+        return;
+      }
+      const res = await api.summarizeText({
+        mode: 'chat',
+        title: conversation.name,
+        text: recent.slice(0, 14_000),
+      });
+      setSummaryText(res);
+    } catch (err) {
+      setSummaryError(err instanceof Error ? err.message : 'Could not summarize chat.');
+    } finally {
+      setSummaryLoading(false);
+    }
+  };
+
+  const displayedMessages = messages;
 
   const sharedMediaItems = useMemo(
     () =>
@@ -635,6 +951,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     [messages]
   );
 
+  const sharedVoiceItems = useMemo(
+    () =>
+      messages
+        .filter((m) => !m.isDeletedEveryone && m.type === 'audio' && Boolean(m.mediaUrl))
+        .reverse(),
+    [messages]
+  );
+
   const sharedFileItems = useMemo(
     () =>
       messages
@@ -645,7 +969,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
   const sharedLinkItems = useMemo(() => {
     const urlRegex = /https?:\/\/[^\s<>"']+/gi;
-    const out: Array<{ msgId: number; url: string; senderName: string; createdAt: string }> = [];
+    const out: Array<{ msgId: number; url: string; host: string; senderName: string; createdAt: string }> = [];
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (m.isDeletedEveryone || m.type !== 'text') continue;
@@ -653,7 +977,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       const matches = bodyText.match(urlRegex);
       if (matches) {
         for (const u of matches) {
-          out.push({ msgId: m.id, url: u, senderName: m.senderName, createdAt: m.createdAt });
+          let host = u;
+          try {
+            host = new URL(u).hostname.replace(/^www\./i, '');
+          } catch {
+            // keep raw
+          }
+          out.push({ msgId: m.id, url: u, host, senderName: m.senderName, createdAt: m.createdAt });
         }
       }
     }
@@ -664,6 +994,49 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     () => messages.filter((m) => m.isStarred && !m.isDeletedEveryone).reverse(),
     [messages]
   );
+
+  const jumpToMsgFromInfo = (msgId: number) => {
+    setShowInfo(false);
+    window.setTimeout(() => {
+      const el = document.querySelector(`[data-msg-id="${msgId}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightedMsgId(msgId);
+        window.setTimeout(() => {
+          setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
+        }, 1800);
+      }
+    }, 120);
+  };
+
+  const smartQuickReplies = useMemo(() => {
+    if (cannotPost || isDirectRequestPending || editingMsg || pendingVoice || pendingTextFile) {
+      return [];
+    }
+    if (text.trim().length > 0 || messages.length === 0) return [];
+    const lastMsg = messages[messages.length - 1];
+    if (!lastMsg || lastMsg.senderId === me.id || lastMsg.isDeletedEveryone) return [];
+    const key = lastMsg.clientMsgId || `id:${lastMsg.id}`;
+    const isEncrypted = isE2eeMetadata(lastMsg.metadata);
+    const decoded = decryptedMap[key];
+    return getSmartQuickReplies({
+      text: decoded ?? lastMsg.body,
+      type: lastMsg.type,
+      isE2ee: isEncrypted && !decoded,
+      isDeleted: lastMsg.isDeletedEveryone,
+      isSelf: false,
+    });
+  }, [
+    messages,
+    me.id,
+    text,
+    decryptedMap,
+    cannotPost,
+    isDirectRequestPending,
+    editingMsg,
+    pendingVoice,
+    pendingTextFile,
+  ]);
 
   useEffect(() => {
     setPreferredLanguage(loadPreferredLanguage(me.id));
@@ -708,8 +1081,31 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     };
   }, [conversation.id]);
 
+  const draftSyncTimerRef = useRef<number | null>(null);
+  const draftHydratedConvRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    draftHydratedConvRef.current = conversation.id;
+    return onDraftsChange(() => {
+      const synced = loadDraft(conversation.id);
+      if (synced) {
+        setText((curr) => (curr.trim() ? curr : synced));
+      }
+    });
+  }, [conversation.id]);
+
   useEffect(() => {
     saveDraft(conversation.id, text);
+    if (draftHydratedConvRef.current !== conversation.id) return;
+    if (!navigator.onLine) return;
+    if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
+    const delay = text.trim() ? 900 : 150;
+    draftSyncTimerRef.current = window.setTimeout(() => {
+      api.updatePreferences({ drafts: loadAllDrafts() }).catch(() => {});
+    }, delay);
+    return () => {
+      if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
+    };
   }, [text, conversation.id]);
 
   const chatStartedIso = conversation.createdAt || messages[0]?.createdAt || conversation.updatedAt;
@@ -799,9 +1195,379 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     return () => clearTimeout(timer);
   }, [memberSearch, showInfo, members]);
 
-  const handleSendText = async (e?: React.FormEvent) => {
+  const handleRespondRequest = async (action: 'accept' | 'decline') => {
+    if (respondingRequest) return;
+    setRespondingRequest(true);
+    try {
+      await api.respondMessageRequest(conversation.id, action);
+      onNotify(
+        action === 'accept'
+          ? 'Message request accepted — you can chat now.'
+          : 'Message request declined.'
+      );
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update message request');
+    } finally {
+      setRespondingRequest(false);
+    }
+  };
+
+  const openTextFileViewer = async (info: {
+    fileName: string;
+    mediaUrl: string;
+    mediaMime?: string | null;
+    metadata?: Record<string, unknown> | null;
+  }) => {
+    const fileName = info.fileName || 'message.txt';
+    const metaSize =
+      typeof info.metadata?.['sizeBytes'] === 'number'
+        ? info.metadata['sizeBytes']
+        : typeof info.metadata?.['size'] === 'number'
+        ? info.metadata['size']
+        : undefined;
+    const metaLines =
+      typeof info.metadata?.['lineCount'] === 'number'
+        ? info.metadata['lineCount']
+        : undefined;
+    const inlineText =
+      typeof info.metadata?.['textContent'] === 'string'
+        ? info.metadata['textContent']
+        : null;
+
+    if (inlineText !== null) {
+      setViewingTextFile({
+        fileName,
+        content: inlineText,
+        mediaUrl: info.mediaUrl,
+        sizeBytes: metaSize ?? new Blob([inlineText]).size,
+        lineCount: metaLines ?? inlineText.split(/\r?\n/).length,
+        loading: false,
+        error: null,
+      });
+      return;
+    }
+
+    setViewingTextFile({
+      fileName,
+      content: '',
+      mediaUrl: info.mediaUrl,
+      sizeBytes: metaSize,
+      lineCount: metaLines,
+      loading: true,
+      error: null,
+    });
+
+    try {
+      let textContent = '';
+      if (isLocalMediaRef(info.mediaUrl)) {
+        const mediaId = extractLocalMediaId(info.mediaUrl);
+        const localRec = await getDeviceMedia(mediaId);
+        if (localRec?.blob) {
+          textContent = await localRec.blob.text();
+        } else {
+          const relayed = await api.fetchRelayMedia(mediaId);
+          await saveDeviceMedia(
+            mediaId,
+            relayed.blob,
+            relayed.mime || 'text/plain',
+            relayed.fileName || fileName
+          );
+          api.ackRelayMedia(mediaId).catch(() => {});
+          textContent = await relayed.blob.text();
+        }
+      } else {
+        const resp = await fetch(resolveMediaUrl(info.mediaUrl));
+        if (!resp.ok) throw new Error('Could not load text file');
+        textContent = await resp.text();
+      }
+      setViewingTextFile({
+        fileName,
+        content: textContent,
+        mediaUrl: info.mediaUrl,
+        sizeBytes: metaSize ?? new Blob([textContent]).size,
+        lineCount: metaLines ?? textContent.split(/\r?\n/).length,
+        loading: false,
+        error: null,
+      });
+    } catch {
+      setViewingTextFile((cur) =>
+        cur
+          ? {
+              ...cur,
+              loading: false,
+              error: 'This text file is currently unavailable on this device.',
+            }
+          : null
+      );
+    }
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (cannotPost || editingMsg) return;
+    if (e.clipboardData?.files && e.clipboardData.files.length > 0) return;
+    const pasted = e.clipboardData?.getData('text/plain') || '';
+    if (!pasted.trim()) return;
+    e.preventDefault();
+
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const fileName = `text-${stamp}.txt`;
+    const sizeBytes = new Blob([pasted]).size;
+    const lineCount = pasted.split(/\r?\n/).length;
+
+    setPendingTextFile({
+      fileName,
+      content: pasted,
+      sizeBytes,
+      lineCount,
+    });
+    playChatSound('trayOpen');
+    onNotify('Pasted text converted to a .txt file');
+  };
+
+  const sendPendingTextFile = async (draft: {
+    fileName: string;
+    content: string;
+    sizeBytes: number;
+    lineCount: number;
+  }, caption?: string) => {
+    if (sending || cannotPost) return;
+    setSending(true);
+    const clientMsgId = `txt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const nowIso = new Date().toISOString();
+    const blob = new Blob([draft.content], { type: 'text/plain;charset=utf-8' });
+    const file = new File([blob], draft.fileName, { type: 'text/plain;charset=utf-8' });
+    const mediaId = createLocalMediaId();
+
+    try {
+      const stored = await saveDeviceMedia(mediaId, file, 'text/plain', draft.fileName);
+      const localRef = `local:${mediaId}`;
+      const meta: Record<string, unknown> = {
+        localMedia: true,
+        mediaId,
+        isTextFile: true,
+        size: stored.size,
+        sizeBytes: draft.sizeBytes,
+        lineCount: draft.lineCount,
+        ...(draft.content.length <= 60_000 ? { textContent: draft.content } : {}),
+        ...(caption ? { caption } : {}),
+      };
+
+      const optimistic: ChatMessage = {
+        id: -Date.now(),
+        clientMsgId,
+        conversationId: conversation.id,
+        senderId: me.id,
+        senderName: me.displayName,
+        senderAvatar: me.avatarUrl,
+        type: 'file',
+        body: draft.fileName,
+        mediaUrl: localRef,
+        mediaName: draft.fileName,
+        mediaMime: 'text/plain',
+        replyToId: replyTo?.id ?? null,
+        forwardedFromId: null,
+        metadata: meta,
+        isEdited: false,
+        isDeletedEveryone: false,
+        isPinned: false,
+        isStarred: false,
+        reactions: [],
+        expiresAt: conversation.disappearingSeconds
+          ? new Date(Date.now() + conversation.disappearingSeconds * 1000).toISOString()
+          : null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        status: 'pending',
+      };
+
+      setPendingTextFile(null);
+      setBodyText('');
+      setReplyTo(null);
+      setShowEmoji(false);
+      playChatSound('send');
+      onMessagesChange((prev) => [...prev, optimistic]);
+
+      if (!navigator.onLine) {
+        onEnqueueOffline({
+          clientMsgId,
+          conversationId: conversation.id,
+          type: 'file',
+          body: draft.fileName,
+          mediaUrl: localRef,
+          mediaName: draft.fileName,
+          mediaMime: 'text/plain',
+          metadata: meta,
+          replyToId: optimistic.replyToId,
+          createdAt: nowIso,
+        });
+        onNotify('Offline — text file queued to send when online');
+        return;
+      }
+
+      let mediaUrl = localRef;
+      let mediaName = draft.fileName;
+      let mediaMime = 'text/plain';
+      try {
+        const relayed = await api.uploadRelayChunked({
+          mediaId,
+          conversationId: conversation.id,
+          file,
+          fileName: draft.fileName,
+          mime: 'text/plain',
+        });
+        mediaUrl = relayed.mediaUrl;
+        mediaName = relayed.fileName;
+        mediaMime = relayed.mime || 'text/plain';
+      } catch {
+        // Fallback: if inline textContent is stored in metadata, message remains readable cross-device
+      }
+
+      const saved = await api.sendMessage(conversation.id, {
+        clientMsgId,
+        type: 'file',
+        body: draft.fileName,
+        mediaUrl,
+        mediaName,
+        mediaMime,
+        replyToId: optimistic.replyToId,
+        metadata: meta,
+      });
+
+      onMessagesChange((prev) => {
+        const exists = prev.some((m) => m.id === saved.id);
+        if (exists) {
+          return prev.filter((m) => m.clientMsgId !== clientMsgId || m.id === saved.id);
+        }
+        return prev.map((m) =>
+          m.clientMsgId === clientMsgId ? { ...saved, status: 'sent' } : m
+        );
+      });
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not send text file');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!viewingTextFile) {
+      setTextFileSearch('');
+      setTextFileMatchIdx(0);
+      setTextFileCopied(false);
+      return;
+    }
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setViewingTextFile(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [viewingTextFile]);
+
+  const textFileMatches = useMemo(() => {
+    const q = textFileSearch.trim();
+    if (!q || !viewingTextFile?.content) return [];
+    const haystack = viewingTextFile.content.toLowerCase();
+    const needle = q.toLowerCase();
+    const indices: number[] = [];
+    let from = 0;
+    while (from < haystack.length && indices.length < 500) {
+      const idx = haystack.indexOf(needle, from);
+      if (idx === -1) break;
+      indices.push(idx);
+      from = idx + Math.max(1, needle.length);
+    }
+    return indices;
+  }, [textFileSearch, viewingTextFile?.content]);
+
+  useEffect(() => {
+    setTextFileMatchIdx(0);
+  }, [textFileSearch]);
+
+  useEffect(() => {
+    if (textFileMatches.length > 0 && activeTextMatchRef.current) {
+      activeTextMatchRef.current.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [textFileMatchIdx, textFileMatches.length]);
+
+  const handleCopyTextFile = async () => {
+    if (!viewingTextFile?.content) return;
+    try {
+      await navigator.clipboard.writeText(viewingTextFile.content);
+      setTextFileCopied(true);
+      onNotify('Copied to clipboard');
+      window.setTimeout(() => setTextFileCopied(false), 1600);
+    } catch {
+      onNotify('Could not copy text');
+    }
+  };
+
+  const handleReportAndBlockRequest = async () => {
+    if (respondingRequest) return;
+    setRespondingRequest(true);
+    try {
+      await api.respondMessageRequest(conversation.id, 'decline');
+      await api
+        .report({
+          targetUserId: conversation.otherUser?.id ?? null,
+          conversationId: conversation.id,
+          reason: 'Reported and blocked from message request',
+        })
+        .catch(() => {});
+      if (conversation.otherUser?.id) {
+        await api.blockUser(conversation.otherUser.id);
+      }
+      onNotify(`${conversation.name} reported and blocked.`);
+      await onRefresh();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not block user');
+    } finally {
+      setRespondingRequest(false);
+    }
+  };
+
+  const renderHighlightedTextFile = (content: string) => {
+    const q = textFileSearch.trim();
+    if (!q || textFileMatches.length === 0) return content;
+    const len = q.length;
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+    const safeActiveIdx = Math.min(textFileMatchIdx, textFileMatches.length - 1);
+    textFileMatches.forEach((pos, i) => {
+      if (pos > cursor) {
+        nodes.push(content.slice(cursor, pos));
+      }
+      const isActive = i === safeActiveIdx;
+      nodes.push(
+        <mark
+          key={`${pos}-${i}`}
+          ref={isActive ? activeTextMatchRef : undefined}
+          className={
+            isActive
+              ? 'bg-[#25d366] text-[#07130a] rounded px-0.5 font-semibold'
+              : 'bg-amber-300/35 text-amber-100 rounded px-0.5'
+          }
+        >
+          {content.slice(pos, pos + len)}
+        </mark>
+      );
+      cursor = pos + len;
+    });
+    if (cursor < content.length) {
+      nodes.push(content.slice(cursor));
+    }
+    return nodes;
+  };
+
+  const handleSendText = async (e?: React.FormEvent, overrideText?: string) => {
     e?.preventDefault();
-    const trimmed = text.trim();
+    const trimmed = (overrideText !== undefined ? overrideText : text).trim();
+    if (overrideText === undefined && pendingTextFile && !editingMsg) {
+      await sendPendingTextFile(pendingTextFile, trimmed || undefined);
+      return;
+    }
     if (!trimmed || sending || cannotPost) return;
 
     if (editingMsg) {
@@ -929,6 +1695,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           m.clientMsgId === clientMsgId ? { ...saved, status: 'sent' } : m
         );
       });
+      if (
+        conversation.type === 'direct' &&
+        peerBusiness &&
+        conversation.otherUser?.id &&
+        sentBusinessInquiryRef.current !== conversation.otherUser.id
+      ) {
+        sentBusinessInquiryRef.current = conversation.otherUser.id;
+        api.recordBusinessInquiry(conversation.otherUser.id).catch(() => {});
+      }
     } catch {
       onEnqueueOffline({
         clientMsgId,
@@ -1076,20 +1851,30 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     }
   };
 
+  const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+  const MAX_BATCH_IMAGES = 1000;
+
+  const formatMb = (bytes: number) => {
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
   const buildPendingMediaItems = async (fileList: FileList | File[]): Promise<PendingMediaItem[]> => {
     const out: PendingMediaItem[] = [];
     const arr = Array.from(fileList);
+    let imageCount = 0;
+    let skippedImages = 0;
     for (const file of arr) {
       const isVid = isVideoFile(file);
       const isImg =
         !isVid &&
         (file.type.startsWith('image/') ||
-          /\.(?:jpe?g|png|webp|gif|avif|bmp)$/i.test(file.name));
+          /\.(?:jpe?g|png|webp|gif|avif|bmp|heic|heif)$/i.test(file.name));
       if (!isImg && !isVid) continue;
 
       if (isVid) {
-        if (file.size > 11.5 * 1024 * 1024) {
-          onNotify(`${file.name} is too large (max 11.5 MB).`);
+        if (file.size > MAX_VIDEO_BYTES) {
+          onNotify(`${file.name} is too large (max 2 GB).`);
           continue;
         }
         const objUrl = URL.createObjectURL(file);
@@ -1103,23 +1888,26 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           textOverlays: [],
         });
       } else {
-        try {
-          const previewDataUrl = await compressImageFile(file, 1600, 0.92);
-          out.push({
-            id: `pm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            file,
-            kind: 'image',
-            previewUrl: previewDataUrl,
-            originalDataUrl: previewDataUrl,
-            workingDataUrl: previewDataUrl,
-            caption: '',
-            strokes: [],
-            textOverlays: [],
-          });
-        } catch {
-          onNotify(`Could not open ${file.name}`);
+        if (imageCount >= MAX_BATCH_IMAGES) {
+          skippedImages += 1;
+          continue;
         }
+        imageCount += 1;
+        // Use lightweight object URLs so selecting up to 1,000 images opens instantly with minimal RAM
+        const objUrl = URL.createObjectURL(file);
+        out.push({
+          id: `pm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          kind: 'image',
+          previewUrl: objUrl,
+          caption: '',
+          strokes: [],
+          textOverlays: [],
+        });
       }
+    }
+    if (skippedImages > 0) {
+      onNotify(`Max ${MAX_BATCH_IMAGES} images per batch (${skippedImages} skipped).`);
     }
     return out;
   };
@@ -1143,17 +1931,47 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       return;
     }
     setSending(true);
+    closePendingMedia();
     let activeReplyId: number | null = replyTo?.id ?? null;
+    const totalCount = prepared.length;
     try {
-      for (const item of prepared) {
-        const clientMsgId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      for (let i = 0; i < totalCount; i++) {
+        const item = prepared[i];
+        const clientMsgId = `c-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`;
         const nowIso = new Date().toISOString();
         const mediaId = createLocalMediaId();
 
         if (item.kind === 'image') {
-          const dataUrl = item.dataUrl || (await compressImageFile(item.file, 1440, 0.85));
-          const blob = item.blob || dataUrlToBlob(dataUrl);
-          await saveDeviceMedia(mediaId, blob, blob.type || 'image/jpeg', item.fileName);
+          if (totalCount > 1) {
+            setUploadProgress({
+              label: `Sending photo ${i + 1} / ${totalCount}…`,
+              percent: Math.round((i / totalCount) * 100),
+            });
+          } else {
+            setUploadProgress({ label: 'Sending photo…', percent: 35 });
+          }
+
+          let blob: Blob = item.blob || item.file;
+          let dataUrl = item.dataUrl;
+          let outMime = item.mime || blob.type || 'image/jpeg';
+
+          // Lazily compress one image at a time if not already edited/compressed
+          if (!dataUrl && !item.blob && item.file.size > 1.2 * 1024 * 1024) {
+            try {
+              dataUrl = await compressImageFile(item.file, 1600, 0.86);
+              blob = dataUrlToBlob(dataUrl);
+              outMime = blob.type || 'image/jpeg';
+            } catch {
+              blob = item.file;
+              outMime = item.file.type || 'image/jpeg';
+            }
+          }
+
+          try {
+            await saveDeviceMedia(mediaId, blob, outMime, item.fileName);
+          } catch {
+            // Continue sending even if device IndexedDB quota is tight
+          }
           const localRef = `local:${mediaId}`;
           const meta: Record<string, unknown> = {
             localMedia: true,
@@ -1168,7 +1986,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             onMessagesChange((prev) => [
               ...prev,
               {
-                id: -Date.now(),
+                id: -Date.now() - i,
                 conversationId: conversation.id,
                 senderId: me.id,
                 senderName: me.displayName,
@@ -1178,7 +1996,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 body: bodyText,
                 mediaUrl: localRef,
                 mediaName: item.fileName,
-                mediaMime: blob.type || 'image/jpeg',
+                mediaMime: outMime,
                 replyToId: activeReplyId,
                 forwardedFromId: null,
                 metadata: meta,
@@ -1200,7 +2018,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               body: bodyText,
               mediaUrl: localRef,
               mediaName: item.fileName,
-              mediaMime: blob.type || 'image/jpeg',
+              mediaMime: outMime,
               replyToId: activeReplyId,
               metadata: meta,
               createdAt: nowIso,
@@ -1209,12 +2027,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             continue;
           }
 
-          const relayed = await api.uploadRelayMedia({
-            mediaId,
-            conversationId: conversation.id,
-            dataUrl,
-            fileName: item.fileName,
-          });
+          const relayed =
+            dataUrl && blob.size <= 3.5 * 1024 * 1024
+              ? await api.uploadRelayMedia({
+                  mediaId,
+                  conversationId: conversation.id,
+                  dataUrl,
+                  fileName: item.fileName,
+                })
+              : await api.uploadRelayChunked({
+                  mediaId,
+                  conversationId: conversation.id,
+                  file: blob,
+                  fileName: item.fileName,
+                  mime: outMime,
+                });
+
           const saved = await api.sendMessage(conversation.id, {
             clientMsgId,
             type: 'image',
@@ -1231,17 +2059,35 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           );
         } else {
           const file = item.file;
-          const fallbackMime = file.name.toLowerCase().endsWith('.webm')
+          const lower = file.name.toLowerCase();
+          const fallbackMime = lower.endsWith('.webm')
             ? 'video/webm'
-            : file.name.toLowerCase().endsWith('.mov')
+            : lower.endsWith('.mov')
             ? 'video/quicktime'
-            : 'video/mp4';
-          const stored = await saveDeviceMedia(mediaId, file, fallbackMime, item.fileName);
+            : lower.endsWith('.mkv')
+            ? 'video/x-matroska'
+            : lower.endsWith('.avi')
+            ? 'video/x-msvideo'
+            : lower.endsWith('.3gp')
+            ? 'video/3gpp'
+            : file.type || 'video/mp4';
+
+          let storedSize = file.size;
+          let storedMime = fallbackMime;
+          // Save locally on sender device (gracefully skip if huge 1–2 GB file hits WebView quota)
+          try {
+            const stored = await saveDeviceMedia(mediaId, file, fallbackMime, item.fileName);
+            storedSize = stored.size;
+            storedMime = stored.mime;
+          } catch {
+            // Still send to receiver via chunked relay
+          }
+
           const localRef = `local:${mediaId}`;
           const meta: Record<string, unknown> = {
             localMedia: true,
             mediaId,
-            size: stored.size,
+            size: storedSize,
             ...(item.caption ? { caption: item.caption } : {}),
             ...(item.viewOnce ? { viewOnce: true, viewedBy: [], opened: false } : {}),
           };
@@ -1251,7 +2097,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             onMessagesChange((prev) => [
               ...prev,
               {
-                id: -Date.now(),
+                id: -Date.now() - i,
                 conversationId: conversation.id,
                 senderId: me.id,
                 senderName: me.displayName,
@@ -1261,7 +2107,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 body: bodyText,
                 mediaUrl: localRef,
                 mediaName: item.fileName,
-                mediaMime: stored.mime,
+                mediaMime: storedMime,
                 replyToId: activeReplyId,
                 forwardedFromId: null,
                 metadata: meta,
@@ -1283,7 +2129,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               body: bodyText,
               mediaUrl: localRef,
               mediaName: item.fileName,
-              mediaMime: stored.mime,
+              mediaMime: storedMime,
               replyToId: activeReplyId,
               metadata: meta,
               createdAt: nowIso,
@@ -1292,12 +2138,29 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             continue;
           }
 
-          const dataUrl = await fileToDataUrl(file);
-          const relayed = await api.uploadRelayMedia({
+          // Stream raw binary 4 MB slices (fixes Android WebView "Could not read file" & supports up to 2 GB!)
+          setUploadProgress({
+            label:
+              totalCount > 1
+                ? `Uploading video ${i + 1}/${totalCount} · 0%`
+                : `Uploading video · 0% (0 / ${formatMb(file.size)})`,
+            percent: 0,
+          });
+          const relayed = await api.uploadRelayChunked({
             mediaId,
             conversationId: conversation.id,
-            dataUrl,
+            file,
             fileName: item.fileName,
+            mime: storedMime,
+            onProgress: (pct, uploaded, total) => {
+              setUploadProgress({
+                label:
+                  totalCount > 1
+                    ? `Uploading video ${i + 1}/${totalCount} · ${pct}%`
+                    : `Uploading video · ${pct}% (${formatMb(uploaded)} / ${formatMb(total)})`,
+                percent: pct,
+              });
+            },
           });
           const saved = await api.sendMessage(conversation.id, {
             clientMsgId,
@@ -1321,10 +2184,10 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       } else {
         playChatSound('send');
       }
-      closePendingMedia();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Media send failed');
     } finally {
+      setUploadProgress(null);
       setSending(false);
     }
   };
@@ -1361,8 +2224,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       return;
     }
 
-    if (file.size > 11.5 * 1024 * 1024) {
-      onNotify('File too large (max 11.5 MB).');
+    if (file.size > MAX_VIDEO_BYTES) {
+      onNotify('File too large (max 2 GB).');
       e.target.value = '';
       return;
     }
@@ -1427,12 +2290,16 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         return;
       }
 
-      const dataUrl = await fileToDataUrl(file);
-      const relayed = await api.uploadRelayMedia({
+      setUploadProgress({ label: `Uploading ${file.name} · 0%`, percent: 0 });
+      const relayed = await api.uploadRelayChunked({
         mediaId,
         conversationId: conversation.id,
-        dataUrl,
+        file,
         fileName: file.name,
+        mime: fallbackMime,
+        onProgress: (pct) => {
+          setUploadProgress({ label: `Uploading ${file.name} · ${pct}%`, percent: pct });
+        },
       });
       const saved = await api.sendMessage(conversation.id, {
         clientMsgId,
@@ -1450,6 +2317,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'File upload failed');
     } finally {
+      setUploadProgress(null);
       setSending(false);
       e.target.value = '';
     }
@@ -1523,7 +2391,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         return;
       }
 
-      const preferredMimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+      const preferredMimes = [
+        'audio/mp4;codecs=mp4a.40.2',
+        'audio/mp4',
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+      ];
       const chosenMime = preferredMimes.find(
         (m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m)
       );
@@ -1754,9 +2628,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   const sendPendingVoiceNote = async () => {
     if (!pendingVoice || sending) return;
     const draft = pendingVoice;
-    const ext = draft.mime.includes('mp4') ? 'm4a' : 'webm';
+    const baseMime = (draft.mime || 'audio/mp4').split(';')[0].trim().toLowerCase() || 'audio/mp4';
+    const ext = baseMime.includes('mp4') || baseMime.includes('m4a')
+      ? 'm4a'
+      : baseMime.includes('ogg') || baseMime.includes('opus')
+      ? 'ogg'
+      : 'webm';
     const file = new File([draft.blob], `voice-${Date.now()}.${ext}`, {
-      type: draft.mime || 'audio/webm',
+      type: baseMime,
     });
     const cleanTranscript = draft.transcript.trim();
     const finalTimings = buildWordTimings(cleanTranscript, draft.durationSec, draft.wordTimings);
@@ -2373,7 +3252,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         })}`
       : 'Offline';
 
-  const scopedThemeStyle = getChatThemeStyle(chatTheme);
+  const unlockedReactionEmojis = useMemo(() => {
+    const out: string[] = [];
+    for (const item of storeItems) {
+      if (item.category === 'animated_reaction' && item.accessible && Array.isArray(item.previewConfig?.emojis)) {
+        for (const em of item.previewConfig.emojis) {
+          if (typeof em === 'string' && !out.includes(em)) out.push(em);
+        }
+      }
+    }
+    return out;
+  }, [storeItems]);
+
+  const scopedThemeStyle = {
+    ...getChatThemeStyle(chatTheme),
+    ...(!customBg && storeWallpaper?.cssBackground ? { background: storeWallpaper.cssBackground } : {}),
+  };
 
   const openViewOnceMedia = async (msg: ChatMessage) => {
     if (!msg.mediaUrl) return;
@@ -2452,7 +3346,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       <BackgroundLayer config={customBg} />
       {/* Floating transparent fade header (no solid background or hard border) */}
       <FadeHeaderScrim height={92} className="z-20" />
-      <header className="absolute top-0 left-0 right-0 flex items-center gap-2.5 px-3 py-3 z-30">
+      <header className="absolute top-0 left-0 right-0 flex items-center gap-2.5 px-3 md:px-5 py-3 z-30">
         <button
           type="button"
           onClick={onBack}
@@ -2472,17 +3366,27 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             name={conversation.name}
             size="sm"
             isOnline={!isGroupLike && isOnline}
+            frameId={conversation.otherUser?.equippedFrameId}
+            badgeId={conversation.otherUser?.equippedBadgeId}
           />
           <div className="min-w-0">
-            <p className="text-[14.5px] font-semibold truncate leading-tight">
-              {conversation.name}
-            </p>
+            <div className="flex items-center gap-1 min-w-0">
+              <p className="text-[14.5px] font-semibold truncate leading-tight">
+                {conversation.name}
+              </p>
+              {(conversation.otherUser?.businessVerified ||
+                conversation.otherUser?.equippedBadgeId === 'badge-verified-creator') && (
+                <BadgeCheck className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+              )}
+            </div>
             <p
               className={`text-[11.5px] truncate ${
                 typingUsers.length > 0 ? 'text-[#25d366]' : 'text-zinc-400'
               }`}
             >
-              {statusSubtitle}
+              {typingUsers.length === 0 && conversation.otherUser?.businessName
+                ? `${conversation.otherUser.businessName} · ${statusSubtitle}`
+                : statusSubtitle}
             </p>
           </div>
         </button>
@@ -2547,6 +3451,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           ) : null}
           <button
             type="button"
+            onClick={() => void handleSummarizeChat()}
+            aria-label="Summarize chat"
+            title="Summarize recent messages"
+            className="w-9 h-9 rounded-full hover:bg-white/[0.08] flex items-center justify-center text-[#4ade80] transition-colors"
+          >
+            <Sparkles className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => setShowSearch((s) => !s)}
             aria-label="Search messages"
             className="w-9 h-9 rounded-full hover:bg-white/[0.08] flex items-center justify-center text-zinc-200 transition-colors"
@@ -2566,25 +3479,58 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
       {/* Floating search, pinned & scheduled banners right beneath transparent header */}
       {(showSearch || pinnedMessage || scheduledMsgs.length > 0) && (
-        <div className="absolute top-[60px] left-0 right-0 z-20 px-3 space-y-1.5 pointer-events-auto">
+        <div className="absolute top-[60px] left-0 right-0 z-20 px-3 md:px-6 max-w-4xl mx-auto w-full space-y-1.5 pointer-events-auto">
           {showSearch && (
-            <div className="liquid-glass flex items-center gap-2 px-3 py-2 rounded-2xl">
+            <div className="liquid-glass flex items-center gap-1.5 px-3 py-2 rounded-2xl">
               <Search className="w-4 h-4 text-zinc-300 shrink-0" />
               <input
                 type="text"
                 autoFocus
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search in conversation…"
-                className="flex-1 bg-transparent text-[13.5px] text-white placeholder:text-zinc-300/75 focus:outline-none"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && searchMatches.length > 0) {
+                    e.preventDefault();
+                    jumpToSearchMatch(searchMatchIdx + (e.shiftKey ? -1 : 1));
+                  }
+                }}
+                placeholder="Search messages, files, captions…"
+                className="flex-1 bg-transparent text-[13.5px] text-white placeholder:text-zinc-300/75 focus:outline-none min-w-0"
               />
+              {searchTerm.trim() && (
+                <span className="text-[11px] text-zinc-300 tabular-nums shrink-0 px-1">
+                  {searchMatches.length > 0
+                    ? `${searchMatchIdx + 1}/${searchMatches.length}`
+                    : '0/0'}
+                </span>
+              )}
+              {searchMatches.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Previous match"
+                    onClick={() => jumpToSearchMatch(searchMatchIdx - 1)}
+                    className="w-6.5 h-6.5 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-200 shrink-0"
+                  >
+                    <ChevronUp className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Next match"
+                    onClick={() => jumpToSearchMatch(searchMatchIdx + 1)}
+                    className="w-6.5 h-6.5 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-200 shrink-0"
+                  >
+                    <ChevronDown className="w-4 h-4" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => {
                   setSearchTerm('');
                   setShowSearch(false);
                 }}
-                className="text-zinc-300 hover:text-white"
+                className="text-zinc-300 hover:text-white shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2626,7 +3572,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {/* Messages area */}
       <div
         ref={scrollRef}
-        className={`relative z-10 flex-1 overflow-y-auto px-3 ${
+        className={`relative z-10 flex-1 overflow-y-auto px-3 md:px-6 lg:px-[max(1.5rem,calc((100%-56rem)/2))] ${
           showSearch && pinnedMessage
             ? 'pt-[156px]'
             : showSearch || pinnedMessage
@@ -2671,6 +3617,37 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           )}
         </div>
 
+        {peerBusiness && (
+          <div className="mx-auto max-w-[335px] rounded-2xl bg-[#142019]/90 border border-[#25d366]/25 px-3.5 py-2.5 text-left space-y-1 mb-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Briefcase className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+                <span className="text-[12px] font-semibold text-white truncate">
+                  {peerBusiness.businessName}
+                </span>
+                {peerBusiness.verificationStatus === 'verified' && (
+                  <BadgeCheck className="w-3.5 h-3.5 text-[#25d366] shrink-0" />
+                )}
+              </div>
+              {peerBusiness.category && (
+                <span className="text-[10px] text-emerald-300 font-medium shrink-0">
+                  {peerBusiness.category}
+                </span>
+              )}
+            </div>
+            {peerBusiness.greetingMessage && (
+              <p className="text-[11.5px] text-zinc-200 leading-snug">
+                {peerBusiness.greetingMessage}
+              </p>
+            )}
+            {peerBusiness.businessHours && (
+              <p className="text-[10.5px] text-zinc-400">
+                Hours: {peerBusiness.businessHours}
+              </p>
+            )}
+          </div>
+        )}
+
         {!searchTerm.trim() && (
           <div className="flex justify-center mb-1">
             {hasMoreMessages ? (
@@ -2702,11 +3679,148 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
         )}
 
-        {displayedMessages.map((msg, idx) => {
-          const prevMsg = idx > 0 ? displayedMessages[idx - 1] : null;
-          const showDateDivider =
-            !prevMsg || getDayKey(prevMsg.createdAt) !== getDayKey(msg.createdAt);
-          const dateLabel = showDateDivider ? formatChatDateDivider(msg.createdAt) : '';
+        {(() => {
+          const isStackableMedia = (m: ChatMessage) => {
+            if (!m || m.isDeletedEveryone) return false;
+            if ((m.type !== 'image' && m.type !== 'video') || !m.mediaUrl) return false;
+            const meta = (m.metadata || {}) as {
+              viewOnce?: boolean;
+              isSticker?: boolean;
+            };
+            if (meta.viewOnce || meta.isSticker) return false;
+            return true;
+          };
+
+          const stackGroups = new Map<number, ChatMessage[]>();
+          const stackSkipped = new Set<number>();
+
+          let si = 0;
+          while (si < displayedMessages.length) {
+            const first = displayedMessages[si];
+            if (!isStackableMedia(first)) {
+              si += 1;
+              continue;
+            }
+            const run: ChatMessage[] = [first];
+            let sj = si + 1;
+            while (sj < displayedMessages.length) {
+              const cand = displayedMessages[sj];
+              const prev = run[run.length - 1];
+              if (
+                isStackableMedia(cand) &&
+                cand.senderId === first.senderId &&
+                getDayKey(cand.createdAt) === getDayKey(first.createdAt) &&
+                Math.abs(
+                  new Date(cand.createdAt).getTime() - new Date(prev.createdAt).getTime()
+                ) < 60 * 60 * 1000
+              ) {
+                run.push(cand);
+                sj += 1;
+              } else {
+                break;
+              }
+            }
+            if (run.length >= 2) {
+              stackGroups.set(si, run);
+              for (let sk = si + 1; sk < sj; sk += 1) {
+                stackSkipped.add(sk);
+              }
+            }
+            si = sj;
+          }
+
+          return displayedMessages.map((msg, idx) => {
+            if (stackSkipped.has(idx)) return null;
+            const prevMsg = idx > 0 ? displayedMessages[idx - 1] : null;
+            const showDateDivider =
+              !prevMsg || getDayKey(prevMsg.createdAt) !== getDayKey(msg.createdAt);
+            const dateLabel = showDateDivider ? formatChatDateDivider(msg.createdAt) : '';
+            const stackedItems = stackGroups.get(idx);
+
+            if (stackedItems) {
+              const mineStack = msg.senderId === me.id;
+              const lastStackMsg = stackedItems[stackedItems.length - 1];
+              return (
+                <React.Fragment key={`stack-${msg.id}`}>
+                  {showDateDivider && dateLabel && (
+                    <div className="flex justify-center my-2">
+                      <span className="liquid-glass-subtle px-3 py-1 rounded-full text-[10.5px] font-medium text-zinc-200">
+                        {dateLabel}
+                      </span>
+                    </div>
+                  )}
+                  <div
+                    className={`flex flex-col ${mineStack ? 'items-end' : 'items-start'} mt-2 relative ${
+                      activeEmojiMsg === msg.id ? 'z-[60]' : ''
+                    }`}
+                  >
+                    {!mineStack && isGroupLike && (
+                      <span className="text-[11px] font-semibold text-amber-200/90 px-2 mb-0.5">
+                        {msg.senderName || conversation.name}
+                      </span>
+                    )}
+                    <MessageGestureWrapper
+                      mine={mineStack}
+                      disabled={msg.isDeletedEveryone}
+                      suppressTap={
+                        activeEmojiMsg !== null ||
+                        activeMsgMenu !== null ||
+                        showAttach ||
+                        showEmoji ||
+                        showStickers
+                      }
+                      onTapMenu={() => {
+                        setActiveEmojiMsg(null);
+                        setActivePhotoStackIds(stackedItems.map((it) => it.id));
+                      }}
+                      onLongPressEmoji={() => {
+                        setActiveMsgMenu(null);
+                        setActiveEmojiMsg((cur) => {
+                          if (cur !== msg.id) playChatSound('emojiPopup');
+                          return msg.id;
+                        });
+                      }}
+                      onSwipeReply={() => {
+                        playChatSound('swipeReply');
+                        setReplyTo(msg);
+                        setActiveMsgMenu(null);
+                        setActiveEmojiMsg(null);
+                      }}
+                    >
+                      <PhotoStackBubble
+                        items={stackedItems}
+                        mine={mineStack}
+                        meId={me.id}
+                        isReactionOpen={activeEmojiMsg === msg.id}
+                        onToggleReactionBar={() => {
+                          setActiveMsgMenu(null);
+                          setActiveEmojiMsg((cur) => {
+                            if (cur !== msg.id) playChatSound('emojiPopup');
+                            return cur === msg.id ? null : msg.id;
+                          });
+                        }}
+                        onCloseReactionBar={() => setActiveEmojiMsg(null)}
+                        onReact={(msgId, em) => void handleReact(msgId, em)}
+                        onReply={(target) => {
+                          playChatSound('swipeReply');
+                          setReplyTo(target);
+                          setActiveMsgMenu(null);
+                          setActiveEmojiMsg(null);
+                        }}
+                        onOpenStack={(items) => setActivePhotoStackIds(items.map((it) => it.id))}
+                      />
+                    </MessageGestureWrapper>
+                    <span className="text-[10.5px] text-zinc-400/90 px-2 -mt-0.5 tabular-nums">
+                      {new Date(lastStackMsg.createdAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}{' '}
+                      · {stackedItems.length} items
+                    </span>
+                  </div>
+                </React.Fragment>
+              );
+            }
 
           if (msg.type === 'system') {
             return (
@@ -2773,7 +3887,14 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 nextSameSender ? 'rounded-bl-[8px]' : 'rounded-bl-[6px]'
               } rounded-tr-[22px] rounded-br-[22px]`;
 
-          return (
+          const isFramelessMedia =
+            !msg.isDeletedEveryone &&
+            (msg.type === 'image' || msg.type === 'video') &&
+            Boolean(msg.mediaUrl) &&
+            !isSticker &&
+            !Boolean(msg.metadata?.['viewOnce']);
+
+                return (
             <React.Fragment key={msg.id}>
               {showDateDivider && dateLabel && (
                 <div className="flex justify-center my-2">
@@ -2783,9 +3904,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 </div>
               )}
               <div
+                data-msg-id={msg.id}
                 className={`flex flex-col ${mine ? 'items-end' : 'items-start'} ${
                   prevSameSender ? 'mt-0.5' : 'mt-2'
-                } relative ${
+                } relative rounded-2xl transition-colors duration-500 ${
+                  highlightedMsgId === msg.id ? 'bg-[#25d366]/15 ring-1 ring-[#25d366]/45' : ''
+                } ${
                   activeEmojiMsg === msg.id || activeMsgMenu === msg.id ? 'z-[60]' : ''
                 }`}
               >
@@ -2821,29 +3945,32 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   setActiveEmojiMsg(null);
                 }}
               >
-                {/* Floating hold emoji reaction popup (positioned absolutely so bubble never shifts) */}
+                {/* Floating hold emoji reaction popup (all reactions + quick Reply) */}
                 {activeEmojiMsg === msg.id && (
-                  <div
-                    data-chat-popup="true"
-                    onClick={(e) => e.stopPropagation()}
-                    className={`anim-pop-in liquid-glass-menu absolute z-50 flex items-center gap-1.5 px-2.5 py-1.5 rounded-full ${
+                  <ReactionPickerPopup
+                    activeEmojis={
+                      new Set(
+                        (msg.reactions || [])
+                          .filter((r) => r.userIds.includes(me.id))
+                          .map((r) => r.emoji)
+                      )
+                    }
+                    extraEmojis={unlockedReactionEmojis}
+                    positionClass={
                       idx === 0 ? 'top-full mt-2 origin-top' : 'bottom-full mb-2 origin-bottom'
-                    } ${mine ? 'right-0' : 'left-0'}`}
-                  >
-                    {QUICK_EMOJIS.slice(0, 7).map((em) => (
-                      <button
-                        key={em}
-                        type="button"
-                        onClick={() => {
-                          setActiveEmojiMsg(null);
-                          handleReact(msg.id, em);
-                        }}
-                        className="text-[20px] hover:scale-125 active:scale-95 transition-transform px-0.5"
-                      >
-                        {em}
-                      </button>
-                    ))}
-                  </div>
+                    }
+                    alignClass={mine ? 'right-0' : 'left-0'}
+                    onSelect={(em) => {
+                      setActiveEmojiMsg(null);
+                      handleReact(msg.id, em);
+                    }}
+                    onReply={() => {
+                      playChatSound('swipeReply');
+                      setActiveEmojiMsg(null);
+                      setActiveMsgMenu(null);
+                      setReplyTo(msg);
+                    }}
+                  />
                 )}
 
                 <div
@@ -2852,6 +3979,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   } group relative cursor-pointer transition-transform duration-150 active:scale-[0.985] ${
                     isSticker && !msg.isDeletedEveryone
                       ? 'bg-transparent p-0'
+                      : isFramelessMedia
+                      ? `${bubbleRadius} p-1.5 border border-white/[0.12] shadow-[0_14px_32px_rgba(0,0,0,0.45)] ${
+                          mine
+                            ? 'tz-bubble-out text-white'
+                            : 'tz-bubble-in text-zinc-100'
+                        }`
                       : `${bubbleRadius} px-3.5 py-2 ${
                           mine
                             ? 'tz-bubble-out text-white'
@@ -3016,11 +4149,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       );
                     })()
                   ) : msg.type === 'file' && msg.mediaUrl ? (
-                    <LocalFileAttachment
-                      mediaUrl={msg.mediaUrl}
-                      fileName={msg.mediaName || msg.body}
-                      onNotify={onNotify}
-                    />
+                    <>
+                      <LocalFileAttachment
+                        mediaUrl={msg.mediaUrl}
+                        fileName={msg.mediaName || msg.body}
+                        mediaMime={msg.mediaMime}
+                        metadata={msg.metadata}
+                        onOpenTextFile={(info) => void openTextFileViewer(info)}
+                        onNotify={onNotify}
+                      />
+                      {typeof msg.metadata?.['caption'] === 'string' &&
+                        msg.metadata['caption'].trim() && (
+                          <p className="text-[13.5px] leading-snug text-white whitespace-pre-wrap break-words mt-1.5 px-0.5">
+                            {msg.metadata['caption']}
+                          </p>
+                        )}
+                    </>
                   ) : msg.type === 'location' && loc?.lat != null && loc?.lng != null ? (
                     (() => {
                       const isLiveActive = Boolean(
@@ -3318,6 +4462,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     className={`flex items-center justify-end gap-1 mt-1 text-[10px] ${
                       isSticker && !msg.isDeletedEveryone
                         ? 'text-zinc-200 drop-shadow px-1'
+                        : isFramelessMedia
+                        ? 'text-zinc-300/80 px-2 pb-0.5'
                         : 'text-zinc-300/75'
                     }`}
                   >
@@ -3541,7 +4687,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             </div>
             </React.Fragment>
           );
-        })}
+        });
+        })()}
         {/* Animated typing indicator chat bubble */}
         {typingUsers.length > 0 && (
           <div className="flex flex-col items-start mt-2">
@@ -3562,7 +4709,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         <div ref={endRef} />
       </div>
 
-      <div className="pointer-events-auto absolute bottom-0 left-0 right-0 z-30">
+      <div className="pointer-events-auto absolute bottom-0 left-0 right-0 z-30 max-w-4xl mx-auto w-full md:px-3 md:pb-2">
+        {/* Live chunked upload progress indicator */}
+        {uploadProgress && (
+          <div className="liquid-glass mx-3 mb-1.5 px-3.5 py-2 rounded-2xl border border-[#25d366]/30 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11.5px] text-white">
+              <span className="truncate font-medium">{uploadProgress.label}</span>
+              <span className="tabular-nums text-[#6ef7a2] font-semibold shrink-0">
+                {uploadProgress.percent}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-white/[0.1] overflow-hidden">
+              <div
+                className="h-full bg-[#25d366] transition-all duration-150"
+                style={{ width: `${Math.max(4, uploadProgress.percent)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Reply / Edit indicator */}
         {(replyTo || editingMsg) && (
           <div className="anim-sheet-up liquid-glass mx-3 mb-1.5 flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl text-[12px]">
@@ -3610,6 +4775,43 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
         )}
 
+        {/* Business Quick Replies Drawer */}
+        {showQuickReplies && myBusiness && myBusiness.quickReplies.length > 0 && (
+          <div data-chat-popup="true" className="anim-sheet-up px-3 mb-2">
+            <div className="liquid-glass-menu rounded-2xl p-2.5 space-y-1.5 border border-sky-400/25">
+              <div className="flex items-center justify-between px-1">
+                <span className="text-[11px] font-semibold text-sky-300 flex items-center gap-1">
+                  <Zap className="w-3 h-3" /> Business Quick Replies
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickReplies(false)}
+                  className="text-zinc-400 hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="max-h-36 overflow-y-auto no-scrollbar space-y-1">
+                {myBusiness.quickReplies.map((qr) => (
+                  <button
+                    key={qr.shortcut}
+                    type="button"
+                    onClick={() => {
+                      setBodyText(qr.text);
+                      setShowQuickReplies(false);
+                      textareaRef.current?.focus();
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] transition-colors"
+                  >
+                    <p className="text-[11px] font-semibold text-[#4ade80]">/{qr.shortcut}</p>
+                    <p className="text-[12px] text-zinc-200 truncate">{qr.text}</p>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Sticker picker organized in sections + create '+' button */}
         {showStickers && (
           <div className="anim-sheet-up">
@@ -3622,6 +4824,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               onClose={() => setShowStickers(false)}
               refreshToken={stickerRefresh}
               preferredSection={preferredStickerSection}
+              storeItems={storeItems}
             />
           </div>
         )}
@@ -3728,6 +4931,71 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           </div>
         )}
 
+        {isDirectRequestPending && isRequestSender && !senderAlreadySentRequest && (
+          <div className="mx-3 mb-1.5 px-3.5 py-2 rounded-2xl bg-amber-500/12 border border-amber-500/25 text-[12px] text-amber-100">
+            {conversation.name} requires approval. Send one message request and wait for them to agree and accept.
+          </div>
+        )}
+
+        {pendingTextFile && !cannotPost && (
+          <div className="anim-sheet-up liquid-glass mx-3 mb-1.5 rounded-2xl border border-[#25d366]/35 px-3 py-2 flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() =>
+                setViewingTextFile({
+                  fileName: pendingTextFile.fileName,
+                  content: pendingTextFile.content,
+                  mediaUrl: '',
+                  sizeBytes: pendingTextFile.sizeBytes,
+                  lineCount: pendingTextFile.lineCount,
+                  loading: false,
+                  error: null,
+                })
+              }
+              className="flex items-center gap-2.5 flex-1 min-w-0 text-left"
+            >
+              <div className="w-8 h-8 rounded-lg bg-[#25d366]/15 flex items-center justify-center shrink-0">
+                <FileText className="w-4 h-4 text-[#25d366]" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-[12.5px] font-medium text-white truncate">
+                  {pendingTextFile.fileName}
+                </p>
+                <p className="text-[11px] text-zinc-300 truncate tabular-nums">
+                  Ready as text file · {pendingTextFile.lineCount}{' '}
+                  {pendingTextFile.lineCount === 1 ? 'line' : 'lines'} ·{' '}
+                  {formatFileBytes(pendingTextFile.sizeBytes)} · Tap to preview
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingTextFile(null)}
+              aria-label="Remove pasted text file"
+              className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-300 hover:text-white shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Instant Smart Quick Reply chips */}
+        {smartQuickReplies.length > 0 && (
+          <div className="flex items-center gap-1.5 px-3 pb-1.5 overflow-x-auto no-scrollbar">
+            <Sparkles className="w-3.5 h-3.5 text-[#25d366] shrink-0 opacity-85" />
+            {smartQuickReplies.map((reply) => (
+              <button
+                key={reply}
+                type="button"
+                onClick={() => void handleSendText(undefined, reply)}
+                className="shrink-0 h-7.5 px-3 rounded-full bg-white/[0.08] hover:bg-[#25d366]/20 border border-white/[0.12] hover:border-[#25d366]/45 text-[12px] font-medium text-zinc-100 hover:text-[#4ade80] backdrop-blur-md transition-colors active:scale-95"
+              >
+                {reply}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* Transparent frosted input bar */}
         <form
           onSubmit={handleSendText}
@@ -3757,7 +5025,67 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
             onChange={handleFilePick}
           />
 
-          {cannotPost ? (
+          {isDirectRequestPending && isRequestRecipient ? (
+            <div className="liquid-glass flex-1 rounded-3xl px-4 py-3 flex flex-col gap-2.5 border border-white/[0.08]">
+              <div className="text-center">
+                <p className="text-[13.5px] font-semibold text-white">
+                  {conversation.name} wants to message you
+                </p>
+                <p className="text-[12px] text-zinc-300 mt-0.5">
+                  Agree and accept to start chatting, or decline this request.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={respondingRequest}
+                  onClick={() => void handleRespondRequest('decline')}
+                  className="flex-1 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[13px] font-medium text-zinc-200 transition-colors disabled:opacity-60"
+                >
+                  Decline
+                </button>
+                <button
+                  type="button"
+                  disabled={respondingRequest}
+                  onClick={() => void handleRespondRequest('accept')}
+                  className="flex-1 h-10 rounded-full bg-[#25d366] hover:bg-[#1fc15c] text-[13px] font-semibold text-[#07130a] transition-colors disabled:opacity-60"
+                >
+                  {respondingRequest ? 'Accepting…' : 'Agree & Accept'}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={respondingRequest}
+                onClick={() => void handleReportAndBlockRequest()}
+                className="w-full h-8 rounded-full text-[12px] font-medium text-red-400 hover:text-red-300 hover:bg-red-500/10 flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>Report & Block</span>
+              </button>
+            </div>
+          ) : isDirectRequestDeclined && isRequestRecipient ? (
+            <div className="liquid-glass flex-1 rounded-3xl px-4 py-3 flex items-center justify-between gap-3 border border-white/[0.08]">
+              <p className="text-[12.5px] text-zinc-300">
+                You declined this message request.
+              </p>
+              <button
+                type="button"
+                disabled={respondingRequest}
+                onClick={() => void handleRespondRequest('accept')}
+                className="h-9 px-4 rounded-full bg-[#25d366] text-[#07130a] text-[12.5px] font-semibold shrink-0 disabled:opacity-60"
+              >
+                Agree & Accept
+              </button>
+            </div>
+          ) : isDirectRequestDeclined && isRequestSender ? (
+            <p className="liquid-glass flex-1 text-center text-[12.5px] text-zinc-300 py-2.5 px-4 rounded-full">
+              This user declined your message request.
+            </p>
+          ) : senderAlreadySentRequest ? (
+            <p className="liquid-glass flex-1 text-center text-[12.5px] text-amber-100 py-2.5 px-4 rounded-full">
+              Message request sent · Waiting for {conversation.name} to agree and accept.
+            </p>
+          ) : cannotPost ? (
             <p className="liquid-glass flex-1 text-center text-[12.5px] text-zinc-200 py-2.5 rounded-full">
               Only admins can post announcements here.
             </p>
@@ -3885,10 +5213,28 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     >
                       <Smile className="w-4.5 h-4.5" />
                     </button>
+                    {myBusiness && myBusiness.quickReplies.length > 0 && (
+                      <button
+                        type="button"
+                        data-chat-popup="true"
+                        onClick={() => {
+                          setShowQuickReplies((s) => !s);
+                          setShowAttach(false);
+                          setShowEmoji(false);
+                          setShowStickers(false);
+                        }}
+                        aria-label="Business quick replies"
+                        title="Business quick replies"
+                        className="text-sky-400 hover:text-sky-300 mr-2 mb-0.5 shrink-0"
+                      >
+                        <Zap className="w-4 h-4" />
+                      </button>
+                    )}
                     <textarea
                       ref={textareaRef}
                       rows={1}
                       value={text}
+                      onPaste={handleComposerPaste}
                       onChange={(e) => {
                         setBodyText(e.target.value);
                         emitTyping(e.target.value);
@@ -3900,24 +5246,24 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
-                          if (text.trim() && !sending) {
+                          if ((text.trim() || pendingTextFile) && !sending) {
                             const fakeEvt = { preventDefault: () => {} } as React.FormEvent;
                             handleSendText(fakeEvt);
                           }
                         }
                       }}
-                      placeholder="Message"
+                      placeholder={pendingTextFile ? 'Add optional note…' : 'Message'}
                       className="flex-1 bg-transparent text-[14px] text-white placeholder:text-zinc-300/80 focus:outline-none min-w-0 resize-none max-h-[130px] leading-relaxed py-0.5"
                     />
                   </div>
                 </>
               )}
 
-              {text.trim() && !recording ? (
+              {(text.trim() || pendingTextFile) && !recording ? (
                 <button
                   type="submit"
                   disabled={sending}
-                  aria-label="Send message"
+                  aria-label={pendingTextFile ? 'Send text file' : 'Send message'}
                   className="w-11 h-11 rounded-full liquid-glass-green text-[#07130a] flex items-center justify-center shrink-0 disabled:opacity-60"
                 >
                   {sending ? (
@@ -4175,40 +5521,224 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
       {/* Conversation Info Drawer */}
       {showInfo && (
         <div className="anim-screen-enter absolute inset-0 z-40 bg-[#0c0d0c] flex flex-col overflow-hidden">
-          <FadeHeaderScrim height={84} className="z-10" />
-          <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 flex items-center gap-3 px-4 py-3.5">
+          <div className="pointer-events-auto absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 py-4">
             <button
               type="button"
               onClick={() => setShowInfo(false)}
-              className="w-9 h-9 rounded-full liquid-glass-btn flex items-center justify-center"
+              aria-label="Back"
+              className="w-10 h-10 rounded-full bg-white/[0.1] backdrop-blur-md border border-white/[0.14] hover:bg-white/[0.16] flex items-center justify-center text-white transition-colors"
             >
               <ArrowLeft className="w-4.5 h-4.5" />
             </button>
-            <h2 className="text-[17px] font-semibold drop-shadow-[0_2px_8px_rgba(0,0,0,0.45)]">
-              {isGroupLike ? 'Group info' : 'Contact info'}
-            </h2>
+            <button
+              type="button"
+              onClick={() => {
+                infoMoreRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }}
+              aria-label="More options"
+              className="w-10 h-10 rounded-full bg-white/[0.1] backdrop-blur-md border border-white/[0.14] hover:bg-white/[0.16] flex items-center justify-center text-white transition-colors"
+            >
+              <MoreVertical className="w-4.5 h-4.5" />
+            </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto px-4 pt-20 pb-8 space-y-5 no-scrollbar">
-            <div className="flex flex-col items-center text-center">
-              <Avatar
-                src={conversation.avatarUrl || undefined}
-                name={conversation.name}
-                size="lg"
-                className="w-24 h-24"
-              />
-              <h3 className="mt-3 text-[19px] font-semibold">{conversation.name}</h3>
-              <p className="text-[12.5px] text-zinc-400 mt-0.5">
-                {conversation.description ||
-                  conversation.otherUser?.bio ||
-                  statusSubtitle}
+          <div className="flex-1 overflow-y-auto pb-10 no-scrollbar">
+            {/* Warm Ambient Profile Hero Header */}
+            <div className="relative pt-14 pb-6 px-4 flex flex-col items-center text-center bg-[radial-gradient(ellipse_at_top,rgba(196,138,94,0.34),rgba(55,41,34,0.28)_44%,#0c0d0c_80%)]">
+              <div className="relative">
+                <Avatar
+                  src={conversation.avatarUrl || undefined}
+                  name={conversation.name}
+                  size="lg"
+                  className="w-[104px] h-[104px] ring-2 ring-white/[0.16] shadow-[0_18px_40px_rgba(0,0,0,0.45)]"
+                />
+                <span
+                  className={`absolute bottom-1 right-1 w-4 h-4 rounded-full border-2 border-[#0c0d0c] ${
+                    isOnline ? 'bg-amber-400' : 'bg-[#25d366]'
+                  }`}
+                />
+              </div>
+              <h3 className="mt-4 text-[21px] font-semibold tracking-tight text-white">
+                {conversation.name}
+              </h3>
+              <p className="text-[13px] text-zinc-400 mt-0.5 max-w-[260px] truncate">
+                {conversation.otherUser?.username
+                  ? `@${conversation.otherUser.username}`
+                  : conversation.description ||
+                    conversation.otherUser?.bio ||
+                    statusSubtitle}
               </p>
-              {chatStartedIso && (
-                <p className="text-[11px] text-zinc-500 mt-1">
-                  Started {formatStartedDate(chatStartedIso)}
-                </p>
-              )}
+
+              {/* 3-Column Frosted Stat Cards */}
+              <div className="w-full max-w-xl grid grid-cols-3 gap-2.5 mt-6">
+                <div className="rounded-[20px] bg-white/[0.06] backdrop-blur-md border border-white/[0.08] px-3.5 py-3 text-left">
+                  <p className="text-[11px] font-medium text-zinc-400">Messages</p>
+                  <p className="text-[18px] font-semibold text-white mt-0.5 tabular-nums">
+                    {messages.length.toLocaleString()}
+                  </p>
+                </div>
+                <div className="rounded-[20px] bg-white/[0.06] backdrop-blur-md border border-white/[0.08] px-3.5 py-3 text-left">
+                  <p className="text-[11px] font-medium text-zinc-400">Media</p>
+                  <p className="text-[18px] font-semibold text-white mt-0.5 tabular-nums">
+                    {sharedMediaItems.length.toLocaleString()}
+                  </p>
+                </div>
+                <div className="rounded-[20px] bg-white/[0.06] backdrop-blur-md border border-white/[0.08] px-3.5 py-3 text-left">
+                  <p className="text-[11px] font-medium text-zinc-400">
+                    {isGroupLike ? 'Members' : 'Audio, Files & Links'}
+                  </p>
+                  <p className="text-[18px] font-semibold text-white mt-0.5 tabular-nums">
+                    {isGroupLike
+                      ? (members.length || conversation.memberCount || 0).toLocaleString()
+                      : (sharedVoiceItems.length + sharedFileItems.length + sharedLinkItems.length).toLocaleString()}
+                  </p>
+                </div>
+              </div>
             </div>
+
+            <div className="px-4 max-w-2xl mx-auto w-full space-y-4">
+              {/* Media and photos 4-tile strip preview card */}
+              <div className="rounded-[24px] bg-white/[0.04] border border-white/[0.07] p-3.5 space-y-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoGalleryTab('media');
+                    infoGalleryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
+                  className="w-full flex items-center justify-between text-left px-0.5"
+                >
+                  <span className="text-[14px] font-semibold text-white">Shared media, links & docs</span>
+                  <span className="inline-flex items-center gap-1 text-[12px] text-[#25d366] font-medium">
+                    View all
+                    <ChevronRight className="w-4 h-4 text-zinc-400" />
+                  </span>
+                </button>
+                {sharedMediaItems.length === 0 ? (
+                  <p className="text-[12px] text-zinc-500 py-3 text-center">
+                    No photos or videos shared yet.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {sharedMediaItems.slice(0, 4).map((m, i) => {
+                      const remaining = sharedMediaItems.length - 4;
+                      const showMoreBadge = i === 3 && remaining > 0;
+                      return (
+                        <div
+                          key={m.id}
+                          onClick={
+                            showMoreBadge
+                              ? () => {
+                                  setInfoGalleryTab('media');
+                                  infoGalleryRef.current?.scrollIntoView({
+                                    behavior: 'smooth',
+                                    block: 'start',
+                                  });
+                                }
+                              : undefined
+                          }
+                          className="relative aspect-square rounded-[12px] overflow-hidden bg-black/40 cursor-pointer"
+                        >
+                          <LocalMedia
+                            mediaUrl={m.mediaUrl!}
+                            mediaType={m.type === 'video' ? 'video' : 'image'}
+                            fileName={m.mediaName || m.body}
+                            mime={m.mediaMime}
+                            onOpenViewer={showMoreBadge ? undefined : onOpenMedia}
+                            bare
+                          />
+                          {showMoreBadge && (
+                            <div className="absolute inset-0 bg-black/52 backdrop-blur-[2px] flex items-center justify-center text-white text-[15px] font-semibold">
+                              +{remaining}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Grouped Action List Card (Notification, Media visibility, Bookmarked, Lock Chat toggle) */}
+              <div className="rounded-[24px] bg-white/[0.04] border border-white/[0.07] divide-y divide-white/[0.06] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.updateChatSettings(conversation.id, {
+                      isMuted: !conversation.isMuted,
+                    });
+                    await onRefresh();
+                    onNotify(conversation.isMuted ? 'Notifications unmuted' : 'Notifications muted');
+                  }}
+                  className="w-full flex items-center justify-between px-4 py-3.5 hover:bg-white/[0.04] transition-colors"
+                >
+                  <div className="flex items-center gap-3">
+                    {conversation.isMuted ? (
+                      <BellOff className="w-4.5 h-4.5 text-zinc-300" />
+                    ) : (
+                      <Bell className="w-4.5 h-4.5 text-zinc-200" />
+                    )}
+                    <span className="text-[14px] font-medium text-white">Notification</span>
+                  </div>
+                  <div className="flex items-center gap-2 text-[12px] text-zinc-400">
+                    <span>{conversation.isMuted ? 'Muted' : 'On'}</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoGalleryTab('files');
+                    infoGalleryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
+                  className="w-full flex items-center justify-between px-4 py-3.5 hover:bg-white/[0.04] transition-colors"
+                >
+                  <div className="flex items-center gap-3">
+                    <ImageIcon className="w-4.5 h-4.5 text-zinc-200" />
+                    <span className="text-[14px] font-medium text-white">Media visibility</span>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-400" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInfoGalleryTab('starred');
+                    infoGalleryRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
+                  className="w-full flex items-center justify-between px-4 py-3.5 hover:bg-white/[0.04] transition-colors"
+                >
+                  <div className="flex items-center gap-3">
+                    <Bookmark className="w-4.5 h-4.5 text-zinc-200" />
+                    <span className="text-[14px] font-medium text-white">Bookmarked</span>
+                  </div>
+                  <div className="flex items-center gap-2 text-[12px] text-zinc-400">
+                    {starredChatMessages.length > 0 && <span>{starredChatMessages.length}</span>}
+                    <ChevronRight className="w-4 h-4" />
+                  </div>
+                </button>
+                {onToggleLock && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleLock()}
+                    className="w-full flex items-center justify-between px-4 py-3.5 hover:bg-white/[0.04] transition-colors"
+                  >
+                    <div className="flex items-center gap-3">
+                      <Lock className="w-4.5 h-4.5 text-zinc-200" />
+                      <span className="text-[14px] font-medium text-white">Lock Chat</span>
+                    </div>
+                    <span
+                      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                        isLocked ? 'bg-[#25d366]' : 'bg-white/[0.16]'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow transition-transform ${
+                          isLocked ? 'translate-x-5.5' : 'translate-x-1'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                )}
+              </div>
 
             {isGroupLike && onStartGroupCall && (
               <div className="space-y-2">
@@ -4257,44 +5787,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </div>
             )}
 
-            {/* Quick actions: Mute | Lock | Clear chat | Report */}
-            <div className={`grid gap-2 ${onToggleLock ? 'grid-cols-4' : 'grid-cols-3'}`}>
-              <button
-                type="button"
-                onClick={async () => {
-                  await api.updateChatSettings(conversation.id, {
-                    isMuted: !conversation.isMuted,
-                  });
-                  await onRefresh();
-                  onNotify(conversation.isMuted ? 'Unmuted' : 'Muted');
-                }}
-                className="rounded-2xl bg-[#181918] border border-white/[0.06] py-3 flex flex-col items-center justify-center gap-1 text-[11.5px] min-h-[44px]"
-              >
-                {conversation.isMuted ? (
-                  <Bell className="w-4.5 h-4.5 text-[#25d366]" />
-                ) : (
-                  <BellOff className="w-4.5 h-4.5 text-zinc-300" />
-                )}
-                <span>{conversation.isMuted ? 'Unmute' : 'Mute'}</span>
-              </button>
-              {onToggleLock && (
-                <button
-                  type="button"
-                  onClick={() => onToggleLock()}
-                  className={`rounded-2xl border py-3 flex flex-col items-center justify-center gap-1 text-[11.5px] min-h-[44px] transition-colors ${
-                    isLocked
-                      ? 'bg-[#25d366]/15 border-[#25d366]/45 text-[#4ade80]'
-                      : 'bg-[#181918] border-white/[0.06] text-zinc-200 hover:bg-white/[0.06]'
-                  }`}
-                >
-                  {isLocked ? (
-                    <Unlock className="w-4.5 h-4.5 text-[#4ade80]" />
-                  ) : (
-                    <Lock className="w-4.5 h-4.5 text-zinc-300" />
-                  )}
-                  <span>{isLocked ? 'Unlock' : 'Lock'}</span>
-                </button>
-              )}
+            {/* Quick actions: Clear chat | Report */}
+            <div ref={infoMoreRef} className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmClearChat((v) => !v)}
@@ -4467,17 +5961,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </form>
             </div>
 
-            {/* Shared Media, Files, Links & Starred */}
-            <div className="rounded-2xl bg-[#181918] border border-white/[0.06] p-3.5 space-y-3">
+            {/* Shared Media, Voice, Files, Links & Starred Gallery */}
+            <div ref={infoGalleryRef} className="rounded-2xl bg-[#181918] border border-white/[0.06] p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[12px] font-semibold text-zinc-300">
-                  Shared media & starred
+                <p className="text-[12.5px] font-semibold text-zinc-200">
+                  Shared media, links & docs
                 </p>
+                <span className="text-[11px] text-zinc-500 tabular-nums">
+                  {sharedMediaItems.length + sharedVoiceItems.length + sharedFileItems.length + sharedLinkItems.length} total
+                </span>
               </div>
-              <div className="grid grid-cols-4 gap-1 bg-black/25 p-1 rounded-xl">
+              <div className="flex items-center gap-1 bg-black/25 p-1 rounded-xl overflow-x-auto no-scrollbar">
                 {(
                   [
                     ['media', `Media (${sharedMediaItems.length})`],
+                    ['voice', `Voice (${sharedVoiceItems.length})`],
                     ['files', `Files (${sharedFileItems.length})`],
                     ['links', `Links (${sharedLinkItems.length})`],
                     ['starred', `Starred (${starredChatMessages.length})`],
@@ -4487,7 +5985,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     key={tab}
                     type="button"
                     onClick={() => setInfoGalleryTab(tab)}
-                    className={`py-1.5 rounded-lg text-[11px] font-medium transition-colors truncate px-1 ${
+                    className={`shrink-0 py-1.5 px-2.5 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap ${
                       infoGalleryTab === tab
                         ? 'bg-[#25d366] text-[#09120b]'
                         : 'text-zinc-400 hover:text-white'
@@ -4504,8 +6002,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     No photos or videos shared yet.
                   </p>
                 ) : (
-                  <div className="grid grid-cols-3 gap-1.5 max-h-56 overflow-y-auto no-scrollbar">
-                    {sharedMediaItems.slice(0, 24).map((m) => (
+                  <div className="grid grid-cols-3 gap-1.5 max-h-72 overflow-y-auto no-scrollbar">
+                    {sharedMediaItems.map((m) => (
                       <div key={m.id} className="aspect-square rounded-xl overflow-hidden bg-black/40">
                         <LocalMedia
                           mediaUrl={m.mediaUrl!}
@@ -4513,9 +6011,58 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                           fileName={m.mediaName || m.body}
                           mime={m.mediaMime}
                           onOpenViewer={onOpenMedia}
+                          bare
                         />
                       </div>
                     ))}
+                  </div>
+                )
+              )}
+
+              {infoGalleryTab === 'voice' && (
+                sharedVoiceItems.length === 0 ? (
+                  <p className="text-[12px] text-zinc-500 text-center py-3">
+                    No voice notes shared yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto no-scrollbar">
+                    {sharedVoiceItems.map((m) => {
+                      const vMeta = (m.metadata || {}) as {
+                        durationSec?: number;
+                        waveform?: number[];
+                        transcript?: string;
+                        wordTimings?: VoiceWordTiming[];
+                      };
+                      const mine = m.senderId === me.id;
+                      return (
+                        <div key={m.id} className="rounded-xl bg-black/25 p-2 space-y-1.5">
+                          <div className="flex items-center justify-between text-[10.5px] text-zinc-400 px-1">
+                            <span className="font-medium text-zinc-200 truncate">
+                              {mine ? 'You' : m.senderName}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => jumpToMsgFromInfo(m.id)}
+                              className="text-[#25d366] hover:underline shrink-0"
+                            >
+                              Show in chat
+                            </button>
+                          </div>
+                          <VoiceMessagePlayer
+                            src={m.mediaUrl!}
+                            durationSec={vMeta.durationSec}
+                            waveform={vMeta.waveform}
+                            transcript={vMeta.transcript}
+                            wordTimings={vMeta.wordTimings}
+                            mine={mine}
+                            trackId={`gallery-${m.id}`}
+                            conversationId={conversation.id}
+                            senderName={mine ? 'You' : m.senderName || conversation.name}
+                            chatName={conversation.name}
+                          />
+                        </div>
+                      );
+                    })}
                   </div>
                 )
               )}
@@ -4526,12 +6073,15 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     No documents shared yet.
                   </p>
                 ) : (
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto no-scrollbar">
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto no-scrollbar">
                     {sharedFileItems.map((m) => (
                       <LocalFileAttachment
                         key={m.id}
                         mediaUrl={m.mediaUrl!}
                         fileName={m.mediaName || m.body}
+                        mediaMime={m.mediaMime}
+                        metadata={m.metadata}
+                        onOpenTextFile={(info) => void openTextFileViewer(info)}
                         onNotify={onNotify}
                       />
                     ))}
@@ -4545,29 +6095,41 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     No links shared yet.
                   </p>
                 ) : (
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto no-scrollbar">
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto no-scrollbar">
                     {sharedLinkItems.map((lk, idx) => (
-                      <a
+                      <div
                         key={`${lk.msgId}-${idx}`}
-                        href={lk.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => {
-                          if (Capacitor.isNativePlatform()) {
-                            e.preventDefault();
-                            void openAnyLink(lk.url).then((ok) => {
-                              if (!ok) onNotify?.('Could not open link');
-                            });
-                          }
-                        }}
-                        className="flex items-center justify-between gap-2 p-2 rounded-xl bg-black/25 hover:bg-black/40 text-[12px] text-[#25d366] no-underline"
+                        className="rounded-xl bg-black/25 hover:bg-black/40 p-2.5 flex items-center justify-between gap-2 transition-colors"
                       >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <Link2 className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate">{lk.url}</span>
-                        </span>
-                        <ExternalLink className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                      </a>
+                        <a
+                          href={lk.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => {
+                            if (Capacitor.isNativePlatform()) {
+                              e.preventDefault();
+                              void openAnyLink(lk.url).then((ok) => {
+                                if (!ok) onNotify?.('Could not open link');
+                              });
+                            }
+                          }}
+                          className="min-w-0 flex-1 no-underline space-y-0.5"
+                        >
+                          <div className="flex items-center gap-1.5 text-[12px] font-medium text-[#25d366]">
+                            <Link2 className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">{lk.host}</span>
+                            <ExternalLink className="w-3 h-3 text-zinc-400 shrink-0" />
+                          </div>
+                          <p className="text-[11px] text-zinc-400 truncate">{lk.url}</p>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => jumpToMsgFromInfo(lk.msgId)}
+                          className="shrink-0 text-[10.5px] font-medium text-zinc-300 hover:text-white px-2 py-1 rounded-lg bg-white/[0.06]"
+                        >
+                          View
+                        </button>
+                      </div>
                     ))}
                   </div>
                 )
@@ -4579,11 +6141,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     No starred messages in this chat.
                   </p>
                 ) : (
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto no-scrollbar">
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto no-scrollbar">
                     {starredChatMessages.map((m) => (
-                      <div
+                      <button
                         key={m.id}
-                        className="p-2.5 rounded-xl bg-black/25 space-y-0.5 text-[12px]"
+                        type="button"
+                        onClick={() => jumpToMsgFromInfo(m.id)}
+                        className="w-full text-left p-2.5 rounded-xl bg-black/25 hover:bg-black/40 space-y-0.5 text-[12px] transition-colors"
                       >
                         <div className="flex items-center justify-between text-zinc-400 text-[10.5px]">
                           <span className="text-[#25d366] font-medium">{m.senderName}</span>
@@ -4592,7 +6156,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                         <p className="text-zinc-100 line-clamp-2">
                           {m.type === 'text' ? getDisplayBody(m) : m.mediaName || `[${m.type}]`}
                         </p>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )
@@ -4992,6 +6556,94 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               </div>
             )}
 
+            {/* Pro Group Management & Insights */}
+            {isGroupLike && (
+              <div className="rounded-2xl bg-[#181918] border border-white/[0.06] p-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Crown className="w-4 h-4 text-amber-400" />
+                    <p className="text-[12.5px] font-semibold text-white">Pro Group Tools & Insights</p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-[10px] font-semibold text-amber-300">
+                    PRO
+                  </span>
+                </div>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await api.updateConversation(conversation.id, {
+                          announcementOnly: !conversation.announcementOnly,
+                        });
+                        await onRefresh();
+                        onNotify(
+                          conversation.announcementOnly
+                            ? 'All members can send messages'
+                            : 'Enabled announcement-only mode (admins only)'
+                        );
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : 'Could not update group setting');
+                      }
+                    }}
+                    className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-left transition-colors"
+                  >
+                    <div>
+                      <p className="text-[12.5px] font-medium text-white">Admins-only posting</p>
+                      <p className="text-[11px] text-zinc-400">
+                        Restrict group chat to admins & owner broadcasts
+                      </p>
+                    </div>
+                    <span
+                      className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                        conversation.announcementOnly
+                          ? 'bg-[#25d366]/20 text-[#4ade80]'
+                          : 'bg-zinc-700 text-zinc-300'
+                      }`}
+                    >
+                      {conversation.announcementOnly ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                )}
+
+                {me.subscriptionTier === 'pro' ? (
+                  groupInsightsLoading ? (
+                    <div className="flex items-center justify-center py-3 text-zinc-400">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    </div>
+                  ) : groupInsights ? (
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="rounded-xl bg-white/[0.04] border border-white/[0.06] p-2.5">
+                        <p className="text-[10px] text-zinc-400">Messages (7d)</p>
+                        <p className="text-[15px] font-bold text-white tabular-nums mt-0.5">
+                          {groupInsights.weeklyMessages}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-white/[0.04] border border-white/[0.06] p-2.5">
+                        <p className="text-[10px] text-zinc-400">Total messages</p>
+                        <p className="text-[15px] font-bold text-[#4ade80] tabular-nums mt-0.5">
+                          {groupInsights.totalMessages}
+                        </p>
+                      </div>
+                      <div className="rounded-xl bg-white/[0.04] border border-white/[0.06] p-2.5">
+                        <p className="text-[10px] text-zinc-400">Top contributor</p>
+                        <p className="text-[12.5px] font-bold text-amber-300 truncate mt-1">
+                          {groupInsights.topContributors[0]?.displayName || '—'}
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-[11.5px] text-zinc-500">Group analytics load when online.</p>
+                  )
+                ) : (
+                  <p className="text-[11.5px] text-zinc-400">
+                    Upgrade to VibeChat Pro (₦1,000/mo) in Settings to view 7-day member engagement and media analytics.
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Danger actions */}
             <div className="space-y-2 pb-6">
               {!isGroupLike && conversation.otherUser && (
@@ -5011,6 +6663,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 <Trash2 className="w-4 h-4" />
                 {isGroupLike ? 'Leave group' : 'Delete conversation'}
               </button>
+            </div>
             </div>
           </div>
         </div>
@@ -5361,6 +7014,23 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         </div>
       )}
 
+      {/* Fanned Photo Stack Gallery Modal */}
+      {activePhotoStack && activePhotoStack.length > 0 && (
+        <PhotoStackModal
+          items={activePhotoStack}
+          meId={me.id}
+          onClose={() => setActivePhotoStackIds(null)}
+          onOpenViewer={onOpenMedia}
+          onReact={(msgId, em) => void handleReact(msgId, em)}
+          onReply={(target) => {
+            playChatSound('swipeReply');
+            setReplyTo(target);
+            setActiveMsgMenu(null);
+            setActiveEmojiMsg(null);
+          }}
+        />
+      )}
+
       {/* Pre-Send Media Preview & Editor (Crop, Highlight, Text, Caption, View-once) */}
       {pendingMedia && pendingMedia.length > 0 && (
         <MediaPreviewModal
@@ -5370,6 +7040,221 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           onSend={handleSendPreparedMedia}
           onAddMoreFiles={buildPendingMediaItems}
         />
+      )}
+      {/* Text File Viewer Modal (Download + X close) */}
+      {viewingTextFile && (
+        <div
+          className="anim-backdrop-fade fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setViewingTextFile(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={viewingTextFile.fileName}
+            onClick={(e) => e.stopPropagation()}
+            className="anim-modal-pop w-full max-w-lg max-h-[82dvh] rounded-[24px] bg-[#141514] border border-white/[0.1] shadow-[0_24px_70px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-3 px-4 py-3.5 border-b border-white/[0.08]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#25d366]/15 flex items-center justify-center shrink-0">
+                  <FileText className="w-4.5 h-4.5 text-[#25d366]" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-[14.5px] font-semibold text-white truncate">
+                    {viewingTextFile.fileName}
+                  </h3>
+                  <p className="text-[11.5px] text-zinc-400 tabular-nums">
+                    Text file
+                    {viewingTextFile.lineCount
+                      ? ` · ${viewingTextFile.lineCount} ${viewingTextFile.lineCount === 1 ? 'line' : 'lines'}`
+                      : ''}
+                    {viewingTextFile.sizeBytes
+                      ? ` · ${formatFileBytes(viewingTextFile.sizeBytes)}`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={Boolean(viewingTextFile.loading || viewingTextFile.error)}
+                  onClick={() => void handleCopyTextFile()}
+                  aria-label="Copy text file content"
+                  className="h-9 px-3 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-zinc-100 text-[12.5px] font-medium flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap transition-colors"
+                >
+                  {textFileCopied ? (
+                    <Check className="w-3.5 h-3.5 text-[#25d366]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">{textFileCopied ? 'Copied' : 'Copy'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(viewingTextFile.loading || viewingTextFile.error)}
+                  onClick={() =>
+                    triggerTextBlobDownload(viewingTextFile.content, viewingTextFile.fileName)
+                  }
+                  className="h-9 px-3.5 rounded-full bg-[#25d366] hover:bg-[#1fc15c] text-[#07130a] text-[12.5px] font-semibold flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewingTextFile(null)}
+                  aria-label="Close text file viewer"
+                  className="w-9 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-zinc-200 hover:text-white flex items-center justify-center transition-colors shrink-0"
+                >
+                  <X className="w-4.5 h-4.5" />
+                </button>
+              </div>
+            </div>
+
+            {!viewingTextFile.loading && !viewingTextFile.error && (
+              <div className="flex items-center gap-2 px-4 py-2.5 border-b border-white/[0.06] bg-[#181918]">
+                <Search className="w-4 h-4 text-zinc-400 shrink-0" />
+                <input
+                  type="text"
+                  value={textFileSearch}
+                  onChange={(e) => setTextFileSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && textFileMatches.length > 0) {
+                      e.preventDefault();
+                      setTextFileMatchIdx((cur) =>
+                        e.shiftKey
+                          ? (cur - 1 + textFileMatches.length) % textFileMatches.length
+                          : (cur + 1) % textFileMatches.length
+                      );
+                    }
+                  }}
+                  placeholder="Search inside file…"
+                  aria-label="Search inside text file"
+                  className="flex-1 bg-transparent text-[13px] text-white placeholder:text-zinc-500 focus:outline-none min-w-0"
+                />
+                {textFileSearch.trim() && (
+                  <span className="text-[11.5px] text-zinc-400 tabular-nums shrink-0">
+                    {textFileMatches.length === 0
+                      ? '0 matches'
+                      : `${Math.min(textFileMatchIdx, textFileMatches.length - 1) + 1} / ${textFileMatches.length}`}
+                  </span>
+                )}
+                {textFileMatches.length > 1 && (
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      aria-label="Previous match"
+                      onClick={() =>
+                        setTextFileMatchIdx(
+                          (cur) => (cur - 1 + textFileMatches.length) % textFileMatches.length
+                        )
+                      }
+                      className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-300 hover:text-white"
+                    >
+                      <ChevronUp className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Next match"
+                      onClick={() =>
+                        setTextFileMatchIdx((cur) => (cur + 1) % textFileMatches.length)
+                      }
+                      className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-300 hover:text-white"
+                    >
+                      <ChevronDown className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+                {textFileSearch && (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => setTextFileSearch('')}
+                    className="w-7 h-7 rounded-full hover:bg-white/[0.1] flex items-center justify-center text-zinc-400 hover:text-white shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto p-4 bg-[#0d0e0d]">
+              {viewingTextFile.loading ? (
+                <div className="flex items-center justify-center py-12 gap-2 text-zinc-400 text-[13px]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#25d366]" />
+                  <span>Loading text file…</span>
+                </div>
+              ) : viewingTextFile.error ? (
+                <p className="text-[13px] text-zinc-400 text-center py-10">
+                  {viewingTextFile.error}
+                </p>
+              ) : (
+                <pre className="whitespace-pre-wrap break-words font-mono text-[13px] leading-relaxed text-zinc-100 select-text">
+                  {renderHighlightedTextFile(viewingTextFile.content)}
+                </pre>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showSummaryModal && (
+        <div className="anim-backdrop-fade fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm">
+          <div className="anim-modal-pop w-full max-w-sm rounded-[26px] bg-[#181918] border border-white/[0.1] p-5 space-y-3 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[#4ade80]" />
+                <h3 className="text-[15.5px] font-semibold text-white">Chat catch-up</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close summary"
+                onClick={() => setShowSummaryModal(false)}
+                className="w-8 h-8 rounded-full hover:bg-white/[0.08] flex items-center justify-center text-zinc-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-2xl bg-[#101210] border border-white/[0.06] p-3.5 max-h-72 overflow-y-auto">
+              {summaryLoading ? (
+                <div className="flex items-center justify-center gap-2 py-6 text-[13px] text-zinc-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#25d366]" />
+                  <span>Summarizing recent messages…</span>
+                </div>
+              ) : summaryError ? (
+                <p className="text-[13px] text-red-300">{summaryError}</p>
+              ) : (
+                <p className="text-[13px] leading-relaxed text-zinc-100 whitespace-pre-wrap">
+                  {summaryText}
+                </p>
+              )}
+            </div>
+
+            <div className="flex gap-2">
+              {summaryText && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(summaryText).catch(() => {});
+                    onNotify('Summary copied');
+                  }}
+                  className="flex-1 h-9 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[13px] font-medium text-white"
+                >
+                  Copy
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSummaryModal(false)}
+                className="flex-1 h-9 rounded-full bg-[#25d366] text-[#09120b] text-[13px] font-semibold"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

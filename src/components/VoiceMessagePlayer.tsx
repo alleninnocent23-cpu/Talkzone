@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Mic, Pause, Play } from 'lucide-react';
+import { Loader2, Mic, Pause, Play, Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
 import {
   extractLocalMediaId,
@@ -114,44 +114,68 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
     if (src.startsWith('blob:') || src.startsWith('data:')) return src;
     return resolveApiUrl(src);
   });
+  const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>(() =>
+    isLocal ? 'loading' : 'ready'
+  );
+  const [playError, setPlayError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
 
   useEffect(() => {
     if (!isLocal) {
       setResolvedSrc(
         src.startsWith('blob:') || src.startsWith('data:') ? src : resolveApiUrl(src)
       );
+      setLoadState('ready');
+      setPlayError(null);
       return;
     }
     let alive = true;
     const mediaId = extractLocalMediaId(src);
+    setLoadState('loading');
+    setPlayError(null);
     const load = async () => {
       const cached = await getDeviceMediaUrl(mediaId);
       if (!alive) return;
       if (cached) {
         setResolvedSrc(cached);
+        setLoadState('ready');
         return;
       }
       try {
         const fetched = await api.fetchRelayMedia(mediaId);
         if (!alive) return;
+        const cleanMime = (fetched.mime || 'audio/mp4').split(';')[0].trim() || 'audio/mp4';
+        const typedBlob =
+          fetched.blob.type === cleanMime
+            ? fetched.blob
+            : new Blob([fetched.blob], { type: cleanMime });
         await saveDeviceMedia(
           mediaId,
-          fetched.blob,
-          fetched.mime || 'audio/webm',
-          fetched.fileName || 'voice-note.webm'
+          typedBlob,
+          cleanMime,
+          fetched.fileName || (cleanMime.includes('mp4') ? 'voice-note.m4a' : 'voice-note.webm')
         );
-        api.ackRelayMedia(mediaId).catch(() => {});
+        // Do NOT ack-delete audio relays so other devices of the same account can also play them.
         const savedUrl = await getDeviceMediaUrl(mediaId);
-        if (alive && savedUrl) setResolvedSrc(savedUrl);
+        if (alive && savedUrl) {
+          setResolvedSrc(savedUrl);
+          setLoadState('ready');
+        } else if (alive) {
+          setLoadState('error');
+          setPlayError('Audio unavailable');
+        }
       } catch {
-        // leave empty if unavailable
+        if (alive) {
+          setLoadState('error');
+          setPlayError('Voice note expired or unavailable');
+        }
       }
     };
     load();
     return () => {
       alive = false;
     };
-  }, [src, isLocal]);
+  }, [src, isLocal, retryToken]);
 
   const bars = useMemo(() => normalizeWaveform(waveform, BAR_COUNT), [waveform]);
 
@@ -159,12 +183,28 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
   const [localTime, setLocalTime] = useState(0);
   const [actualDuration, setActualDuration] = useState(durationSec > 0 ? durationSec : 0);
   const [liveEnergy, setLiveEnergy] = useState(0);
+  const [summaryText, setSummaryText] = useState<string | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+
+  const handleSummarizeVoice = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const clean = transcript.trim();
+    if (clean.length < 50 || summaryLoading) return;
+    setSummaryLoading(true);
+    setSummaryError(null);
+    try {
+      const res = await api.summarizeText({ mode: 'voice', text: clean });
+      setSummaryText(res);
+    } catch (err) {
+      setSummaryError(err instanceof Error ? err.message : 'Could not summarize');
+    } finally {
+      setSummaryLoading(false);
+    }
+  };
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const rafRef = useRef<number | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const freqBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
 
   const isGlobalActive = useGlobal && globalAudio.track?.id === trackId;
   const playing = isGlobalActive ? globalAudio.playing : useGlobal ? false : localPlaying;
@@ -191,13 +231,6 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
     setLiveEnergy(0);
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      try {
-        audioCtxRef.current?.close();
-      } catch {
-        // ignore
-      }
-      audioCtxRef.current = null;
-      analyserRef.current = null;
     };
   }, [resolvedSrc, useGlobal]);
 
@@ -228,18 +261,9 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
         const el = audioRef.current;
         if (el) {
           setLocalTime(el.currentTime);
-          if (Number.isFinite(el.duration) && el.duration > 0) {
+          if (Number.isFinite(el.duration) && el.duration > 0 && el.duration < 36000) {
             setActualDuration(el.duration);
           }
-        }
-        if (analyserRef.current && freqBufRef.current) {
-          analyserRef.current.getByteFrequencyData(freqBufRef.current);
-          let sum = 0;
-          const buf = freqBufRef.current;
-          for (let i = 0; i < buf.length; i++) sum += buf[i];
-          const avg = sum / Math.max(1, buf.length * 255);
-          setLiveEnergy(Math.min(1, avg * 2.4));
-        } else if (el) {
           const idx = Math.min(
             bars.length - 1,
             Math.max(
@@ -263,39 +287,17 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
     };
   }, [playing, bars, actualDuration, displayDuration, useGlobal, globalAudio.currentTime]);
 
-  const attachAnalyser = () => {
-    const el = audioRef.current;
-    if (!el || analyserRef.current) return;
-    const canAnalyse =
-      resolvedSrc.startsWith('blob:') ||
-      resolvedSrc.startsWith('data:') ||
-      resolvedSrc.startsWith(window.location.origin);
-    if (!canAnalyse) return;
-
-    try {
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctx) return;
-      const ctx = new Ctx();
-      const source = ctx.createMediaElementSource(el);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 64;
-      source.connect(analyser);
-      analyser.connect(ctx.destination);
-      audioCtxRef.current = ctx;
-      analyserRef.current = analyser;
-      freqBufRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
-    } catch {
-      // Fallback to bar-energy animation
-    }
-  };
-
   const togglePlay = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!resolvedSrc) return;
+    if (!resolvedSrc) {
+      if (loadState === 'error') {
+        setRetryToken((t) => t + 1);
+      }
+      return;
+    }
+    setPlayError(null);
     if (useGlobal && trackId) {
-      await globalAudio.playTrack({
+      const ok = await globalAudio.playTrack({
         id: trackId,
         src: resolvedSrc,
         conversationId,
@@ -303,6 +305,9 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
         subtitle: chatName,
         durationSec: actualDuration || durationSec,
       });
+      if (!ok) {
+        setPlayError('Unable to play audio on this device');
+      }
       return;
     }
     const el = audioRef.current;
@@ -312,16 +317,13 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
       setLocalPlaying(false);
       return;
     }
-    attachAnalyser();
-    if (audioCtxRef.current?.state === 'suspended') {
-      audioCtxRef.current.resume().catch(() => {});
-    }
     el.playbackRate = globalAudio.speed;
     try {
       await el.play();
       setLocalPlaying(true);
     } catch {
       setLocalPlaying(false);
+      setPlayError('Unable to play audio on this device');
     }
   };
 
@@ -390,8 +392,9 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
       {!useGlobal && (
         <audio
           ref={audioRef}
-          src={resolvedSrc}
-          preload="metadata"
+          src={resolvedSrc || undefined}
+          preload="auto"
+          playsInline
           onLoadedMetadata={(e) => {
             const d = e.currentTarget.duration;
             if (Number.isFinite(d) && d > 0 && d < 36000) {
@@ -405,6 +408,10 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
             setLiveEnergy(0);
           }}
           onPause={() => setLocalPlaying(false)}
+          onError={() => {
+            setLocalPlaying(false);
+            if (resolvedSrc) setPlayError('Unable to play audio on this device');
+          }}
         />
       )}
 
@@ -517,6 +524,25 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
         </div>
       </div>
 
+      {playError && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (isLocal && !resolvedSrc) {
+              setRetryToken((t) => t + 1);
+            } else {
+              void togglePlay(e);
+            }
+          }}
+          className={`text-[10.5px] text-left underline underline-offset-2 ${
+            mine ? 'text-white/85' : 'text-red-300'
+          }`}
+        >
+          {playError} · Retry
+        </button>
+      )}
+
       {/* Speech-synced animated transcript / spoken text */}
       {syncedWords.length > 0 && (
         <div
@@ -548,6 +574,35 @@ export const VoiceMessagePlayer: React.FC<VoiceMessagePlayerProps> = ({
               );
             })}
           </div>
+          {!compact && transcript.trim().length >= 50 && (
+            <div className="mt-1.5 pt-1.5 border-t border-white/[0.08]">
+              {summaryText ? (
+                <p className={`text-[11px] leading-snug ${mine ? 'text-[#dcfce7]' : 'text-zinc-200'}`}>
+                  <span className="font-semibold text-[#4ade80]">Summary: </span>
+                  {summaryText}
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  disabled={summaryLoading}
+                  onClick={handleSummarizeVoice}
+                  className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                    mine ? 'text-[#bbf7d0] hover:text-white' : 'text-[#4ade80] hover:text-[#86efac]'
+                  } disabled:opacity-60`}
+                >
+                  {summaryLoading ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  <span>{summaryLoading ? 'Summarizing…' : 'Summarize voice note'}</span>
+                </button>
+              )}
+              {summaryError && (
+                <p className="text-[10.5px] text-red-300 mt-0.5">{summaryError}</p>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

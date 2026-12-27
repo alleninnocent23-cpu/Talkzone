@@ -952,7 +952,7 @@ export const StatusViewerModal: React.FC<StatusViewerModalProps> = ({
                   aria-label={`React ${emoji}`}
                   className={`w-10 h-10 rounded-full text-[19px] flex items-center justify-center transition-all backdrop-blur-md border ${
                     status.myReaction === emoji
-                      ? 'bg-white border-white scale-110 shadow-[0_0_22px_rgba(37,211,102,0.45)]'
+                      ? 'bg-[#25d366]/22 border-[#25d366]/70 scale-110 shadow-[0_0_22px_rgba(37,211,102,0.35)]'
                       : 'bg-black/40 border-white/[0.16] hover:bg-white/[0.16] active:scale-90'
                   }`}
                 >

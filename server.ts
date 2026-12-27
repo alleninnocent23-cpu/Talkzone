@@ -7,32 +7,82 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
-import { and, asc, desc, eq, ilike, inArray, lte, ne, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, ilike, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
 import { GoogleGenAI } from '@google/genai';
 import * as dotenv from 'dotenv';
 import * as webPush from 'web-push';
 
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  approvePairingSession,
+  createPairingSession,
+  inspectPendingPairing,
+  isLinkedDeviceToken,
+  pollPairingSession,
+  revokeLinkedDeviceToken,
+  revokeLinkedTokensForUser,
+  verifyLinkedDeviceToken,
+} from './src/lib/linkedDeviceAuth.ts';
 import { db } from './src/db/index.ts';
 import {
+  adCampaigns,
   appConfig,
+  auditLogs,
   blockedUsers,
+  businessProfiles,
   callLogs,
   conversationMembers,
   conversations,
   messageDeletions,
   messageReactions,
   messages,
+  paymentTransactions,
   pushSubscriptions,
   reports,
   scheduledMessages,
   starredMessages,
   statuses,
   statusViews,
+  storeItems,
+  subscriptions,
+  userEntitlements,
   userSessions,
   users,
 } from './src/db/schema.ts';
+import {
+  BUSINESS_PLANS,
+  SUBSCRIPTION_PLANS,
+  isTierAtLeast,
+  type PaymentChannel,
+  type PaymentProvider,
+  type PaymentPurpose,
+  type SubscriptionTier,
+} from './src/lib/monetizationCatalog.ts';
+import {
+  canUserAccessStoreItem,
+  fulfillVerifiedTransaction,
+  getClientIp,
+  getProviderConfigStatus,
+  getRecentTransactionsForUser,
+  getSubscriptionSummaryForUser,
+  getUserOwnedItemIds,
+  initializeFlutterwavePayment,
+  initializePaystackPayment,
+  isSafeExternalUrl,
+  recordFailedTransaction,
+  refundFlutterwaveTransaction,
+  refundPaystackTransaction,
+  resolveAuthoritativeOrder,
+  revokeRefundedTransaction,
+  seedDefaultStoreItems,
+  syncUserMonetizationState,
+  verifyFlutterwavePayment,
+  verifyFlutterwaveWebhookHash,
+  verifyPaystackPayment,
+  verifyPaystackSignature,
+  writeAuditLog,
+} from './src/lib/monetization.ts';
 import {
   generateInviteCode,
   getConversationMemberIds,
@@ -61,6 +111,10 @@ const UPLOAD_DIR = path.resolve(process.cwd(), 'uploads');
 if (!fs.existsSync(UPLOAD_DIR)) {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 }
+const CLOUD_PROFILES_DIR = path.resolve(UPLOAD_DIR, 'profiles');
+if (!fs.existsSync(CLOUD_PROFILES_DIR)) {
+  fs.mkdirSync(CLOUD_PROFILES_DIR, { recursive: true });
+}
 
 // Shared Gemini client (server-only, API key injected from env)
 const geminiClient = new GoogleGenAI({
@@ -70,7 +124,14 @@ const geminiClient = new GoogleGenAI({
 
 const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '24mb' }));
+app.use(
+  express.json({
+    limit: '24mb',
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  })
+);
 
 // CORS support so downloaded Capacitor Android APK (https://localhost) and web origins can call /api/*
 app.use((req, res, next) => {
@@ -85,7 +146,7 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-File-Name'
+    'Content-Type, Authorization, X-File-Name, X-Link-Secret'
   );
   res.setHeader('Access-Control-Expose-Headers', 'X-File-Name, Content-Type');
   if (req.method === 'OPTIONS') {
@@ -123,7 +184,12 @@ const isSafeMediaUrl = (url: string | null | undefined): boolean => {
   if (/^local:[a-zA-Z0-9_-]{8,80}$/.test(url)) {
     return true;
   }
-  if (url.startsWith('/uploads/') || url.startsWith('/assets/') || url.startsWith('/src/assets/')) {
+  if (
+    url.startsWith('/uploads/') ||
+    url.startsWith('/assets/') ||
+    url.startsWith('/src/assets/') ||
+    /^\/api\/media\/profiles\/[a-f0-9-]+\.[a-z0-9]+$/i.test(url)
+  ) {
     return true;
   }
   if (url.startsWith('data:image/') || url.startsWith('data:audio/') || url.startsWith('data:video/')) {
@@ -165,6 +231,86 @@ app.get('/uploads/:filename', (req, res) => {
   res.setHeader('Cache-Control', 'public, max-age=86400');
   res.sendFile(resolved);
 });
+
+// Safe public serving for permanent cloud profile photos & videos (with Range streaming)
+const PROFILE_MEDIA_FILENAME_RE = /^[a-f0-9-]+\.[a-z0-9]+$/i;
+
+app.get('/api/media/profiles/:filename', (req, res) => {
+  const filename = path.basename(req.params.filename || '');
+  if (!filename || !PROFILE_MEDIA_FILENAME_RE.test(filename)) {
+    res.status(400).json({ error: 'Invalid filename' });
+    return;
+  }
+  const resolved = path.resolve(CLOUD_PROFILES_DIR, filename);
+  if (!resolved.startsWith(CLOUD_PROFILES_DIR + path.sep) || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'Profile media not found' });
+    return;
+  }
+  const ext = path.extname(filename).replace(/^\./, '').toLowerCase();
+  const mime = EXT_TO_MIME[ext];
+  if (mime) {
+    res.setHeader('Content-Type', mime);
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.sendFile(resolved);
+});
+
+async function deleteOldProfileMediaIfUnused(
+  oldUrl: string | null | undefined,
+  excludeUserId: number
+): Promise<void> {
+  if (!oldUrl) return;
+  const trimmed = oldUrl.trim();
+  const profileMatch = trimmed.match(/^\/api\/media\/profiles\/([a-f0-9-]+\.[a-z0-9]+)$/i);
+  const uploadMatch = trimmed.match(/^\/uploads\/([a-f0-9-]+\.[a-z0-9]+)$/i);
+  if (!profileMatch && !uploadMatch) return;
+
+  const isProfileDir = Boolean(profileMatch);
+  const filename = path.basename((profileMatch?.[1] || uploadMatch?.[1]) as string);
+  if (!filename || !PROFILE_MEDIA_FILENAME_RE.test(filename)) return;
+
+  const baseDir = isProfileDir ? CLOUD_PROFILES_DIR : UPLOAD_DIR;
+  const resolved = path.resolve(baseDir, filename);
+  if (!resolved.startsWith(baseDir + path.sep) || !fs.existsSync(resolved)) return;
+
+  try {
+    const [otherUser] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.avatarUrl, trimmed), ne(users.id, excludeUserId)))
+      .limit(1);
+    if (otherUser) return;
+
+    const [convRef] = await db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(eq(conversations.avatarUrl, trimmed))
+      .limit(1);
+    if (convRef) return;
+
+    const [msgRef] = await db
+      .select({ id: messages.id })
+      .from(messages)
+      .where(eq(messages.mediaUrl, trimmed))
+      .limit(1);
+    if (msgRef) return;
+
+    if (!isProfileDir) {
+      const activeStatuses = await db
+        .select({ mediaUrl: statuses.mediaUrl, content: statuses.content })
+        .from(statuses);
+      for (const s of activeStatuses) {
+        if (extractUploadFilenamesFromStatus(s).includes(filename)) return;
+      }
+    }
+
+    fs.unlinkSync(resolved);
+  } catch (err) {
+    console.error('deleteOldProfileMediaIfUnused error:', err);
+  }
+}
 
 // Active multi-device WebSocket registry
 const userSockets = new Map<number, Set<WebSocket>>();
@@ -327,6 +473,63 @@ function verifyPushReplyToken(token: string, secret: string): PushReplyClaims | 
   }
 }
 
+function resolvePushAvatarUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\.(mp4|webm|mov|m4v|3gp|mkv|ogg|ogv)(\?|#|$)/i.test(trimmed)) {
+    return null;
+  }
+  if (
+    trimmed.startsWith('/api/media/profiles/') ||
+    trimmed.startsWith('/uploads/') ||
+    trimmed.startsWith('/assets/')
+  ) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    // ignore unsafe url
+  }
+  return null;
+}
+
+function generatePushQuickReplies(
+  body: string,
+  type: string,
+  isE2ee: boolean
+): string[] {
+  const msgType = (type || 'text').toLowerCase();
+  if (msgType === 'image') return ['Nice photo!', 'Looks great!', 'Love this!'];
+  if (msgType === 'video') return ['Great video!', 'Thanks for sharing!'];
+  if (msgType === 'audio') return ['Listening now', 'Got it, thanks!'];
+  if (msgType === 'file') return ['Got the file!', 'Checking now'];
+  if (msgType === 'location') return ['On my way!', 'See you soon!'];
+  if (isE2ee) return ['Got it', 'Okay!'];
+
+  const lower = (body || '').trim().toLowerCase();
+  if (!lower) return ['Got it', 'Okay!'];
+  if (/\b(how are you|how're you|how r u|what's up|wassup)\b/.test(lower)) {
+    return ["I'm good, you?", 'Doing great!'];
+  }
+  if (/^(hi|hey|hello|yo|good morning|gm)\b/.test(lower)) {
+    return ['Hey!', "Hi! What's up?"];
+  }
+  if (/\b(thank you|thanks|thx|ty)\b/.test(lower)) {
+    return ["You're welcome!", 'Anytime!'];
+  }
+  if (/\b(where are you|omw|ready\?|eta)\b/.test(lower)) {
+    return ['On my way!', 'Almost there!'];
+  }
+  if (lower.includes('?')) {
+    return ['Yes!', 'Let me check'];
+  }
+  return ['Got it', 'Sounds good!'];
+}
+
 async function sendBackgroundPushToUsers(
   userIds: number[],
   payload: {
@@ -334,8 +537,10 @@ async function sendBackgroundPushToUsers(
     body: string;
     conversationId?: number;
     senderName?: string;
+    senderAvatar?: string | null;
     conversationName?: string;
     isGroup?: boolean;
+    quickReplies?: string[];
     tag?: string;
   }
 ) {
@@ -356,8 +561,12 @@ async function sendBackgroundPushToUsers(
       body: payload.body,
       conversationId: payload.conversationId ?? null,
       senderName: payload.senderName ?? null,
+      senderAvatar: resolvePushAvatarUrl(payload.senderAvatar),
       conversationName: payload.conversationName ?? null,
       isGroup: Boolean(payload.isGroup),
+      quickReplies: Array.isArray(payload.quickReplies)
+        ? payload.quickReplies.filter((x) => typeof x === 'string' && x.trim()).slice(0, 3)
+        : [],
       tag: payload.tag || (payload.conversationId ? `vibechat-conv-${payload.conversationId}` : 'vibechat-alert'),
     };
     const replyExpiry = Date.now() + 7 * 24 * 60 * 60 * 1000;
@@ -691,8 +900,10 @@ app.post('/api/push/reply', rateLimit(30), async (req, res) => {
         body: inserted.body.slice(0, 180),
         conversationId: claims.convId,
         senderName: me.displayName,
+        senderAvatar: me.avatarUrl,
         conversationName: convTitle,
         isGroup: conv.type !== 'direct',
+        quickReplies: generatePushQuickReplies(inserted.body, 'text', false),
       });
     }
 
@@ -845,8 +1056,14 @@ app.get('/api/auth/mobile-session/:sessionId', rateLimit(120), (req, res) => {
 app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
   try {
     const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
     await recordSession(me.id, req.headers['user-agent'] || 'Web Browser');
-    res.json({ user: serializeSelf(me) });
+    res.json({
+      user: serializeSelf(synced?.user ?? me, {
+        businessVerified: synced?.businessVerified ?? false,
+        businessName: synced?.businessName ?? null,
+      }),
+    });
   } catch (err) {
     console.error('GET /api/me error:', err);
     res.status(500).json({ error: 'Failed to load profile' });
@@ -867,6 +1084,7 @@ const updateProfileSchema = z.object({
   privacyLastSeen: z.enum(['everyone', 'contacts', 'nobody']).optional(),
   privacyPhoto: z.enum(['everyone', 'contacts', 'nobody']).optional(),
   privacyAbout: z.enum(['everyone', 'contacts', 'nobody']).optional(),
+  requireMessageApproval: z.boolean().optional(),
   readReceipts: z.boolean().optional(),
   theme: z.enum(['dark', 'light']).optional(),
   publicKeyJwk: z.string().max(2048).nullable().optional(),
@@ -884,6 +1102,7 @@ app.patch('/api/me', requireAuth, rateLimit(60), async (req: AuthRequest, res) =
   }
   try {
     const me = await resolveDbUser(req);
+    const prevAvatarUrl = me.avatarUrl;
     const updates: Partial<typeof users.$inferInsert> = {
       updatedAt: new Date(),
     };
@@ -895,11 +1114,21 @@ app.patch('/api/me', requireAuth, rateLimit(60), async (req: AuthRequest, res) =
     if (parsed.data.privacyLastSeen !== undefined) updates.privacyLastSeen = parsed.data.privacyLastSeen;
     if (parsed.data.privacyPhoto !== undefined) updates.privacyPhoto = parsed.data.privacyPhoto;
     if (parsed.data.privacyAbout !== undefined) updates.privacyAbout = parsed.data.privacyAbout;
+    if (parsed.data.requireMessageApproval !== undefined) {
+      updates.requireMessageApproval = parsed.data.requireMessageApproval;
+    }
     if (parsed.data.readReceipts !== undefined) updates.readReceipts = parsed.data.readReceipts;
     if (parsed.data.theme !== undefined) updates.theme = parsed.data.theme;
     if (parsed.data.publicKeyJwk !== undefined) updates.publicKeyJwk = parsed.data.publicKeyJwk;
 
     const [updated] = await db.update(users).set(updates).where(eq(users.id, me.id)).returning();
+    if (
+      parsed.data.avatarUrl !== undefined &&
+      prevAvatarUrl &&
+      parsed.data.avatarUrl !== prevAvatarUrl
+    ) {
+      await deleteOldProfileMediaIfUnused(prevAvatarUrl, me.id);
+    }
     res.json({ user: serializeSelf(updated) });
   } catch (err: unknown) {
     const code = (err as { code?: string; cause?: { code?: string } })?.code ||
@@ -954,26 +1183,100 @@ app.post('/api/me/pin/verify', requireAuth, rateLimit(20), async (req: AuthReque
   }
 });
 
+function summarizeUserAgent(uaRaw: string | undefined): string {
+  const ua = (uaRaw || '').toLowerCase();
+  const browser = ua.includes('edg/')
+    ? 'Edge'
+    : ua.includes('chrome/') && !ua.includes('edg/')
+    ? 'Chrome'
+    : ua.includes('firefox/')
+    ? 'Firefox'
+    : ua.includes('safari/') && !ua.includes('chrome/')
+    ? 'Safari'
+    : 'Browser';
+  const os = ua.includes('android')
+    ? 'Android'
+    : ua.includes('iphone') || ua.includes('ipad')
+    ? 'iPhone/iPad'
+    : ua.includes('windows')
+    ? 'Windows'
+    : ua.includes('mac os')
+    ? 'Mac'
+    : ua.includes('linux')
+    ? 'Linux'
+    : 'Device';
+  return `${browser} on ${os}`;
+}
+
 app.get('/api/me/sessions', requireAuth, async (req: AuthRequest, res) => {
   try {
     const me = await resolveDbUser(req);
+    const deviceLabel = summarizeUserAgent(
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
+    );
+    const existing = await db
+      .select()
+      .from(userSessions)
+      .where(eq(userSessions.userId, me.id))
+      .orderBy(desc(userSessions.lastActiveAt))
+      .limit(20);
+
+    let isNewDeviceAlert = false;
+    const match = existing.find((s) => s.deviceLabel === deviceLabel);
+    const now = new Date();
+    if (match) {
+      await db
+        .update(userSessions)
+        .set({ lastActiveAt: now })
+        .where(eq(userSessions.id, match.id));
+    } else {
+      isNewDeviceAlert = existing.length > 0;
+      await db.insert(userSessions).values({
+        userId: me.id,
+        deviceLabel,
+        lastActiveAt: now,
+        createdAt: now,
+      });
+    }
+
     const rows = await db
       .select()
       .from(userSessions)
       .where(eq(userSessions.userId, me.id))
       .orderBy(desc(userSessions.lastActiveAt))
       .limit(20);
+
     res.json({
+      currentDeviceLabel: deviceLabel,
+      isNewDeviceAlert,
       sessions: rows.map((s) => ({
         id: s.id,
         deviceLabel: s.deviceLabel,
         lastActiveAt: s.lastActiveAt.toISOString(),
         createdAt: s.createdAt.toISOString(),
+        isCurrent: s.deviceLabel === deviceLabel,
       })),
     });
   } catch (err) {
     console.error('GET /api/me/sessions error:', err);
     res.status(500).json({ error: 'Failed to load sessions' });
+  }
+});
+
+app.delete('/api/me/sessions', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const deviceLabel = summarizeUserAgent(
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
+    );
+    await db
+      .delete(userSessions)
+      .where(and(eq(userSessions.userId, me.id), ne(userSessions.deviceLabel, deviceLabel)));
+    await revokeLinkedTokensForUser(me.id, { keepDeviceLabel: deviceLabel });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('DELETE /api/me/sessions (all others) error:', err);
+    res.status(500).json({ error: 'Failed to remove other sessions' });
   }
 });
 
@@ -985,9 +1288,17 @@ app.delete('/api/me/sessions/:id', requireAuth, async (req: AuthRequest, res) =>
   }
   try {
     const me = await resolveDbUser(req);
+    const [existingSession] = await db
+      .select({ id: userSessions.id, deviceLabel: userSessions.deviceLabel })
+      .from(userSessions)
+      .where(and(eq(userSessions.id, sessionId), eq(userSessions.userId, me.id)))
+      .limit(1);
     await db
       .delete(userSessions)
       .where(and(eq(userSessions.id, sessionId), eq(userSessions.userId, me.id)));
+    if (existingSession?.deviceLabel) {
+      await revokeLinkedTokensForUser(me.id, { onlyDeviceLabel: existingSession.deviceLabel });
+    }
     res.json({ ok: true });
   } catch (err) {
     console.error('DELETE /api/me/sessions error:', err);
@@ -995,13 +1306,231 @@ app.delete('/api/me/sessions/:id', requireAuth, async (req: AuthRequest, res) =>
   }
 });
 
+// QR account linking (Desktop QR code <-> Phone scanner)
+app.post('/api/auth/link/start', rateLimit(20), (req, res) => {
+  try {
+    const bodyLabel =
+      typeof req.body?.deviceLabel === 'string' ? req.body.deviceLabel.trim().slice(0, 100) : '';
+    const uaLabel = summarizeUserAgent(
+      typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
+    );
+    const session = createPairingSession(bodyLabel || uaLabel || 'VibeChat Desktop');
+    res.status(201).json(session);
+  } catch (err) {
+    console.error('POST /api/auth/link/start error:', err);
+    res.status(500).json({ error: 'Failed to start device link session' });
+  }
+});
+
+app.get('/api/auth/link/status', rateLimit(120), (req, res) => {
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+  const pollSecret =
+    typeof req.headers['x-link-secret'] === 'string' ? req.headers['x-link-secret'].trim() : '';
+  if (!sessionId || !pollSecret) {
+    res.status(400).json({ error: 'Missing sessionId or X-Link-Secret' });
+    return;
+  }
+  const result = pollPairingSession(sessionId, pollSecret);
+  res.json(result);
+});
+
+app.post('/api/auth/link/inspect', requireAuth, rateLimit(30), (req: AuthRequest, res) => {
+  const qrPayload = typeof req.body?.qrPayload === 'string' ? req.body.qrPayload.trim() : '';
+  const pairingCode = typeof req.body?.pairingCode === 'string' ? req.body.pairingCode.trim() : '';
+  if (!qrPayload && !pairingCode) {
+    res.status(400).json({ error: 'Provide a QR code or 6-digit pairing code' });
+    return;
+  }
+  const info = inspectPendingPairing({
+    qrPayload: qrPayload || undefined,
+    pairingCode: pairingCode || undefined,
+  });
+  if (!info) {
+    res.status(404).json({ error: 'This link code is invalid or expired' });
+    return;
+  }
+  res.json(info);
+});
+
+app.post('/api/auth/link/approve', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
+  try {
+    const qrPayload = typeof req.body?.qrPayload === 'string' ? req.body.qrPayload.trim() : '';
+    const pairingCode = typeof req.body?.pairingCode === 'string' ? req.body.pairingCode.trim() : '';
+    if (!qrPayload && !pairingCode) {
+      res.status(400).json({ error: 'Provide a QR code or 6-digit pairing code' });
+      return;
+    }
+    const me = await resolveDbUser(req);
+    const approved = await approvePairingSession({
+      qrPayload: qrPayload || undefined,
+      pairingCode: pairingCode || undefined,
+      user: {
+        userId: me.id,
+        uid: me.uid,
+        email: me.email,
+        displayName: me.displayName,
+        avatarUrl: me.avatarUrl ?? null,
+      },
+    });
+    if (!approved) {
+      res.status(404).json({ error: 'This link code is invalid or expired' });
+      return;
+    }
+    const now = new Date();
+    const existingRows = await db
+      .select({ id: userSessions.id })
+      .from(userSessions)
+      .where(and(eq(userSessions.userId, me.id), eq(userSessions.deviceLabel, approved.deviceLabel)))
+      .limit(1);
+    if (existingRows[0]) {
+      await db
+        .update(userSessions)
+        .set({ lastActiveAt: now })
+        .where(eq(userSessions.id, existingRows[0].id));
+    } else {
+      await db.insert(userSessions).values({
+        userId: me.id,
+        deviceLabel: approved.deviceLabel,
+        lastActiveAt: now,
+        createdAt: now,
+      });
+    }
+    res.json({ ok: true, deviceLabel: approved.deviceLabel });
+  } catch (err) {
+    console.error('POST /api/auth/link/approve error:', err);
+    res.status(500).json({ error: 'Failed to link desktop device' });
+  }
+});
+
+app.post('/api/auth/link/revoke', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+    if (isLinkedDeviceToken(token)) {
+      await revokeLinkedDeviceToken(token);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/auth/link/revoke error:', err);
+    res.status(500).json({ error: 'Failed to revoke linked device' });
+  }
+});
+
+app.post(
+  '/api/me/profile-media',
+  requireAuth,
+  rateLimit(20),
+  express.raw({
+    type: ['image/*', 'video/*', 'application/octet-stream'],
+    limit: '32mb',
+  }),
+  async (req: AuthRequest, res) => {
+    let writtenPath: string | null = null;
+    try {
+      const buf = req.body;
+      if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        res.status(400).json({ error: 'Empty profile media upload' });
+        return;
+      }
+
+      const rawHeaderName = String(req.headers['x-file-name'] || '');
+      let fileName = '';
+      try {
+        fileName = rawHeaderName ? decodeURIComponent(rawHeaderName).slice(0, 120) : '';
+      } catch {
+        fileName = rawHeaderName.slice(0, 120);
+      }
+
+      let mime = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!MIME_EXT[mime] && fileName) {
+        const fileExt = path.extname(fileName).replace(/^\./, '').toLowerCase();
+        if (EXT_TO_MIME[fileExt]) {
+          mime = EXT_TO_MIME[fileExt];
+        }
+      }
+      const isAllowedType = mime.startsWith('image/') || mime.startsWith('video/');
+      const ext = MIME_EXT[mime];
+      if (!isAllowedType || !ext) {
+        res.status(400).json({ error: 'Only image and video files are allowed for profile media' });
+        return;
+      }
+
+      const maxBytes = mime.startsWith('video/') ? 30 * 1024 * 1024 : 12 * 1024 * 1024;
+      if (buf.length > maxBytes) {
+        res.status(400).json({
+          error: mime.startsWith('video/')
+            ? 'Profile video must be under 30 MB'
+            : 'Profile photo must be under 12 MB',
+        });
+        return;
+      }
+
+      const me = await resolveDbUser(req);
+      const prevAvatarUrl = me.avatarUrl;
+      const storedName = `${crypto.randomUUID()}.${ext}`;
+      const targetPath = path.resolve(CLOUD_PROFILES_DIR, storedName);
+      if (!targetPath.startsWith(CLOUD_PROFILES_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid target path' });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, buf);
+      writtenPath = targetPath;
+      const url = `/api/media/profiles/${storedName}`;
+
+      const [updated] = await db
+        .update(users)
+        .set({ avatarUrl: url, updatedAt: new Date() })
+        .where(eq(users.id, me.id))
+        .returning();
+      writtenPath = null;
+
+      if (prevAvatarUrl && prevAvatarUrl !== url) {
+        await deleteOldProfileMediaIfUnused(prevAvatarUrl, me.id);
+      }
+
+      res.json({
+        url,
+        mime,
+        fileName: fileName || storedName,
+        size: buf.length,
+        user: serializeSelf(updated),
+      });
+    } catch (err) {
+      if (writtenPath && fs.existsSync(writtenPath)) {
+        try {
+          fs.unlinkSync(writtenPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      console.error('POST /api/me/profile-media error:', err);
+      res.status(500).json({ error: 'Failed to save profile media to cloud storage' });
+    }
+  }
+);
+
 app.delete('/api/me', requireAuth, rateLimit(5), async (req: AuthRequest, res) => {
   try {
     const me = await resolveDbUser(req);
+    const prevAvatarUrl = me.avatarUrl;
     await db
       .delete(appConfig)
-      .where(inArray(appConfig.key, [`user:${me.id}:prefs`, `user:${me.id}:cloud_backup`]));
+      .where(
+        inArray(appConfig.key, [
+          `user:${me.id}:prefs`,
+          `user:${me.id}:cloud_backup`,
+          `user:${me.id}:dynamic_lock`,
+          `user:${me.id}:e2ee_keyring`,
+        ])
+      );
     await db.delete(users).where(eq(users.id, me.id));
+    if (prevAvatarUrl) {
+      await deleteOldProfileMediaIfUnused(prevAvatarUrl, me.id);
+    }
     res.json({ ok: true });
   } catch (err) {
     console.error('DELETE /api/me error:', err);
@@ -1032,6 +1561,10 @@ const userPrefsSchema = z.object({
   biometricEnabled: z.boolean().optional(),
   preferredLanguage: z.string().trim().min(2).max(80).optional(),
   languageSetupDone: z.boolean().optional(),
+  drafts: z
+    .record(z.string().regex(/^\d{1,12}$/), z.string().max(4000))
+    .refine((obj) => Object.keys(obj).length <= 100, 'Too many saved drafts')
+    .optional(),
 });
 
 app.get('/api/me/preferences', requireAuth, async (req: AuthRequest, res) => {
@@ -1104,6 +1637,363 @@ app.patch('/api/me/preferences', requireAuth, rateLimit(60), async (req: AuthReq
   } catch (err) {
     console.error('PATCH /api/me/preferences error:', err);
     res.status(500).json({ error: 'Failed to save synced preferences' });
+  }
+});
+
+// ------------------------------------------------------------
+// 1c. DYNAMIC PER-SECOND ROTATING SECURITY LOCK (HMAC-SHA256)
+// ------------------------------------------------------------
+const DYNAMIC_LOCK_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+interface DynamicLockRecord {
+  enabled: boolean;
+  secretHex: string;
+  createdAt: string;
+  rotatedAt: string;
+  verifiedCount: number;
+  blockedAttempts: number;
+}
+
+function deriveDynamicLockCode(secretHex: string, epochSec: number): string {
+  const hmac = crypto
+    .createHmac('sha256', Buffer.from(secretHex, 'hex'))
+    .update(`vibechat-lock-v1:${epochSec}`)
+    .digest();
+  const chars: string[] = [];
+  for (let i = 0; i < 16; i += 1) {
+    chars.push(DYNAMIC_LOCK_ALPHABET[hmac[i]! % DYNAMIC_LOCK_ALPHABET.length]!);
+  }
+  return `${chars.slice(0, 4).join('')}-${chars.slice(4, 8).join('')}-${chars.slice(8, 12).join('')}-${chars.slice(12, 16).join('')}`;
+}
+
+function buildDynamicLockWindow(secretHex: string, nowSec: number): Record<string, string> {
+  const windowCodes: Record<string, string> = {};
+  for (let i = 0; i < 65; i += 1) {
+    windowCodes[String(nowSec + i)] = deriveDynamicLockCode(secretHex, nowSec + i);
+  }
+  return windowCodes;
+}
+
+async function readDynamicLockRecord(userId: number): Promise<DynamicLockRecord | null> {
+  const key = `user:${userId}:dynamic_lock`;
+  const [row] = await db.select().from(appConfig).where(eq(appConfig.key, key)).limit(1);
+  if (!row?.value) return null;
+  try {
+    const parsed = JSON.parse(row.value) as Partial<DynamicLockRecord>;
+    if (typeof parsed.secretHex !== 'string' || !/^[0-9a-f]{64}$/i.test(parsed.secretHex)) {
+      return null;
+    }
+    return {
+      enabled: Boolean(parsed.enabled),
+      secretHex: parsed.secretHex,
+      createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
+      rotatedAt: typeof parsed.rotatedAt === 'string' ? parsed.rotatedAt : new Date().toISOString(),
+      verifiedCount: typeof parsed.verifiedCount === 'number' ? parsed.verifiedCount : 0,
+      blockedAttempts: typeof parsed.blockedAttempts === 'number' ? parsed.blockedAttempts : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function writeDynamicLockRecord(userId: number, rec: DynamicLockRecord): Promise<void> {
+  const key = `user:${userId}:dynamic_lock`;
+  const serialized = JSON.stringify(rec);
+  const now = new Date();
+  await db
+    .insert(appConfig)
+    .values({ key, value: serialized, updatedAt: now })
+    .onConflictDoUpdate({
+      target: appConfig.key,
+      set: { value: serialized, updatedAt: now },
+    });
+}
+
+function serializeDynamicLockStatus(rec: DynamicLockRecord | null) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!rec || !rec.enabled) {
+    return {
+      enabled: false,
+      rotatedAt: rec?.rotatedAt ?? null,
+      verifiedCount: rec?.verifiedCount ?? 0,
+      blockedAttempts: rec?.blockedAttempts ?? 0,
+      serverTimeSec: nowSec,
+      windowCodes: {} as Record<string, string>,
+    };
+  }
+  return {
+    enabled: true,
+    rotatedAt: rec.rotatedAt,
+    verifiedCount: rec.verifiedCount,
+    blockedAttempts: rec.blockedAttempts,
+    serverTimeSec: nowSec,
+    windowCodes: buildDynamicLockWindow(rec.secretHex, nowSec),
+  };
+}
+
+app.get('/api/security/dynamic-lock', requireAuth, rateLimit(60), async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    let rec = await readDynamicLockRecord(me.id);
+    if (!rec) {
+      const nowIso = new Date().toISOString();
+      rec = {
+        enabled: true,
+        secretHex: crypto.randomBytes(32).toString('hex'),
+        createdAt: nowIso,
+        rotatedAt: nowIso,
+        verifiedCount: 0,
+        blockedAttempts: 0,
+      };
+      await writeDynamicLockRecord(me.id, rec);
+    }
+    res.json(serializeDynamicLockStatus(rec));
+  } catch (err) {
+    console.error('GET /api/security/dynamic-lock error:', err);
+    res.status(500).json({ error: 'Failed to load dynamic lock status' });
+  }
+});
+
+app.post('/api/security/dynamic-lock/toggle', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
+  const schema = z.object({ enabled: z.boolean() });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid toggle payload' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const existing = await readDynamicLockRecord(me.id);
+    const nowIso = new Date().toISOString();
+    const next: DynamicLockRecord = existing
+      ? {
+          ...existing,
+          enabled: parsed.data.enabled,
+          secretHex:
+            parsed.data.enabled && !existing.enabled
+              ? crypto.randomBytes(32).toString('hex')
+              : existing.secretHex,
+          rotatedAt: parsed.data.enabled && !existing.enabled ? nowIso : existing.rotatedAt,
+        }
+      : {
+          enabled: parsed.data.enabled,
+          secretHex: crypto.randomBytes(32).toString('hex'),
+          createdAt: nowIso,
+          rotatedAt: nowIso,
+          verifiedCount: 0,
+          blockedAttempts: 0,
+        };
+    await writeDynamicLockRecord(me.id, next);
+    res.json(serializeDynamicLockStatus(next));
+  } catch (err) {
+    console.error('POST /api/security/dynamic-lock/toggle error:', err);
+    res.status(500).json({ error: 'Failed to update dynamic lock' });
+  }
+});
+
+app.post('/api/security/dynamic-lock/reset-secret', requireAuth, rateLimit(10), async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const existing = await readDynamicLockRecord(me.id);
+    const nowIso = new Date().toISOString();
+    const next: DynamicLockRecord = {
+      enabled: existing ? existing.enabled : true,
+      secretHex: crypto.randomBytes(32).toString('hex'),
+      createdAt: existing?.createdAt ?? nowIso,
+      rotatedAt: nowIso,
+      verifiedCount: existing?.verifiedCount ?? 0,
+      blockedAttempts: existing?.blockedAttempts ?? 0,
+    };
+    await writeDynamicLockRecord(me.id, next);
+    res.json(serializeDynamicLockStatus(next));
+  } catch (err) {
+    console.error('POST /api/security/dynamic-lock/reset-secret error:', err);
+    res.status(500).json({ error: 'Failed to rotate shield secret' });
+  }
+});
+
+app.post('/api/security/dynamic-lock/verify', requireAuth, rateLimit(15), async (req: AuthRequest, res) => {
+  const schema = z.object({ code: z.string().trim().min(8).max(40) });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ valid: false, error: 'Enter the 16-character rotating password.' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const rec = await readDynamicLockRecord(me.id);
+    if (!rec || !rec.enabled) {
+      res.status(400).json({ valid: false, error: 'Dynamic rotating lock is disabled.' });
+      return;
+    }
+
+    const candidate = parsed.data.code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const candidateBuf = Buffer.from(candidate, 'utf8');
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    let matched = false;
+    for (const delta of [0, -1, 1]) {
+      const expected = deriveDynamicLockCode(rec.secretHex, nowSec + delta).replace(/-/g, '');
+      const expectedBuf = Buffer.from(expected, 'utf8');
+      if (
+        candidateBuf.length === expectedBuf.length &&
+        crypto.timingSafeEqual(candidateBuf, expectedBuf)
+      ) {
+        matched = true;
+      }
+    }
+
+    const next: DynamicLockRecord = {
+      ...rec,
+      verifiedCount: matched ? rec.verifiedCount + 1 : rec.verifiedCount,
+      blockedAttempts: matched ? rec.blockedAttempts : rec.blockedAttempts + 1,
+    };
+    await writeDynamicLockRecord(me.id, next);
+
+    res.json({
+      valid: matched,
+      verifiedCount: next.verifiedCount,
+      blockedAttempts: next.blockedAttempts,
+      error: matched ? undefined : 'Password expired or invalid — rotated automatically.',
+    });
+  } catch (err) {
+    console.error('POST /api/security/dynamic-lock/verify error:', err);
+    res.status(500).json({ valid: false, error: 'Verification failed' });
+  }
+});
+
+// ------------------------------------------------------------
+// 1d. CROSS-DEVICE ENCRYPTED KEYRING SYNC (AES-256-GCM at rest)
+// ------------------------------------------------------------
+let cachedKeyringWrapKey: Buffer | null = null;
+
+async function getKeyringWrapKey(): Promise<Buffer> {
+  if (cachedKeyringWrapKey) return cachedKeyringWrapKey;
+  const envSecret = (process.env.KEYRING_WRAP_SECRET || '').trim();
+  if (envSecret) {
+    cachedKeyringWrapKey = crypto.createHash('sha256').update(envSecret).digest();
+    return cachedKeyringWrapKey;
+  }
+  const dbKey = 'server:keyring_wrap_key';
+  const [row] = await db.select().from(appConfig).where(eq(appConfig.key, dbKey)).limit(1);
+  if (row?.value && /^[0-9a-f]{64}$/i.test(row.value)) {
+    cachedKeyringWrapKey = Buffer.from(row.value, 'hex');
+    return cachedKeyringWrapKey;
+  }
+  const generated = crypto.randomBytes(32);
+  const hex = generated.toString('hex');
+  await db
+    .insert(appConfig)
+    .values({ key: dbKey, value: hex, updatedAt: new Date() })
+    .onConflictDoNothing();
+  const [stored] = await db.select().from(appConfig).where(eq(appConfig.key, dbKey)).limit(1);
+  if (stored?.value && /^[0-9a-f]{64}$/i.test(stored.value)) {
+    cachedKeyringWrapKey = Buffer.from(stored.value, 'hex');
+    return cachedKeyringWrapKey;
+  }
+  cachedKeyringWrapKey = generated;
+  return cachedKeyringWrapKey;
+}
+
+function encryptKeyringAtRest(payloadJson: string, wrapKey: Buffer): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', wrapKey, iv);
+  const ct = Buffer.concat([cipher.update(payloadJson, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return JSON.stringify({
+    v: 1,
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ct: ct.toString('base64'),
+  });
+}
+
+function decryptKeyringAtRest(raw: string, wrapKey: Buffer): string | null {
+  try {
+    const parsed = JSON.parse(raw) as { v?: number; iv?: string; tag?: string; ct?: string };
+    if (parsed.v !== 1 || !parsed.iv || !parsed.tag || !parsed.ct) return null;
+    const iv = Buffer.from(parsed.iv, 'base64');
+    const tag = Buffer.from(parsed.tag, 'base64');
+    const ct = Buffer.from(parsed.ct, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', wrapKey, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+const jwkSchema = z.object({
+  kty: z.string().min(1).max(20),
+  crv: z.string().min(1).max(20).optional(),
+  x: z.string().min(1).max(200),
+  y: z.string().min(1).max(200),
+  d: z.string().min(1).max(200).optional(),
+  ext: z.boolean().optional(),
+  key_ops: z.array(z.string().max(32)).max(10).optional(),
+});
+
+const syncedKeyPairSchema = z.object({
+  publicKeyJwk: jwkSchema,
+  privateKeyJwk: jwkSchema.refine((k) => Boolean(k.d), { message: 'Missing private key component' }),
+  createdAt: z.string().max(64),
+});
+
+const syncedKeyRingSchema = z.object({
+  active: syncedKeyPairSchema,
+  history: z.array(syncedKeyPairSchema).max(16).default([]),
+});
+
+app.get('/api/me/keyring', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const key = `user:${me.id}:e2ee_keyring`;
+    const [row] = await db.select().from(appConfig).where(eq(appConfig.key, key)).limit(1);
+    if (!row?.value) {
+      res.json({ keyring: null, updatedAt: null });
+      return;
+    }
+    const wrapKey = await getKeyringWrapKey();
+    const decrypted = decryptKeyringAtRest(row.value, wrapKey);
+    if (!decrypted) {
+      res.json({ keyring: null, updatedAt: null });
+      return;
+    }
+    const parsed = syncedKeyRingSchema.safeParse(JSON.parse(decrypted));
+    if (!parsed.success) {
+      res.json({ keyring: null, updatedAt: null });
+      return;
+    }
+    res.json({ keyring: parsed.data, updatedAt: row.updatedAt?.toISOString() ?? null });
+  } catch (err) {
+    console.error('GET /api/me/keyring error:', err);
+    res.status(500).json({ error: 'Failed to load synced encryption keys' });
+  }
+});
+
+app.put('/api/me/keyring', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
+  const parsed = syncedKeyRingSchema.safeParse(req.body?.keyring ?? req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid encryption keyring payload' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const wrapKey = await getKeyringWrapKey();
+    const key = `user:${me.id}:e2ee_keyring`;
+    const encrypted = encryptKeyringAtRest(JSON.stringify(parsed.data), wrapKey);
+    const now = new Date();
+    await db
+      .insert(appConfig)
+      .values({ key, value: encrypted, updatedAt: now })
+      .onConflictDoUpdate({
+        target: appConfig.key,
+        set: { value: encrypted, updatedAt: now },
+      });
+    res.json({ ok: true, updatedAt: now.toISOString() });
+  } catch (err) {
+    console.error('PUT /api/me/keyring error:', err);
+    res.status(500).json({ error: 'Failed to sync encryption keys' });
   }
 });
 
@@ -1299,10 +2189,16 @@ const MIME_EXT: Record<string, string> = {
   'image/heif': 'heif',
   'audio/webm': 'webm',
   'audio/ogg': 'ogg',
+  'audio/opus': 'ogg',
   'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
   'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
   'audio/aac': 'aac',
   'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/3gpp': '3gp',
   'video/mp4': 'mp4',
   'video/webm': 'webm',
   'video/quicktime': 'mov',
@@ -1311,6 +2207,8 @@ const MIME_EXT: Record<string, string> = {
   'video/3gpp2': '3g2',
   'video/x-matroska': 'mkv',
   'video/mpeg': 'mpeg',
+  'video/x-msvideo': 'avi',
+  'video/ogg': 'ogv',
   'application/pdf': 'pdf',
   'text/plain': 'txt',
   'application/zip': 'zip',
@@ -1335,10 +2233,13 @@ const EXT_TO_MIME: Record<string, string> = {
   '3g2': 'video/3gpp2',
   mkv: 'video/x-matroska',
   mpeg: 'video/mpeg',
+  avi: 'video/x-msvideo',
+  ogv: 'video/ogg',
   mp3: 'audio/mpeg',
   m4a: 'audio/mp4',
   aac: 'audio/aac',
   ogg: 'audio/ogg',
+  opus: 'audio/ogg',
   wav: 'audio/wav',
   pdf: 'application/pdf',
   txt: 'text/plain',
@@ -1493,10 +2394,99 @@ const RELAY_DIR = path.resolve(UPLOAD_DIR, 'relay');
 if (!fs.existsSync(RELAY_DIR)) {
   fs.mkdirSync(RELAY_DIR, { recursive: true });
 }
+const CLOUD_MEDIA_DIR = path.resolve(UPLOAD_DIR, 'cloud-media');
+if (!fs.existsSync(CLOUD_MEDIA_DIR)) {
+  fs.mkdirSync(CLOUD_MEDIA_DIR, { recursive: true });
+}
+const MAX_CLOUD_MEDIA_BYTES = 15 * 1024 * 1024;
+const SAFE_MEDIA_ID_RE = /^[a-zA-Z0-9_-]{8,80}$/;
+
+function persistCloudMediaBuffer(
+  mediaId: string,
+  meta: { conversationId: number; senderId: number; mime: string; fileName: string; size: number },
+  buffer: Buffer
+): void {
+  if (!SAFE_MEDIA_ID_RE.test(mediaId)) return;
+  if (!(meta.mime.startsWith('audio/') || meta.mime.startsWith('image/'))) return;
+  if (buffer.length > MAX_CLOUD_MEDIA_BYTES) return;
+  try {
+    const binPath = path.join(CLOUD_MEDIA_DIR, `${mediaId}.bin`);
+    const metaPath = path.join(CLOUD_MEDIA_DIR, `${mediaId}.meta.json`);
+    if (!binPath.startsWith(CLOUD_MEDIA_DIR + path.sep)) return;
+    fs.writeFileSync(binPath, buffer);
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, savedAt: Date.now() }));
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+function persistCloudMediaFromFile(
+  mediaId: string,
+  meta: { conversationId: number; senderId: number; mime: string; fileName: string; size: number },
+  srcFilePath: string
+): void {
+  if (!SAFE_MEDIA_ID_RE.test(mediaId)) return;
+  if (!(meta.mime.startsWith('audio/') || meta.mime.startsWith('image/'))) return;
+  if (meta.size > MAX_CLOUD_MEDIA_BYTES) return;
+  try {
+    const binPath = path.join(CLOUD_MEDIA_DIR, `${mediaId}.bin`);
+    const metaPath = path.join(CLOUD_MEDIA_DIR, `${mediaId}.meta.json`);
+    if (!binPath.startsWith(CLOUD_MEDIA_DIR + path.sep)) return;
+    fs.copyFileSync(srcFilePath, binPath);
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, savedAt: Date.now() }));
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+function loadCloudMediaFallback(mediaId: string): {
+  conversationId: number;
+  senderId: number;
+  mime: string;
+  fileName: string;
+  filePath: string;
+} | null {
+  if (!SAFE_MEDIA_ID_RE.test(mediaId)) return null;
+  try {
+    const binPath = path.join(CLOUD_MEDIA_DIR, `${mediaId}.bin`);
+    const metaPath = path.join(CLOUD_MEDIA_DIR, `${mediaId}.meta.json`);
+    if (!binPath.startsWith(CLOUD_MEDIA_DIR + path.sep)) return null;
+    if (!fs.existsSync(binPath) || !fs.existsSync(metaPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+      conversationId?: number;
+      senderId?: number;
+      mime?: string;
+      fileName?: string;
+    };
+    if (!raw.conversationId || !raw.mime) return null;
+    return {
+      conversationId: raw.conversationId,
+      senderId: raw.senderId ?? 0,
+      mime: raw.mime,
+      fileName: raw.fileName || 'media',
+      filePath: binPath,
+    };
+  } catch {
+    return null;
+  }
+}
 const RELAY_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days max for undelivered chat media; wiped immediately on ack
 const STATUS_RELAY_TTL_MS = 24 * 60 * 60 * 1000; // 24h max for statuses
-const RELAY_MAX_TOTAL_BYTES = 200 * 1024 * 1024;
+const RELAY_MAX_SINGLE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB max per video/file
+const RELAY_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB total temp relay cache
 const mediaRelayStore = new Map<string, RelayMediaEntry>();
+interface PendingChunkedRelay {
+  mediaId: string;
+  conversationId: number;
+  senderId: number;
+  mime: string;
+  fileName: string;
+  totalSize: number;
+  partPath: string;
+  bytesWritten: number;
+  createdAt: number;
+}
+const pendingChunkedRelays = new Map<string, PendingChunkedRelay>();
 
 function relayMetaPath(mediaId: string): string {
   return path.join(RELAY_DIR, `${mediaId}.meta.json`);
@@ -1670,7 +2660,7 @@ app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest
     }
     const memberIds = await getConversationMemberIds(parsed.data.conversationId);
     const pendingRecipients = new Set(memberIds.filter((id) => id !== me.id));
-    if (pendingRecipients.size > 0) {
+    if (pendingRecipients.size > 0 || mime.startsWith('audio/')) {
       const entry: RelayMediaEntry = {
         mediaId: parsed.data.mediaId,
         conversationId: parsed.data.conversationId,
@@ -1685,6 +2675,18 @@ app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest
       mediaRelayStore.set(parsed.data.mediaId, entry);
       pruneRelayStore();
     }
+    // Keep permanent cloud copy for voice notes & photos so they replay on any device anytime
+    persistCloudMediaBuffer(
+      parsed.data.mediaId,
+      {
+        conversationId: parsed.data.conversationId,
+        senderId: me.id,
+        mime,
+        fileName: parsed.data.fileName || `media.${MIME_EXT[mime]}`,
+        size: buffer.length,
+      },
+      buffer
+    );
     res.json({
       mediaUrl: `local:${parsed.data.mediaId}`,
       mime,
@@ -1697,16 +2699,254 @@ app.post('/api/media/relay', requireAuth, rateLimit(40), async (req: AuthRequest
   }
 });
 
+// Chunked binary streaming relay (supports videos/files up to 2 GB with near-zero RAM)
+app.post('/api/media/relay/init', requireAuth, rateLimit(120), async (req: AuthRequest, res) => {
+  const schema = z.object({
+    mediaId: z.string().regex(/^[a-zA-Z0-9_-]{8,80}$/),
+    conversationId: z.number().int().positive(),
+    fileName: z.string().max(180).optional(),
+    mime: z.string().max(120).optional(),
+    totalSize: z.number().int().positive().max(RELAY_MAX_SINGLE_BYTES),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid upload payload or file exceeds 2 GB limit' });
+    return;
+  }
+  const safeName = (parsed.data.fileName || 'video.mp4').slice(0, 160);
+  let mime = (parsed.data.mime || '').split(';')[0].trim().toLowerCase();
+  if (!MIME_EXT[mime] && safeName) {
+    const fileExt = path.extname(safeName).replace(/^\./, '').toLowerCase();
+    if (EXT_TO_MIME[fileExt]) {
+      mime = EXT_TO_MIME[fileExt];
+    }
+  }
+  if (!MIME_EXT[mime]) {
+    if (mime.startsWith('video/')) mime = 'video/mp4';
+    else if (mime.startsWith('image/')) mime = 'image/jpeg';
+    else if (mime.startsWith('audio/')) mime = 'audio/mpeg';
+    else mime = 'application/octet-stream';
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const member = await getMemberRecord(parsed.data.conversationId, me.id);
+    if (!member || member.status !== 'active') {
+      res.status(403).json({ error: 'Not a member of this conversation' });
+      return;
+    }
+    const partPath = path.join(RELAY_DIR, `${parsed.data.mediaId}.bin.part`);
+    if (!partPath.startsWith(RELAY_DIR + path.sep)) {
+      res.status(400).json({ error: 'Invalid media ID' });
+      return;
+    }
+    fs.writeFileSync(partPath, Buffer.alloc(0));
+    pendingChunkedRelays.set(parsed.data.mediaId, {
+      mediaId: parsed.data.mediaId,
+      conversationId: parsed.data.conversationId,
+      senderId: me.id,
+      mime,
+      fileName: safeName,
+      totalSize: parsed.data.totalSize,
+      partPath,
+      bytesWritten: 0,
+      createdAt: Date.now(),
+    });
+    res.json({ ok: true, mediaId: parsed.data.mediaId, mime });
+  } catch (err) {
+    console.error('POST /api/media/relay/init error:', err);
+    res.status(500).json({ error: 'Could not start media upload' });
+  }
+});
+
+app.put(
+  '/api/media/relay/:mediaId/chunk',
+  requireAuth,
+  express.raw({ type: '*/*', limit: '10mb' }),
+  async (req: AuthRequest, res) => {
+    const mediaId = String(req.params.mediaId || '');
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(mediaId)) {
+      res.status(400).json({ error: 'Invalid media ID' });
+      return;
+    }
+    const session = pendingChunkedRelays.get(mediaId);
+    if (!session) {
+      res.status(404).json({ error: 'Upload session expired or not found' });
+      return;
+    }
+    const offset = Number(req.query.offset);
+    if (!Number.isInteger(offset) || offset < 0 || offset > RELAY_MAX_SINGLE_BYTES) {
+      res.status(400).json({ error: 'Invalid chunk offset' });
+      return;
+    }
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+      res.status(400).json({ error: 'Empty chunk body' });
+      return;
+    }
+    if (offset + buf.length > RELAY_MAX_SINGLE_BYTES) {
+      res.status(400).json({ error: 'Upload exceeds 2 GB limit' });
+      return;
+    }
+    try {
+      const me = await resolveDbUser(req);
+      if (session.senderId !== me.id) {
+        res.status(403).json({ error: 'Not authorized for this upload' });
+        return;
+      }
+      const fd = fs.openSync(session.partPath, 'r+');
+      try {
+        fs.writeSync(fd, buf, 0, buf.length, offset);
+      } finally {
+        fs.closeSync(fd);
+      }
+      session.bytesWritten = Math.max(session.bytesWritten, offset + buf.length);
+      res.json({ ok: true, offset, received: buf.length, bytesWritten: session.bytesWritten });
+    } catch (err) {
+      console.error('PUT /api/media/relay/chunk error:', err);
+      res.status(500).json({ error: 'Failed to save video chunk' });
+    }
+  }
+);
+
+app.post('/api/media/relay/:mediaId/complete', requireAuth, async (req: AuthRequest, res) => {
+  const mediaId = String(req.params.mediaId || '');
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(mediaId)) {
+    res.status(400).json({ error: 'Invalid media ID' });
+    return;
+  }
+  const session = pendingChunkedRelays.get(mediaId);
+  if (!session) {
+    res.status(404).json({ error: 'Upload session not found' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    if (session.senderId !== me.id) {
+      res.status(403).json({ error: 'Not authorized for this upload' });
+      return;
+    }
+    if (!fs.existsSync(session.partPath)) {
+      pendingChunkedRelays.delete(mediaId);
+      res.status(400).json({ error: 'Upload data missing' });
+      return;
+    }
+    const stat = fs.statSync(session.partPath);
+    const finalPath = relayBinPath(mediaId);
+    const mp = relayMetaPath(mediaId);
+    const memberIds = await getConversationMemberIds(session.conversationId);
+    const pendingRecipients = new Set(memberIds.filter((id) => id !== me.id));
+    pendingChunkedRelays.delete(mediaId);
+
+    if (pendingRecipients.size > 0) {
+      fs.renameSync(session.partPath, finalPath);
+      const entry: RelayMediaEntry = {
+        mediaId,
+        conversationId: session.conversationId,
+        senderId: me.id,
+        filePath: finalPath,
+        size: stat.size,
+        mime: session.mime,
+        fileName: session.fileName,
+        pendingRecipients,
+        expiresAt: Date.now() + RELAY_TTL_MS,
+      };
+      fs.writeFileSync(
+        mp,
+        JSON.stringify({
+          mediaId: entry.mediaId,
+          conversationId: entry.conversationId,
+          senderId: entry.senderId,
+          size: entry.size,
+          mime: entry.mime,
+          fileName: entry.fileName,
+          pendingRecipients: Array.from(entry.pendingRecipients),
+          expiresAt: entry.expiresAt,
+          isStatus: false,
+        }),
+        'utf-8'
+      );
+      mediaRelayStore.set(mediaId, entry);
+      pruneRelayStore();
+    } else {
+      try {
+        fs.unlinkSync(session.partPath);
+      } catch {
+        // ignore
+      }
+    }
+
+    persistCloudMediaFromFile(
+      mediaId,
+      {
+        conversationId: session.conversationId,
+        senderId: me.id,
+        mime: session.mime,
+        fileName: session.fileName,
+        size: stat.size,
+      },
+      finalPath
+    );
+
+    res.json({
+      mediaUrl: `local:${mediaId}`,
+      mime: session.mime,
+      fileName: session.fileName,
+      size: stat.size,
+    });
+  } catch (err) {
+    console.error('POST /api/media/relay/complete error:', err);
+    res.status(500).json({ error: 'Could not finalize upload' });
+  }
+});
+
 app.get('/api/media/relay/:mediaId', requireAuth, async (req: AuthRequest, res) => {
   const mediaId = String(req.params.mediaId || '');
-  const entry = loadRelayEntryFromDisk(mediaId);
+  let entry = loadRelayEntryFromDisk(mediaId);
   if (!entry || entry.expiresAt <= Date.now()) {
     if (entry) {
       mediaRelayStore.delete(mediaId);
       removeRelayFiles(mediaId);
     }
-    res.status(404).json({ error: 'Media no longer cached on relay' });
-    return;
+    const cloud = loadCloudMediaFallback(mediaId);
+    if (!cloud) {
+      res.status(404).json({ error: 'Media no longer cached on relay' });
+      return;
+    }
+    try {
+      const me = await resolveDbUser(req);
+      const member = await getMemberRecord(cloud.conversationId, me.id);
+      if (!member || member.status !== 'active') {
+        res.status(403).json({ error: 'Not authorized for this media' });
+        return;
+      }
+      const total = fs.statSync(cloud.filePath).size;
+      res.setHeader('Content-Type', cloud.mime);
+      res.setHeader('X-File-Name', encodeURIComponent(cloud.fileName));
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('Accept-Ranges', 'bytes');
+      const range = req.headers.range;
+      if (range) {
+        const match = range.match(/bytes=(\d+)-(\d*)/);
+        if (match) {
+          const start = parseInt(match[1], 10);
+          const end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
+          if (start >= 0 && start < total && end >= start) {
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            fs.createReadStream(cloud.filePath, { start, end }).pipe(res);
+            return;
+          }
+        }
+      }
+      res.setHeader('Content-Length', String(total));
+      fs.createReadStream(cloud.filePath).pipe(res);
+      return;
+    } catch (err) {
+      console.error('GET /api/media/relay (cloud fallback) error:', err);
+      res.status(500).json({ error: 'Could not retrieve cloud media' });
+      return;
+    }
   }
   try {
     const me = await resolveDbUser(req);
@@ -1717,19 +2957,44 @@ app.get('/api/media/relay/:mediaId', requireAuth, async (req: AuthRequest, res) 
         return;
       }
     }
-    const buf =
-      entry.buffer ||
-      (entry.filePath && fs.existsSync(entry.filePath) ? fs.readFileSync(entry.filePath) : null);
-    if (!buf) {
+
+    res.setHeader('Content-Type', entry.mime);
+    res.setHeader('X-File-Name', encodeURIComponent(entry.fileName));
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Accept-Ranges', 'bytes');
+
+    if (entry.buffer) {
+      res.setHeader('Content-Length', String(entry.buffer.length));
+      res.send(entry.buffer);
+      return;
+    }
+
+    if (!entry.filePath || !fs.existsSync(entry.filePath)) {
       mediaRelayStore.delete(mediaId);
       removeRelayFiles(mediaId);
       res.status(404).json({ error: 'Media no longer cached on relay' });
       return;
     }
-    res.setHeader('Content-Type', entry.mime);
-    res.setHeader('X-File-Name', encodeURIComponent(entry.fileName));
-    res.setHeader('Cache-Control', 'no-store');
-    res.send(buf);
+
+    const total = fs.statSync(entry.filePath).size;
+    const range = req.headers.range;
+    if (range) {
+      const match = range.match(/bytes=(\d+)-(\d*)/);
+      if (match) {
+        const start = parseInt(match[1], 10);
+        const end = match[2] ? Math.min(total - 1, parseInt(match[2], 10)) : total - 1;
+        if (start >= 0 && start < total && end >= start) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          fs.createReadStream(entry.filePath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(entry.filePath).pipe(res);
   } catch (err) {
     console.error('GET /api/media/relay error:', err);
     res.status(500).json({ error: 'Could not retrieve relayed media' });
@@ -1743,8 +3008,12 @@ app.post('/api/media/relay/:mediaId/ack', requireAuth, async (req: AuthRequest, 
     res.json({ cleared: true });
     return;
   }
-  if (entry.isStatus) {
-    // Status relays stay available for other viewers until the 24h status expiry
+  if (
+    entry.isStatus ||
+    entry.mime.startsWith('audio/') ||
+    entry.mime.startsWith('image/')
+  ) {
+    // Keep status relays until 24h expiry and voice notes/photos archived so other devices can load them
     res.json({ cleared: false });
     return;
   }
@@ -1909,6 +3178,65 @@ app.get('/api/conversations', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+app.post('/api/conversations/saved', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const existingRows = await db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .innerJoin(
+        conversationMembers,
+        eq(conversationMembers.conversationId, conversations.id)
+      )
+      .where(
+        and(
+          eq(conversationMembers.userId, me.id),
+          eq(conversationMembers.status, 'active'),
+          eq(conversations.type, 'group'),
+          eq(conversations.name, 'Saved Messages')
+        )
+      )
+      .limit(10);
+
+    for (const row of existingRows) {
+      const members = await getConversationMemberIds(row.id);
+      if (members.length === 1 && members[0] === me.id) {
+        const list = await listConversationsForUser(me.id);
+        const found = list.find((c) => c.id === row.id);
+        if (found) {
+          res.json({ conversation: found });
+          return;
+        }
+      }
+    }
+
+    const [created] = await db
+      .insert(conversations)
+      .values({
+        type: 'group',
+        name: 'Saved Messages',
+        description: 'Your private space for notes, pasted .txt files, voice memos & photos.',
+        createdById: me.id,
+        inviteCode: crypto.randomBytes(6).toString('hex'),
+      })
+      .returning();
+
+    await db.insert(conversationMembers).values({
+      conversationId: created.id,
+      userId: me.id,
+      role: 'admin',
+      status: 'active',
+    });
+
+    const list = await listConversationsForUser(me.id);
+    const summary = list.find((c) => c.id === created.id);
+    res.status(201).json({ conversation: summary });
+  } catch (err) {
+    console.error('POST /api/conversations/saved error:', err);
+    res.status(500).json({ error: 'Could not open Saved Messages' });
+  }
+});
+
 app.post('/api/conversations/direct', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({ userId: z.number().int().positive() });
   const parsed = schema.safeParse(req.body);
@@ -1957,9 +3285,17 @@ app.post('/api/conversations/direct', requireAuth, async (req: AuthRequest, res)
       }
     }
 
+    const needsApproval = Boolean(targetUser[0].requireMessageApproval);
+
     const [conv] = await db
       .insert(conversations)
-      .values({ type: 'direct', createdById: me.id })
+      .values({
+        type: 'direct',
+        createdById: me.id,
+        requireApproval: needsApproval,
+        requestStatus: needsApproval ? 'pending' : 'accepted',
+        requestedById: needsApproval ? me.id : null,
+      })
       .returning();
 
     await db.insert(conversationMembers).values([
@@ -1974,6 +3310,58 @@ app.post('/api/conversations/direct', requireAuth, async (req: AuthRequest, res)
   } catch (err) {
     console.error('POST /api/conversations/direct error:', err);
     res.status(500).json({ error: 'Failed to create conversation' });
+  }
+});
+
+app.post('/api/conversations/:id/request-respond', requireAuth, rateLimit(30), async (req: AuthRequest, res) => {
+  const convId = parseId(req.params.id);
+  const schema = z.object({ action: z.enum(['accept', 'decline']) });
+  const parsed = schema.safeParse(req.body);
+  if (!convId || !parsed.success) {
+    res.status(400).json({ error: 'Invalid request' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const member = await getMemberRecord(convId, me.id);
+    if (!member || member.status !== 'active') {
+      res.status(403).json({ error: 'Not a member of this conversation' });
+      return;
+    }
+    const [conv] = await db
+      .select()
+      .from(conversations)
+      .where(eq(conversations.id, convId))
+      .limit(1);
+    if (!conv || conv.type !== 'direct') {
+      res.status(404).json({ error: 'Direct message request not found' });
+      return;
+    }
+    if (conv.requestedById === me.id) {
+      res.status(403).json({ error: 'Only the recipient can accept or decline this message request.' });
+      return;
+    }
+    if (conv.requestStatus === 'accepted') {
+      res.json({ ok: true, requestStatus: 'accepted' });
+      return;
+    }
+
+    const nextStatus = parsed.data.action === 'accept' ? 'accepted' : 'declined';
+    await db
+      .update(conversations)
+      .set({
+        requestStatus: nextStatus,
+        requireApproval: nextStatus === 'accepted' ? false : conv.requireApproval,
+        updatedAt: new Date(),
+      })
+      .where(eq(conversations.id, convId));
+
+    const memberIds = await getConversationMemberIds(convId);
+    broadcastToUsers(memberIds, { type: 'conversation:updated', conversationId: convId });
+    res.json({ ok: true, requestStatus: nextStatus });
+  } catch (err) {
+    console.error('POST /api/conversations/:id/request-respond error:', err);
+    res.status(500).json({ error: 'Failed to update message request' });
   }
 });
 
@@ -2061,7 +3449,24 @@ app.post('/api/conversations/group', requireAuth, rateLimit(20), async (req: Aut
     broadcastToUsers([me.id, ...uniqueMembers], {
       type: 'conversation:updated',
       conversationId: conv.id,
+      reason: 'group_created',
+      actorId: me.id,
+      actorName: me.displayName,
+      actorAvatar: me.avatarUrl,
+      conversationName: conv.name || 'Group',
     });
+    if (uniqueMembers.length > 0) {
+      void sendBackgroundPushToUsers(uniqueMembers, {
+        title: conv.name || 'New group',
+        body: sysText,
+        conversationId: conv.id,
+        senderName: me.displayName,
+        senderAvatar: me.avatarUrl || conv.avatarUrl || null,
+        conversationName: conv.name || 'Group',
+        isGroup: true,
+        tag: `vibechat-group-add-${conv.id}`,
+      });
+    }
 
     const list = await listConversationsForUser(me.id);
     res.status(201).json({ conversation: list.find((c) => c.id === conv.id) });
@@ -2249,7 +3654,33 @@ app.post('/api/conversations/:id/members', requireAuth, async (req: AuthRequest,
         set: { status: 'active' },
       });
     const memberIds = await getConversationMemberIds(convId);
-    broadcastToUsers(memberIds, { type: 'conversation:updated', conversationId: convId });
+    const [convMeta] = await db
+      .select({ name: conversations.name, avatarUrl: conversations.avatarUrl })
+      .from(conversations)
+      .where(eq(conversations.id, convId))
+      .limit(1);
+    broadcastToUsers(memberIds, {
+      type: 'conversation:updated',
+      conversationId: convId,
+      reason: 'member_added',
+      addedUserId: parsed.data.userId,
+      actorId: me.id,
+      actorName: me.displayName,
+      actorAvatar: me.avatarUrl,
+      conversationName: convMeta?.name || 'Group',
+    });
+    if (parsed.data.userId !== me.id) {
+      void sendBackgroundPushToUsers([parsed.data.userId], {
+        title: convMeta?.name || 'Added to group',
+        body: `${me.displayName} added you to ${convMeta?.name || 'a group'}`,
+        conversationId: convId,
+        senderName: me.displayName,
+        senderAvatar: me.avatarUrl || convMeta?.avatarUrl || null,
+        conversationName: convMeta?.name || 'Group',
+        isGroup: true,
+        tag: `vibechat-group-add-${convId}`,
+      });
+    }
     res.json({ ok: true });
   } catch (err) {
     console.error('POST /api/conversations/:id/members error:', err);
@@ -2694,13 +4125,43 @@ app.post(
         return;
       }
 
-      // Enforce block list on direct messages
+      // Enforce block list and message-request approval on direct messages
       const memberIds = await getConversationMemberIds(convId);
       if (conv.type === 'direct') {
         const otherId = memberIds.find((id) => id !== me.id);
         if (otherId && (await isBlockedBetween(me.id, otherId))) {
           res.status(403).json({ error: 'Messaging is unavailable because a user is blocked.' });
           return;
+        }
+        if (conv.requestStatus === 'declined') {
+          res.status(403).json({ error: 'This message request was declined.' });
+          return;
+        }
+        if (conv.requestStatus === 'pending') {
+          if (conv.requestedById === me.id) {
+            const existingNonSys = await db
+              .select({ id: messages.id })
+              .from(messages)
+              .where(
+                and(
+                  eq(messages.conversationId, convId),
+                  eq(messages.senderId, me.id),
+                  ne(messages.type, 'system')
+                )
+              )
+              .limit(1);
+            if (existingNonSys.length > 0) {
+              res.status(403).json({
+                error: 'Waiting for this user to agree and accept your message request.',
+              });
+              return;
+            }
+          } else {
+            res.status(403).json({
+              error: 'Please agree and accept this message request before replying.',
+            });
+            return;
+          }
         }
       }
 
@@ -2834,8 +4295,10 @@ app.post(
           body: pushPreview.slice(0, 180),
           conversationId: convId,
           senderName: me.displayName,
+          senderAvatar: me.avatarUrl,
           conversationName: convTitle,
           isGroup: conv.type !== 'direct',
+          quickReplies: generatePushQuickReplies(inserted.body, inserted.type, isE2ee),
         });
       }
 
@@ -2996,7 +4459,8 @@ app.post('/api/messages/:id/react', requireAuth, async (req: AuthRequest, res) =
       .where(and(eq(messageReactions.messageId, msgId), eq(messageReactions.userId, me.id)))
       .limit(1);
 
-    if (existing[0]?.emoji === parsed.data.emoji) {
+    const removed = existing[0]?.emoji === parsed.data.emoji;
+    if (removed) {
       await db.delete(messageReactions).where(eq(messageReactions.id, existing[0].id));
     } else {
       await db
@@ -3030,7 +4494,22 @@ app.post('/api/messages/:id/react', requireAuth, async (req: AuthRequest, res) =
       conversationId: msg.conversationId,
       messageId: msgId,
       reactions,
+      reactorId: me.id,
+      reactorName: me.displayName,
+      reactorAvatar: me.avatarUrl,
+      emoji: removed ? null : parsed.data.emoji,
+      targetSenderId: msg.senderId,
     });
+    if (!removed && parsed.data.emoji && msg.senderId !== me.id && memberIds.includes(msg.senderId)) {
+      void sendBackgroundPushToUsers([msg.senderId], {
+        title: me.displayName,
+        body: `Reacted ${parsed.data.emoji} to your message`,
+        conversationId: msg.conversationId,
+        senderName: me.displayName,
+        senderAvatar: me.avatarUrl,
+        tag: `vibechat-react-${msgId}`,
+      });
+    }
     res.json({ reactions });
   } catch (err) {
     console.error('POST react error:', err);
@@ -3090,7 +4569,23 @@ app.post('/api/messages/:id/pin', requireAuth, async (req: AuthRequest, res) => 
       conversationId: msg.conversationId,
       messageId: msgId,
       isPinned: nextPinned,
+      actorId: me.id,
+      actorName: me.displayName,
+      actorAvatar: me.avatarUrl,
     });
+    if (nextPinned) {
+      const notifyIds = memberIds.filter((id) => id !== me.id);
+      if (notifyIds.length > 0) {
+        void sendBackgroundPushToUsers(notifyIds, {
+          title: me.displayName,
+          body: 'Pinned a message in the chat',
+          conversationId: msg.conversationId,
+          senderName: me.displayName,
+          senderAvatar: me.avatarUrl,
+          tag: `vibechat-pin-${msg.conversationId}`,
+        });
+      }
+    }
     res.json({ isPinned: nextPinned });
   } catch (err) {
     console.error('POST pin error:', err);
@@ -3611,8 +5106,10 @@ async function dispatchDueScheduledMessages() {
             body: pushPreview.slice(0, 180),
             conversationId: conv.id,
             senderName: sender.displayName,
+            senderAvatar: sender.avatarUrl,
             conversationName: convTitle,
             isGroup: conv.type !== 'direct',
+            quickReplies: generatePushQuickReplies(inserted.body, inserted.type, isE2ee),
           });
         }
       } catch (innerErr) {
@@ -3953,7 +5450,7 @@ app.get('/api/link-preview', requireAuth, rateLimit(45), async (req: AuthRequest
 app.get('/api/search', requireAuth, async (req: AuthRequest, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   if (!q) {
-    res.json({ messages: [], users: [] });
+    res.json({ messages: [], media: [], users: [] });
     return;
   }
   try {
@@ -3965,32 +5462,171 @@ app.get('/api/search', requireAuth, async (req: AuthRequest, res) => {
         and(eq(conversationMembers.userId, me.id), eq(conversationMembers.status, 'active'))
       );
     const convIds = memberships.map((m) => m.conversationId);
-    const msgMatches =
-      convIds.length > 0
-        ? await db
-            .select({
-              id: messages.id,
-              conversationId: messages.conversationId,
-              body: messages.body,
-              createdAt: messages.createdAt,
-              senderName: users.displayName,
-            })
-            .from(messages)
-            .innerJoin(users, eq(messages.senderId, users.id))
-            .where(
-              and(
-                inArray(messages.conversationId, convIds),
-                eq(messages.isDeletedEveryone, false),
-                ilike(messages.body, `%${q}%`)
-              )
+    const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+    const likePattern = `%${escaped}%`;
+    const ql = q.toLowerCase();
+
+    let msgMatches: Array<{
+      id: number;
+      conversationId: number;
+      type: string;
+      body: string;
+      mediaUrl: string | null;
+      mediaName: string | null;
+      mediaMime: string | null;
+      metadata: Record<string, unknown> | null;
+      createdAt: Date;
+      senderName: string;
+      conversationName: string | null;
+    }> = [];
+    let mediaMatches: typeof msgMatches = [];
+
+    if (convIds.length > 0) {
+      const deletedRows = await db
+        .select({ messageId: messageDeletions.messageId })
+        .from(messageDeletions)
+        .where(eq(messageDeletions.userId, me.id));
+      const deletedSet = new Set(deletedRows.map((d) => d.messageId));
+
+      const rawMsgs = await db
+        .select({
+          id: messages.id,
+          conversationId: messages.conversationId,
+          type: messages.type,
+          body: messages.body,
+          mediaUrl: messages.mediaUrl,
+          mediaName: messages.mediaName,
+          mediaMime: messages.mediaMime,
+          metadata: messages.metadata,
+          createdAt: messages.createdAt,
+          senderName: users.displayName,
+          conversationName: conversations.name,
+        })
+        .from(messages)
+        .innerJoin(users, eq(messages.senderId, users.id))
+        .innerJoin(conversations, eq(messages.conversationId, conversations.id))
+        .where(
+          and(
+            inArray(messages.conversationId, convIds),
+            eq(messages.isDeletedEveryone, false),
+            sql`(
+              ${messages.body} ILIKE ${likePattern} ESCAPE '\\'
+              OR COALESCE(${messages.mediaName}, '') ILIKE ${likePattern} ESCAPE '\\'
+              OR COALESCE(${messages.metadata}->>'caption', '') ILIKE ${likePattern} ESCAPE '\\'
+              OR COALESCE(${messages.metadata}->>'transcript', '') ILIKE ${likePattern} ESCAPE '\\'
+            )`
+          )
+        )
+        .orderBy(desc(messages.createdAt))
+        .limit(80);
+
+      const visibleMsgs = rawMsgs.filter((m) => !deletedSet.has(m.id));
+      msgMatches = visibleMsgs
+        .filter((m) => m.type === 'text' || m.type === 'location' || m.type === 'contact' || m.type === 'poll')
+        .filter((m) => {
+          const isEnc = Boolean(m.metadata && (m.metadata as Record<string, unknown>)['e2ee']);
+          return !isEnc;
+        })
+        .slice(0, 30);
+
+      const mediaTypesToInclude: string[] = [];
+      if (/^(photo|photos|image|images|pic|pics|picture|pictures)$/.test(ql)) {
+        mediaTypesToInclude.push('image');
+      } else if (/^(video|videos|vid|vids|clip|clips)$/.test(ql)) {
+        mediaTypesToInclude.push('video');
+      } else if (/^(voice|voices|audio|sound|note|notes|mic|recording)$/.test(ql)) {
+        mediaTypesToInclude.push('audio');
+      } else if (/^(file|files|doc|docs|document|documents|pdf|txt|text|zip)$/.test(ql)) {
+        mediaTypesToInclude.push('file');
+      } else if (/^(media|all media)$/.test(ql)) {
+        mediaTypesToInclude.push('image', 'video', 'audio', 'file');
+      }
+
+      const directMediaHits = visibleMsgs.filter((m) =>
+        ['image', 'video', 'audio', 'file'].includes(m.type)
+      );
+
+      let extraMediaHits: typeof msgMatches = [];
+      if (mediaTypesToInclude.length > 0) {
+        const typed = await db
+          .select({
+            id: messages.id,
+            conversationId: messages.conversationId,
+            type: messages.type,
+            body: messages.body,
+            mediaUrl: messages.mediaUrl,
+            mediaName: messages.mediaName,
+            mediaMime: messages.mediaMime,
+            metadata: messages.metadata,
+            createdAt: messages.createdAt,
+            senderName: users.displayName,
+            conversationName: conversations.name,
+          })
+          .from(messages)
+          .innerJoin(users, eq(messages.senderId, users.id))
+          .innerJoin(conversations, eq(messages.conversationId, conversations.id))
+          .where(
+            and(
+              inArray(messages.conversationId, convIds),
+              eq(messages.isDeletedEveryone, false),
+              inArray(messages.type, mediaTypesToInclude)
             )
-            .orderBy(desc(messages.createdAt))
-            .limit(30)
-        : [];
+          )
+          .orderBy(desc(messages.createdAt))
+          .limit(40);
+        extraMediaHits = typed.filter((m) => !deletedSet.has(m.id));
+      }
+
+      // Also match media inside conversations whose name or sender matches the query
+      const convAndSenderMedia = await db
+        .select({
+          id: messages.id,
+          conversationId: messages.conversationId,
+          type: messages.type,
+          body: messages.body,
+          mediaUrl: messages.mediaUrl,
+          mediaName: messages.mediaName,
+          mediaMime: messages.mediaMime,
+          metadata: messages.metadata,
+          createdAt: messages.createdAt,
+          senderName: users.displayName,
+          conversationName: conversations.name,
+        })
+        .from(messages)
+        .innerJoin(users, eq(messages.senderId, users.id))
+        .innerJoin(conversations, eq(messages.conversationId, conversations.id))
+        .where(
+          and(
+            inArray(messages.conversationId, convIds),
+            eq(messages.isDeletedEveryone, false),
+            inArray(messages.type, ['image', 'video', 'audio', 'file']),
+            sql`(
+              COALESCE(${conversations.name}, '') ILIKE ${likePattern} ESCAPE '\\'
+              OR ${users.displayName} ILIKE ${likePattern} ESCAPE '\\'
+            )`
+          )
+        )
+        .orderBy(desc(messages.createdAt))
+        .limit(30);
+
+      const seenMediaIds = new Set<number>();
+      mediaMatches = [...directMediaHits, ...extraMediaHits, ...convAndSenderMedia.filter((m) => !deletedSet.has(m.id))]
+        .filter((m) => {
+          if (seenMediaIds.has(m.id)) return false;
+          seenMediaIds.add(m.id);
+          return Boolean(m.mediaUrl);
+        })
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .slice(0, 40);
+    }
 
     const userMatches = await searchUsersQuery(q, me.id);
     res.json({
       messages: msgMatches.map((m) => ({
+        ...m,
+        createdAt: m.createdAt.toISOString(),
+      })),
+      media: mediaMatches.map((m) => ({
         ...m,
         createdAt: m.createdAt.toISOString(),
       })),
@@ -4376,6 +6012,8 @@ const DEFAULT_GLOBAL_STUN_SERVERS: Array<Record<string, unknown>> = [
   { urls: 'stun:stun4.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:global.stun.twilio.com:3478' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
+  { urls: 'stun:stun.nextcloud.com:443' },
 ];
 
 async function resolveGlobalIceServers(): Promise<Array<Record<string, unknown>>> {
@@ -4520,6 +6158,1961 @@ app.post('/api/ai/translate', requireAuth, rateLimit(40), async (req: AuthReques
   }
 });
 
+app.post('/api/ai/summarize', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
+  const schema = z.object({
+    mode: z.enum(['chat', 'voice']).default('chat'),
+    text: z.string().trim().min(10).max(16_000),
+    title: z.string().trim().max(120).optional(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Not enough text to summarize yet.' });
+    return;
+  }
+  if (!process.env['GEMINI_API_KEY']) {
+    res.status(503).json({ error: 'Summary service is not configured on this server.' });
+    return;
+  }
+  try {
+    const sysInstruction =
+      parsed.data.mode === 'voice'
+        ? 'Summarize this voice note transcript in 1-2 short, clear plain-text sentences. Capture the key point and any action items.'
+        : 'Summarize this chat excerpt in 3-5 short plain-text bullet points starting with "- ". Highlight decisions, questions, and action items. Stay factual and concise.';
+    const input = parsed.data.title
+      ? `Chat: ${parsed.data.title}\n\n${parsed.data.text}`
+      : parsed.data.text;
+
+    const interaction = await geminiClient.interactions.create({
+      model: 'gemini-helium',
+      input,
+      system_instruction: sysInstruction,
+      store: false,
+    });
+    res.json({ summary: interaction.output_text?.trim() || 'Could not generate summary.' });
+  } catch (err) {
+    console.error('POST /api/ai/summarize error:', err);
+    res.status(502).json({ error: 'Summary request failed. Please try again.' });
+  }
+});
+
+// ------------------------------------------------------------
+// MONETIZATION, SUBSCRIPTIONS, STORE, PAYMENTS, ADS, BUSINESS & ADMIN RBAC
+// ------------------------------------------------------------
+
+async function requireAdminUser(req: AuthRequest, res: express.Response) {
+  const me = await resolveDbUser(req);
+  if (me.role !== 'admin') {
+    await writeAuditLog({
+      actorUserId: me.id,
+      action: 'security.admin_access_denied',
+      targetType: 'route',
+      targetId: req.path,
+      ipAddress: getClientIp(req),
+    });
+    res.status(403).json({ error: 'Administrator access required.' });
+    return null;
+  }
+  return me;
+}
+
+app.get('/api/monetization/config', requireAuth, async (_req: AuthRequest, res) => {
+  res.json(getProviderConfigStatus());
+});
+
+app.get('/api/subscriptions/plans', requireAuth, async (_req: AuthRequest, res) => {
+  res.json({
+    plans: SUBSCRIPTION_PLANS,
+    businessPlans: BUSINESS_PLANS,
+    currency: 'NGN',
+  });
+});
+
+app.get('/api/subscriptions/me', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const summary = await getSubscriptionSummaryForUser(me.id);
+    res.json({ subscription: summary });
+  } catch (err) {
+    console.error('GET /api/subscriptions/me error:', err);
+    res.status(500).json({ error: 'Failed to load subscription status' });
+  }
+});
+
+app.post('/api/subscriptions/cancel', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const user = synced?.user ?? me;
+    if (user.subscriptionTier === 'free') {
+      res.status(400).json({ error: 'You are currently on the Free plan.' });
+      return;
+    }
+    const now = new Date();
+    await db
+      .update(users)
+      .set({
+        subscriptionCancelAtPeriodEnd: true,
+        subscriptionStatus: 'cancelled',
+        updatedAt: now,
+      })
+      .where(eq(users.id, me.id));
+
+    await db
+      .insert(subscriptions)
+      .values({
+        userId: me.id,
+        tier: user.subscriptionTier,
+        status: 'cancelled',
+        provider: 'system',
+        amountNgn: user.subscriptionTier === 'pro' ? 1000 : 500,
+        currentPeriodEnd: user.subscriptionExpiresAt,
+        cancelAtPeriodEnd: true,
+        cancelledAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: subscriptions.userId,
+        set: {
+          tier: user.subscriptionTier,
+          status: 'cancelled',
+          cancelAtPeriodEnd: true,
+          cancelledAt: now,
+          updatedAt: now,
+        },
+      });
+
+    await writeAuditLog({
+      actorUserId: me.id,
+      action: 'subscription.cancelled',
+      targetType: 'user',
+      targetId: String(me.id),
+      metadata: { tier: user.subscriptionTier },
+      ipAddress: getClientIp(req),
+    });
+
+    const summary = await getSubscriptionSummaryForUser(me.id);
+    res.json({ subscription: summary });
+  } catch (err) {
+    console.error('POST /api/subscriptions/cancel error:', err);
+    res.status(500).json({ error: 'Failed to cancel subscription' });
+  }
+});
+
+app.post('/api/subscriptions/resume', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const user = synced?.user ?? me;
+    if (user.subscriptionTier === 'free') {
+      res.status(400).json({ error: 'No active paid subscription to resume.' });
+      return;
+    }
+    const now = new Date();
+    await db
+      .update(users)
+      .set({
+        subscriptionCancelAtPeriodEnd: false,
+        subscriptionStatus: 'active',
+        updatedAt: now,
+      })
+      .where(eq(users.id, me.id));
+
+    await db
+      .insert(subscriptions)
+      .values({
+        userId: me.id,
+        tier: user.subscriptionTier,
+        status: 'active',
+        provider: 'system',
+        amountNgn: user.subscriptionTier === 'pro' ? 1000 : 500,
+        currentPeriodEnd: user.subscriptionExpiresAt,
+        cancelAtPeriodEnd: false,
+        cancelledAt: null,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: subscriptions.userId,
+        set: {
+          tier: user.subscriptionTier,
+          status: 'active',
+          cancelAtPeriodEnd: false,
+          cancelledAt: null,
+          updatedAt: now,
+        },
+      });
+
+    const summary = await getSubscriptionSummaryForUser(me.id);
+    res.json({ subscription: summary });
+  } catch (err) {
+    console.error('POST /api/subscriptions/resume error:', err);
+    res.status(500).json({ error: 'Failed to resume subscription' });
+  }
+});
+
+app.post('/api/subscriptions/downgrade', requireAuth, rateLimit(15), async (req: AuthRequest, res) => {
+  const schema = z.object({ tier: z.enum(['free', 'plus']) });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid downgrade target tier' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const user = synced?.user ?? me;
+    const targetTier = parsed.data.tier;
+
+    if (targetTier === 'plus' && user.subscriptionTier !== 'pro') {
+      res.status(400).json({ error: 'Only Pro subscribers can downgrade to Plus.' });
+      return;
+    }
+    if (targetTier === 'free' && user.subscriptionTier === 'free') {
+      res.status(400).json({ error: 'Already on Free tier.' });
+      return;
+    }
+
+    const now = new Date();
+    const ownedIds = await getUserOwnedItemIds(me.id);
+
+    const resolveRetained = async (itemId: string | null) => {
+      if (!itemId) return null;
+      if (ownedIds.has(itemId)) return itemId;
+      const [itemRow] = await db.select().from(storeItems).where(eq(storeItems.id, itemId)).limit(1);
+      if (!itemRow) return null;
+      return canUserAccessStoreItem({
+        tier: targetTier,
+        ownedIds,
+        itemId: itemRow.id,
+        includedInTier: itemRow.includedInTier,
+      })
+        ? itemId
+        : null;
+    };
+
+    await db
+      .update(users)
+      .set({
+        subscriptionTier: targetTier,
+        subscriptionStatus: 'active',
+        subscriptionExpiresAt: targetTier === 'free' ? null : user.subscriptionExpiresAt,
+        subscriptionCancelAtPeriodEnd: false,
+        equippedBadgeId: await resolveRetained(user.equippedBadgeId),
+        equippedFrameId: await resolveRetained(user.equippedFrameId),
+        equippedEffectId: await resolveRetained(user.equippedEffectId),
+        equippedThemeId: await resolveRetained(user.equippedThemeId),
+        updatedAt: now,
+      })
+      .where(eq(users.id, me.id));
+
+    await db
+      .insert(subscriptions)
+      .values({
+        userId: me.id,
+        tier: targetTier,
+        status: 'active',
+        provider: 'system',
+        amountNgn: targetTier === 'free' ? 0 : 500,
+        currentPeriodEnd: targetTier === 'free' ? null : user.subscriptionExpiresAt,
+        cancelAtPeriodEnd: false,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: subscriptions.userId,
+        set: {
+          tier: targetTier,
+          status: 'active',
+          amountNgn: targetTier === 'free' ? 0 : 500,
+          currentPeriodEnd: targetTier === 'free' ? null : user.subscriptionExpiresAt,
+          cancelAtPeriodEnd: false,
+          updatedAt: now,
+        },
+      });
+
+    await writeAuditLog({
+      actorUserId: me.id,
+      action: 'subscription.downgraded',
+      targetType: 'user',
+      targetId: String(me.id),
+      metadata: { fromTier: user.subscriptionTier, toTier: targetTier },
+      ipAddress: getClientIp(req),
+    });
+
+    const summary = await getSubscriptionSummaryForUser(me.id);
+    res.json({ subscription: summary });
+  } catch (err) {
+    console.error('POST /api/subscriptions/downgrade error:', err);
+    res.status(500).json({ error: 'Failed to update subscription tier' });
+  }
+});
+
+const initPaymentSchema = z.object({
+  provider: z.enum(['paystack', 'flutterwave']),
+  channel: z.enum(['card', 'bank_transfer']).default('card'),
+  purpose: z.enum(['subscription', 'store_item', 'business_plan']),
+  targetId: z.string().trim().min(1).max(80),
+  callbackUrl: z.string().max(500).optional(),
+});
+
+app.post('/api/payments/initialize', requireAuth, rateLimit(25), async (req: AuthRequest, res) => {
+  const parsed = initPaymentSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payment request' });
+    return;
+  }
+
+  try {
+    const me = await resolveDbUser(req);
+    const { provider, channel, purpose, targetId } = parsed.data;
+    const order = resolveAuthoritativeOrder(purpose as PaymentPurpose, targetId);
+    if (!order) {
+      res.status(400).json({ error: 'Selected item or plan is not available for purchase' });
+      return;
+    }
+
+    if (purpose === 'store_item') {
+      const owned = await getUserOwnedItemIds(me.id);
+      if (owned.has(targetId)) {
+        res.status(409).json({ error: 'You already own this item permanently.' });
+        return;
+      }
+    }
+
+    const providerStatus = getProviderConfigStatus();
+    const providerConfigured =
+      provider === 'paystack'
+        ? providerStatus.providers.paystack.configured
+        : providerStatus.providers.flutterwave.configured;
+
+    if (!providerConfigured) {
+      res.status(503).json({
+        code: 'PROVIDER_NOT_CONFIGURED',
+        error: `${
+          provider === 'paystack' ? 'Paystack' : 'Flutterwave'
+        } secret API key is not configured on the server yet.`,
+      });
+      return;
+    }
+
+    const reference = `VC-${provider.toUpperCase().slice(0, 3)}-${Date.now()}-${crypto
+      .randomBytes(4)
+      .toString('hex')}`;
+
+    const fwdProtoRaw = req.headers['x-forwarded-proto'];
+    const proto =
+      typeof fwdProtoRaw === 'string' && fwdProtoRaw.trim()
+        ? fwdProtoRaw.split(',')[0].trim()
+        : req.protocol || 'https';
+    const origin =
+      (typeof req.headers.origin === 'string' && isSafeExternalUrl(req.headers.origin)
+        ? req.headers.origin
+        : null) || `${proto}://${req.get('host') || 'localhost:3000'}`;
+    const safeReturnUrl =
+      parsed.data.callbackUrl && isSafeExternalUrl(parsed.data.callbackUrl)
+        ? parsed.data.callbackUrl
+        : `${origin}/`;
+
+    const returnWithParams = new URL(safeReturnUrl);
+    returnWithParams.searchParams.set('paymentRef', reference);
+    returnWithParams.searchParams.set('provider', provider);
+
+    const payerEmail =
+      me.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(me.email.trim())
+        ? me.email.trim()
+        : `user-${me.id}@vibechat.app`;
+
+    const [createdTx] = await db
+      .insert(paymentTransactions)
+      .values({
+        reference,
+        provider,
+        userId: me.id,
+        purpose,
+        targetId,
+        amountNgn: order.amountNgn,
+        currency: 'NGN',
+        channel,
+        status: 'pending',
+      })
+      .returning();
+
+    try {
+      const initResult =
+        provider === 'paystack'
+          ? await initializePaystackPayment({
+              email: payerEmail,
+              amountNgn: order.amountNgn,
+              reference,
+              callbackUrl: returnWithParams.toString(),
+              channel: channel as PaymentChannel,
+              metadata: {
+                userId: me.id,
+                purpose,
+                targetId,
+                transactionId: createdTx.id,
+              },
+            })
+          : await initializeFlutterwavePayment({
+              email: payerEmail,
+              name: me.displayName || 'VibeChat User',
+              amountNgn: order.amountNgn,
+              reference,
+              redirectUrl: returnWithParams.toString(),
+              channel: channel as PaymentChannel,
+              title: order.title,
+              metadata: {
+                userId: me.id,
+                purpose,
+                targetId,
+                transactionId: createdTx.id,
+              },
+            });
+
+      await writeAuditLog({
+        actorUserId: me.id,
+        action: 'payment.initialized',
+        targetType: 'payment_transaction',
+        targetId: String(createdTx.id),
+        metadata: { provider, channel, purpose, targetId, amountNgn: order.amountNgn, reference },
+        ipAddress: getClientIp(req),
+      });
+
+      res.status(201).json({
+        reference,
+        provider,
+        amountNgn: order.amountNgn,
+        currency: 'NGN',
+        title: order.title,
+        authorizationUrl: initResult.authorizationUrl,
+      });
+    } catch (providerErr: unknown) {
+      const errCode = (providerErr as { code?: string })?.code;
+      const errMsg = providerErr instanceof Error ? providerErr.message : 'Payment gateway error';
+      await recordFailedTransaction({
+        reference,
+        failureReason: errMsg,
+        ipAddress: getClientIp(req),
+      });
+      if (errCode === 'PROVIDER_NOT_CONFIGURED') {
+        res.status(503).json({
+          code: 'PROVIDER_NOT_CONFIGURED',
+          error: `${
+            provider === 'paystack' ? 'Paystack' : 'Flutterwave'
+          } secret API key is not configured on the server yet.`,
+        });
+        return;
+      }
+      res.status(502).json({ error: errMsg });
+    }
+  } catch (err) {
+    console.error('POST /api/payments/initialize error:', err);
+    res.status(500).json({ error: 'Failed to initialize payment' });
+  }
+});
+
+app.get('/api/payments/verify/:reference', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
+  const reference = String(req.params.reference || '').trim();
+  if (!reference || reference.length > 100) {
+    res.status(400).json({ error: 'Invalid payment reference' });
+    return;
+  }
+
+  try {
+    const me = await resolveDbUser(req);
+    const [txRow] = await db
+      .select()
+      .from(paymentTransactions)
+      .where(and(eq(paymentTransactions.reference, reference), eq(paymentTransactions.userId, me.id)))
+      .limit(1);
+
+    if (!txRow) {
+      res.status(404).json({ error: 'Payment transaction not found' });
+      return;
+    }
+
+    if (txRow.status === 'success' && txRow.fulfilledAt) {
+      res.json({
+        status: 'success',
+        transaction: txRow,
+        alreadyVerified: true,
+      });
+      return;
+    }
+
+    if (txRow.status === 'refunded') {
+      res.json({ status: 'refunded', transaction: txRow });
+      return;
+    }
+
+    try {
+      const verified =
+        txRow.provider === 'paystack'
+          ? await verifyPaystackPayment(reference)
+          : await verifyFlutterwavePayment(reference);
+
+      if (verified.status === 'success') {
+        const fulfilled = await fulfillVerifiedTransaction({
+          reference,
+          verifiedAmountNgn: verified.amountNgn,
+          verifiedCurrency: verified.currency,
+          providerTxId: verified.providerTxId,
+          channel: verified.channel,
+          providerPayload: verified.raw,
+          ipAddress: getClientIp(req),
+        });
+        if (!fulfilled.ok) {
+          res.status(fulfilled.statusCode).json({ status: 'failed', error: fulfilled.error });
+          return;
+        }
+        res.json({ status: 'success', transaction: fulfilled.transaction });
+        return;
+      }
+
+      if (verified.status === 'failed') {
+        const failed = await recordFailedTransaction({
+          reference,
+          failureReason: verified.failureReason || 'Payment failed at gateway',
+          providerPayload: verified.raw,
+          ipAddress: getClientIp(req),
+        });
+        res.json({
+          status: 'failed',
+          error: verified.failureReason || 'Payment was declined or cancelled',
+          transaction: failed,
+        });
+        return;
+      }
+
+      res.json({ status: 'pending', transaction: txRow });
+    } catch (providerErr: unknown) {
+      const errCode = (providerErr as { code?: string })?.code;
+      if (errCode === 'PROVIDER_NOT_CONFIGURED') {
+        res.status(503).json({
+          code: 'PROVIDER_NOT_CONFIGURED',
+          error: 'Payment gateway credentials are not configured on the server.',
+        });
+        return;
+      }
+      const msg = providerErr instanceof Error ? providerErr.message : 'Verification failed';
+      res.status(502).json({ error: msg });
+    }
+  } catch (err) {
+    console.error('GET /api/payments/verify/:reference error:', err);
+    res.status(500).json({ error: 'Payment verification error' });
+  }
+});
+
+app.get('/api/payments/history', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const transactions = await getRecentTransactionsForUser(me.id);
+    res.json({ transactions });
+  } catch (err) {
+    console.error('GET /api/payments/history error:', err);
+    res.status(500).json({ error: 'Failed to load payment history' });
+  }
+});
+
+// Signed Webhooks (No Firebase auth token — verified cryptographically via provider secret signature!)
+app.post('/api/webhooks/paystack', async (req, res) => {
+  const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+  const sig = req.headers['x-paystack-signature'];
+  const signature = typeof sig === 'string' ? sig : undefined;
+
+  if (!rawBody || !verifyPaystackSignature(rawBody, signature)) {
+    await writeAuditLog({
+      action: 'security.webhook.paystack_invalid_signature',
+      targetType: 'webhook',
+      targetId: 'paystack',
+      ipAddress: getClientIp(req),
+    });
+    res.status(401).json({ error: 'Invalid Paystack webhook signature' });
+    return;
+  }
+
+  try {
+    const event = req.body as {
+      event?: string;
+      data?: {
+        id?: number | string;
+        reference?: string;
+        amount?: number;
+        currency?: string;
+        channel?: string;
+        gateway_response?: string;
+      };
+    };
+
+    const reference = event?.data?.reference;
+    if (!reference) {
+      res.json({ received: true });
+      return;
+    }
+
+    if (event.event === 'charge.success') {
+      await fulfillVerifiedTransaction({
+        reference,
+        verifiedAmountNgn: Math.round(Number(event.data?.amount || 0) / 100),
+        verifiedCurrency: String(event.data?.currency || 'NGN').toUpperCase(),
+        providerTxId: event.data?.id != null ? String(event.data.id) : null,
+        channel: String(event.data?.channel || 'card'),
+        providerPayload: (event.data ?? {}) as Record<string, unknown>,
+        ipAddress: getClientIp(req),
+      });
+    } else if (event.event === 'charge.failed') {
+      await recordFailedTransaction({
+        reference,
+        failureReason: event.data?.gateway_response || 'Paystack charge.failed webhook',
+        providerPayload: (event.data ?? {}) as Record<string, unknown>,
+        ipAddress: getClientIp(req),
+      });
+    }
+
+    res.json({ received: true });
+  } catch (err) {
+    console.error('Paystack webhook error:', err);
+    res.status(500).json({ error: 'Webhook processing error' });
+  }
+});
+
+app.post('/api/webhooks/flutterwave', async (req, res) => {
+  const hashHeader = req.headers['verif-hash'];
+  const hash = typeof hashHeader === 'string' ? hashHeader : undefined;
+
+  if (!verifyFlutterwaveWebhookHash(hash)) {
+    await writeAuditLog({
+      action: 'security.webhook.flutterwave_invalid_hash',
+      targetType: 'webhook',
+      targetId: 'flutterwave',
+      ipAddress: getClientIp(req),
+    });
+    res.status(401).json({ error: 'Invalid Flutterwave webhook signature' });
+    return;
+  }
+
+  try {
+    const body = req.body as {
+      event?: string;
+      data?: {
+        id?: number | string;
+        tx_ref?: string;
+        status?: string;
+        amount?: number;
+        currency?: string;
+        payment_type?: string;
+        processor_response?: string;
+      };
+    };
+
+    const reference = body?.data?.tx_ref;
+    if (!reference) {
+      res.json({ received: true });
+      return;
+    }
+
+    const fwStatus = String(body.data?.status || '').toLowerCase();
+    if (body.event === 'charge.completed' && fwStatus === 'successful') {
+      // Double-verify via Flutterwave verify API if secret key is present
+      let verifiedAmount = Math.round(Number(body.data?.amount || 0));
+      let verifiedCurrency = String(body.data?.currency || 'NGN').toUpperCase();
+      let providerPayload: Record<string, unknown> = (body.data ?? {}) as Record<string, unknown>;
+      if (process.env['FLUTTERWAVE_SECRET_KEY']?.trim()) {
+        const recheck = await verifyFlutterwavePayment(reference);
+        if (recheck.status !== 'success') {
+          res.json({ received: true });
+          return;
+        }
+        verifiedAmount = recheck.amountNgn;
+        verifiedCurrency = recheck.currency;
+        providerPayload = recheck.raw;
+      }
+
+      await fulfillVerifiedTransaction({
+        reference,
+        verifiedAmountNgn: verifiedAmount,
+        verifiedCurrency,
+        providerTxId: body.data?.id != null ? String(body.data.id) : null,
+        channel: String(body.data?.payment_type || 'card'),
+        providerPayload,
+        ipAddress: getClientIp(req),
+      });
+    } else if (fwStatus === 'failed' || fwStatus === 'cancelled') {
+      await recordFailedTransaction({
+        reference,
+        failureReason: body.data?.processor_response || 'Flutterwave webhook failed',
+        providerPayload: (body.data ?? {}) as Record<string, unknown>,
+        ipAddress: getClientIp(req),
+      });
+    }
+
+    res.json({ received: true });
+  } catch (err) {
+    console.error('Flutterwave webhook error:', err);
+    res.status(500).json({ error: 'Webhook processing error' });
+  }
+});
+
+// Digital Store & Entitlement-Gated Cosmetics
+app.get('/api/store/items', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const user = synced?.user ?? me;
+    const tier = user.subscriptionTier as SubscriptionTier;
+    const ownedIds = await getUserOwnedItemIds(me.id);
+
+    const rows = await db
+      .select()
+      .from(storeItems)
+      .where(eq(storeItems.active, true))
+      .orderBy(asc(storeItems.sortOrder));
+
+    const items = rows.map((row) => {
+      const owned = ownedIds.has(row.id);
+      const unlockedBySubscription =
+        row.includedInTier === 'plus' || row.includedInTier === 'pro'
+          ? isTierAtLeast(tier, row.includedInTier)
+          : false;
+      const accessible = owned || unlockedBySubscription;
+      const equipped =
+        row.id === user.equippedBadgeId ||
+        row.id === user.equippedFrameId ||
+        row.id === user.equippedEffectId ||
+        row.id === user.equippedThemeId;
+
+      return {
+        id: row.id,
+        category: row.category,
+        title: row.title,
+        description: row.description,
+        priceNgn: row.priceNgn,
+        includedInTier: row.includedInTier as 'plus' | 'pro' | null,
+        previewConfig: row.previewConfig,
+        owned,
+        unlockedBySubscription,
+        accessible,
+        equipped,
+      };
+    });
+
+    res.json({ items });
+  } catch (err) {
+    console.error('GET /api/store/items error:', err);
+    res.status(500).json({ error: 'Failed to load store catalog' });
+  }
+});
+
+app.post('/api/me/cosmetics', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
+  const schema = z.object({
+    slot: z.enum(['badge', 'frame', 'effect', 'theme']),
+    itemId: z.string().trim().max(80).nullable(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid cosmetic equip payload' });
+    return;
+  }
+
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const user = synced?.user ?? me;
+    const tier = user.subscriptionTier as SubscriptionTier;
+    const { slot, itemId } = parsed.data;
+
+    const categoryMap = {
+      badge: 'profile_badge',
+      frame: 'profile_frame',
+      effect: 'profile_effect',
+      theme: 'theme',
+    } as const;
+
+    if (itemId !== null) {
+      const [itemRow] = await db
+        .select()
+        .from(storeItems)
+        .where(eq(storeItems.id, itemId))
+        .limit(1);
+
+      if (!itemRow || itemRow.category !== categoryMap[slot]) {
+        res.status(404).json({ error: 'Store cosmetic item not found for this slot' });
+        return;
+      }
+
+      const ownedIds = await getUserOwnedItemIds(me.id);
+      const allowed = canUserAccessStoreItem({
+        tier,
+        ownedIds,
+        itemId: itemRow.id,
+        includedInTier: itemRow.includedInTier,
+      });
+
+      if (!allowed) {
+        res.status(403).json({
+          error: 'Purchase this item in the VibeChat Store or upgrade your subscription to equip it.',
+        });
+        return;
+      }
+    }
+
+    const updates: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
+    if (slot === 'badge') updates.equippedBadgeId = itemId;
+    if (slot === 'frame') updates.equippedFrameId = itemId;
+    if (slot === 'effect') updates.equippedEffectId = itemId;
+    if (slot === 'theme') updates.equippedThemeId = itemId;
+
+    const [updated] = await db.update(users).set(updates).where(eq(users.id, me.id)).returning();
+    res.json({
+      user: serializeSelf(updated, {
+        businessVerified: synced?.businessVerified ?? false,
+        businessName: synced?.businessName ?? null,
+      }),
+    });
+  } catch (err) {
+    console.error('POST /api/me/cosmetics error:', err);
+    res.status(500).json({ error: 'Failed to equip cosmetic' });
+  }
+});
+
+// VibeChat Pro Account Insights (Server-Enforced Pro Entitlement)
+app.get('/api/me/insights', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const user = synced?.user ?? me;
+    const tier = user.subscriptionTier as SubscriptionTier;
+
+    if (!isTierAtLeast(tier, 'pro')) {
+      res.status(403).json({
+        error: 'Advanced Account Insights requires an active VibeChat Pro subscription.',
+        requiredTier: 'pro',
+      });
+      return;
+    }
+
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+
+    const [totalMsgRow] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(messages)
+      .where(eq(messages.senderId, me.id));
+
+    const [msg30Row] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(messages)
+      .where(and(eq(messages.senderId, me.id), gte(messages.createdAt, thirtyDaysAgo)));
+
+    const memberRows = await db
+      .select({
+        convId: conversations.id,
+        type: conversations.type,
+        name: conversations.name,
+      })
+      .from(conversationMembers)
+      .innerJoin(conversations, eq(conversationMembers.conversationId, conversations.id))
+      .where(and(eq(conversationMembers.userId, me.id), eq(conversationMembers.status, 'active')));
+
+    const callRows = await db
+      .select({ durationSeconds: callLogs.durationSeconds })
+      .from(callLogs)
+      .where(or(eq(callLogs.callerId, me.id), eq(callLogs.calleeId, me.id)));
+
+    const [starRow] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(starredMessages)
+      .where(eq(starredMessages.userId, me.id));
+
+    const [statusRow] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(statuses)
+      .where(eq(statuses.userId, me.id));
+
+    const recentMessages = await db
+      .select({
+        createdAt: messages.createdAt,
+        conversationId: messages.conversationId,
+      })
+      .from(messages)
+      .where(and(eq(messages.senderId, me.id), gte(messages.createdAt, fourteenDaysAgo)));
+
+    const dailyMap = new Map<string, number>();
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
+      dailyMap.set(d, 0);
+    }
+    const convCounts = new Map<number, number>();
+    for (const m of recentMessages) {
+      const key = m.createdAt.toISOString().slice(0, 10);
+      if (dailyMap.has(key)) dailyMap.set(key, (dailyMap.get(key) ?? 0) + 1);
+      convCounts.set(m.conversationId, (convCounts.get(m.conversationId) ?? 0) + 1);
+    }
+
+    const convNameMap = new Map(memberRows.map((c) => [c.convId, { name: c.name || 'Chat', type: c.type }]));
+    const topConversations = Array.from(convCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([id, count]) => ({
+        id,
+        name: convNameMap.get(id)?.name || 'Direct Chat',
+        type: convNameMap.get(id)?.type || 'direct',
+        count,
+      }));
+
+    res.json({
+      insights: {
+        tier,
+        totalMessagesSent: totalMsgRow?.count ?? 0,
+        messagesLast30Days: msg30Row?.count ?? 0,
+        totalConversations: memberRows.length,
+        groupCount: memberRows.filter((c) => c.type === 'group' || c.type === 'community').length,
+        callsCount: callRows.length,
+        totalCallMinutes: Math.round(
+          callRows.reduce((sum, c) => sum + (c.durationSeconds || 0), 0) / 60
+        ),
+        starredCount: starRow?.count ?? 0,
+        statusesPosted: statusRow?.count ?? 0,
+        dailyActivity: Array.from(dailyMap.entries()).map(([date, count]) => ({ date, count })),
+        topConversations,
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/me/insights error:', err);
+    res.status(500).json({ error: 'Failed to load account insights' });
+  }
+});
+
+// Pro Group Management Insights
+app.get('/api/conversations/:id/insights', requireAuth, async (req: AuthRequest, res) => {
+  const convId = parseId(req.params.id);
+  if (!convId) {
+    res.status(400).json({ error: 'Invalid conversation ID' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    if (!isTierAtLeast(synced?.user?.subscriptionTier ?? 'free', 'pro')) {
+      res.status(403).json({ error: 'Group insights require VibeChat Pro.' });
+      return;
+    }
+    const member = await getMemberRecord(convId, me.id);
+    if (!member || member.status !== 'active' || (member.role !== 'owner' && member.role !== 'admin')) {
+      res.status(403).json({ error: 'Only group admins can view group insights.' });
+      return;
+    }
+
+    const weekAgo = new Date(Date.now() - 7 * 86_400_000);
+    const [totalRow] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(messages)
+      .where(eq(messages.conversationId, convId));
+    const [weekRow] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(messages)
+      .where(and(eq(messages.conversationId, convId), gte(messages.createdAt, weekAgo)));
+    const activeMembers = await db
+      .select({
+        senderId: messages.senderId,
+        displayName: users.displayName,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(messages)
+      .innerJoin(users, eq(messages.senderId, users.id))
+      .where(and(eq(messages.conversationId, convId), gte(messages.createdAt, weekAgo)))
+      .groupBy(messages.senderId, users.displayName)
+      .orderBy(desc(sql`count(*)`))
+      .limit(5);
+
+    res.json({
+      insights: {
+        totalMessages: totalRow?.count ?? 0,
+        weeklyMessages: weekRow?.count ?? 0,
+        topContributors: activeMembers,
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/conversations/:id/insights error:', err);
+    res.status(500).json({ error: 'Failed to load group insights' });
+  }
+});
+
+// ------------------------------------------------------------
+// PUBLIC DISCOVER ADVERTISEMENTS (NEVER SHOWN IN PRIVATE CHATS; HIDDEN FOR PLUS/PRO)
+// ------------------------------------------------------------
+app.get('/api/ads/discover', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const tier = (synced?.user?.subscriptionTier ?? me.subscriptionTier) as SubscriptionTier;
+
+    // VibeChat Plus and Pro enjoy a 100% advertisement-free experience
+    if (isTierAtLeast(tier, 'plus')) {
+      res.json({ ads: [], adFree: true });
+      return;
+    }
+
+    const now = new Date();
+    const rows = await db
+      .select()
+      .from(adCampaigns)
+      .where(
+        and(
+          eq(adCampaigns.status, 'active'),
+          lte(adCampaigns.startAt, now),
+          or(isNull(adCampaigns.endAt), gt(adCampaigns.endAt, now))!
+        )
+      )
+      .orderBy(desc(adCampaigns.createdAt))
+      .limit(6);
+
+    res.json({
+      adFree: false,
+      ads: rows.map((a) => ({
+        id: a.id,
+        title: a.title,
+        sponsorName: a.sponsorName,
+        headline: a.headline,
+        body: a.body,
+        bannerUrl: a.bannerUrl,
+        destinationUrl: a.destinationUrl,
+        ctaLabel: a.ctaLabel,
+        placement: a.placement,
+        status: a.status,
+        startAt: a.startAt.toISOString(),
+        endAt: a.endAt?.toISOString() ?? null,
+        impressionsCount: a.impressionsCount,
+        clicksCount: a.clicksCount,
+        budgetNgn: a.budgetNgn,
+        createdAt: a.createdAt.toISOString(),
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/ads/discover error:', err);
+    res.status(500).json({ error: 'Failed to load discover promotions' });
+  }
+});
+
+app.post('/api/ads/:id/impression', requireAuth, rateLimit(60), async (req: AuthRequest, res) => {
+  const adId = parseId(req.params.id);
+  if (!adId) {
+    res.status(400).json({ error: 'Invalid ad ID' });
+    return;
+  }
+  try {
+    await db
+      .update(adCampaigns)
+      .set({ impressionsCount: sql`${adCampaigns.impressionsCount} + 1` })
+      .where(eq(adCampaigns.id, adId));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/ads/:id/impression error:', err);
+    res.status(500).json({ error: 'Failed to record impression' });
+  }
+});
+
+app.post('/api/ads/:id/click', requireAuth, rateLimit(40), async (req: AuthRequest, res) => {
+  const adId = parseId(req.params.id);
+  if (!adId) {
+    res.status(400).json({ error: 'Invalid ad ID' });
+    return;
+  }
+  try {
+    await db
+      .update(adCampaigns)
+      .set({ clicksCount: sql`${adCampaigns.clicksCount} + 1` })
+      .where(eq(adCampaigns.id, adId));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/ads/:id/click error:', err);
+    res.status(500).json({ error: 'Failed to record click' });
+  }
+});
+
+// ------------------------------------------------------------
+// VIBECHAT BUSINESS ACCOUNTS
+// ------------------------------------------------------------
+const serializeBusinessProfile = (b: typeof businessProfiles.$inferSelect) => ({
+  id: b.id,
+  userId: b.userId,
+  businessName: b.businessName,
+  category: b.category,
+  description: b.description,
+  address: b.address,
+  website: b.website,
+  supportEmail: b.supportEmail,
+  phone: b.phone,
+  businessHours: b.businessHours,
+  planTier: b.planTier as 'none' | 'starter' | 'growth',
+  planStatus: b.planStatus as 'inactive' | 'active' | 'cancelled' | 'expired',
+  planExpiresAt: b.planExpiresAt?.toISOString() ?? null,
+  verificationStatus: b.verificationStatus as 'unverified' | 'pending' | 'verified' | 'rejected',
+  verificationNote: b.verificationNote,
+  greetingMessage: b.greetingMessage,
+  awayMessage: b.awayMessage,
+  quickReplies: b.quickReplies ?? [],
+  announcementText: b.announcementText,
+  announcementUpdatedAt: b.announcementUpdatedAt?.toISOString() ?? null,
+  accentColor: b.accentColor,
+  profileViews: b.profileViews,
+  inquiriesCount: b.inquiriesCount,
+  updatedAt: b.updatedAt.toISOString(),
+});
+
+app.get('/api/business/me', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    res.json({
+      business: synced?.businessProfile ? serializeBusinessProfile(synced.businessProfile) : null,
+      plans: BUSINESS_PLANS,
+    });
+  } catch (err) {
+    console.error('GET /api/business/me error:', err);
+    res.status(500).json({ error: 'Failed to load business profile' });
+  }
+});
+
+const upsertBusinessSchema = z.object({
+  businessName: z.string().trim().min(2).max(80),
+  category: z.string().trim().min(2).max(60).default('Retail & Commerce'),
+  description: z.string().trim().max(400).default(''),
+  address: z.string().trim().max(180).default(''),
+  website: z.string().trim().max(240).default(''),
+  supportEmail: z.string().trim().max(120).default(''),
+  phone: z.string().trim().max(32).default(''),
+  businessHours: z.string().trim().max(120).default('Mon–Sat · 9:00 AM – 6:00 PM'),
+  greetingMessage: z.string().trim().max(400).default(''),
+  awayMessage: z.string().trim().max(400).default(''),
+  quickReplies: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(40),
+        shortcut: z.string().trim().min(1).max(24),
+        text: z.string().trim().min(1).max(400),
+      })
+    )
+    .max(25)
+    .default([]),
+  announcementText: z.string().trim().max(500).default(''),
+  accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#25d366'),
+});
+
+app.put('/api/business/me', requireAuth, rateLimit(30), async (req: AuthRequest, res) => {
+  const parsed = upsertBusinessSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid business details' });
+    return;
+  }
+  if (parsed.data.website && !isSafeExternalUrl(parsed.data.website)) {
+    res.status(400).json({ error: 'Website URL must start with https:// or http://' });
+    return;
+  }
+
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const existing = synced?.businessProfile;
+    const hasPaidPlan = existing && existing.planStatus === 'active' && existing.planTier !== 'none';
+
+    if (!hasPaidPlan) {
+      res.status(403).json({
+        error: 'Subscribe to Business Starter (₦2,500/mo) or Business Growth (₦5,000/mo) to publish business tools.',
+      });
+      return;
+    }
+
+    const maxQuickReplies = existing.planTier === 'growth' ? 25 : 10;
+    const trimmedQuickReplies = parsed.data.quickReplies.slice(0, maxQuickReplies);
+    const announcementText =
+      existing.planTier === 'growth' ? parsed.data.announcementText : existing.announcementText;
+
+    const now = new Date();
+    const announcementChanged = announcementText !== existing.announcementText && announcementText.length > 0;
+
+    const [updated] = await db
+      .update(businessProfiles)
+      .set({
+        businessName: parsed.data.businessName,
+        category: parsed.data.category,
+        description: parsed.data.description,
+        address: parsed.data.address,
+        website: parsed.data.website,
+        supportEmail: parsed.data.supportEmail,
+        phone: parsed.data.phone,
+        businessHours: parsed.data.businessHours,
+        greetingMessage: parsed.data.greetingMessage,
+        awayMessage: parsed.data.awayMessage,
+        quickReplies: trimmedQuickReplies,
+        announcementText,
+        announcementUpdatedAt: announcementChanged ? now : existing.announcementUpdatedAt,
+        accentColor: parsed.data.accentColor,
+        updatedAt: now,
+      })
+      .where(eq(businessProfiles.id, existing.id))
+      .returning();
+
+    res.json({ business: serializeBusinessProfile(updated) });
+  } catch (err) {
+    console.error('PUT /api/business/me error:', err);
+    res.status(500).json({ error: 'Failed to save business profile' });
+  }
+});
+
+app.post('/api/business/verify-request', requireAuth, rateLimit(10), async (req: AuthRequest, res) => {
+  try {
+    const me = await resolveDbUser(req);
+    const synced = await syncUserMonetizationState(me.id);
+    const biz = synced?.businessProfile;
+    if (!biz || biz.planStatus !== 'active' || biz.planTier !== 'growth') {
+      res.status(403).json({
+        error: 'Business Verified badge review requires an active Business Verified Growth plan (₦5,000/mo).',
+      });
+      return;
+    }
+
+    const [updated] = await db
+      .update(businessProfiles)
+      .set({
+        verificationStatus: 'pending',
+        verificationNote: 'Submitted for verification review',
+        updatedAt: new Date(),
+      })
+      .where(eq(businessProfiles.id, biz.id))
+      .returning();
+
+    await writeAuditLog({
+      actorUserId: me.id,
+      action: 'business.verification_requested',
+      targetType: 'business_profile',
+      targetId: String(biz.id),
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({ business: serializeBusinessProfile(updated) });
+  } catch (err) {
+    console.error('POST /api/business/verify-request error:', err);
+    res.status(500).json({ error: 'Failed to request business verification' });
+  }
+});
+
+app.get('/api/business/user/:userId', requireAuth, async (req: AuthRequest, res) => {
+  const targetUserId = parseId(req.params.userId);
+  if (!targetUserId) {
+    res.status(400).json({ error: 'Invalid user ID' });
+    return;
+  }
+  try {
+    const me = await resolveDbUser(req);
+    const [biz] = await db
+      .select()
+      .from(businessProfiles)
+      .where(and(eq(businessProfiles.userId, targetUserId), eq(businessProfiles.planStatus, 'active')))
+      .limit(1);
+
+    if (!biz) {
+      res.json({ business: null });
+      return;
+    }
+
+    if (me.id !== targetUserId) {
+      await db
+        .update(businessProfiles)
+        .set({ profileViews: sql`${businessProfiles.profileViews} + 1` })
+        .where(eq(businessProfiles.id, biz.id));
+    }
+
+    res.json({ business: serializeBusinessProfile(biz) });
+  } catch (err) {
+    console.error('GET /api/business/user/:userId error:', err);
+    res.status(500).json({ error: 'Failed to fetch business profile' });
+  }
+});
+
+app.post('/api/business/user/:userId/inquiry', requireAuth, rateLimit(30), async (req: AuthRequest, res) => {
+  const targetUserId = parseId(req.params.userId);
+  if (!targetUserId) {
+    res.status(400).json({ error: 'Invalid user ID' });
+    return;
+  }
+  try {
+    await db
+      .update(businessProfiles)
+      .set({ inquiriesCount: sql`${businessProfiles.inquiriesCount} + 1` })
+      .where(and(eq(businessProfiles.userId, targetUserId), eq(businessProfiles.planStatus, 'active')));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('POST /api/business/user/:userId/inquiry error:', err);
+    res.status(500).json({ error: 'Failed to record inquiry' });
+  }
+});
+
+// Public business announcements showcase in Discover (only active Growth businesses with announcements)
+app.get('/api/business/announcements', requireAuth, async (_req: AuthRequest, res) => {
+  try {
+    const rows = await db
+      .select({
+        biz: businessProfiles,
+        ownerName: users.displayName,
+        ownerAvatar: users.avatarUrl,
+      })
+      .from(businessProfiles)
+      .innerJoin(users, eq(businessProfiles.userId, users.id))
+      .where(
+        and(
+          eq(businessProfiles.planStatus, 'active'),
+          eq(businessProfiles.planTier, 'growth'),
+          ne(businessProfiles.announcementText, '')
+        )
+      )
+      .orderBy(desc(businessProfiles.announcementUpdatedAt))
+      .limit(10);
+
+    res.json({
+      announcements: rows.map((r) => ({
+        userId: r.biz.userId,
+        businessName: r.biz.businessName,
+        category: r.biz.category,
+        verified: r.biz.verificationStatus === 'verified',
+        announcementText: r.biz.announcementText,
+        accentColor: r.biz.accentColor,
+        ownerAvatar: r.ownerAvatar,
+        updatedAt: (r.biz.announcementUpdatedAt || r.biz.updatedAt).toISOString(),
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/business/announcements error:', err);
+    res.status(500).json({ error: 'Failed to load business announcements' });
+  }
+});
+
+// ------------------------------------------------------------
+// ADMIN REVENUE DASHBOARD (STRICT RBAC PROTECTION)
+// ------------------------------------------------------------
+function parseDateRangeBounds(query: { range?: unknown; from?: unknown; to?: unknown }) {
+  const now = new Date();
+  const range = typeof query.range === 'string' ? query.range : '30d';
+  let start: Date | null = null;
+  let end: Date | null = null;
+
+  if (query.from && typeof query.from === 'string') {
+    const d = new Date(query.from);
+    if (!Number.isNaN(d.getTime())) start = d;
+  }
+  if (query.to && typeof query.to === 'string') {
+    const d = new Date(query.to);
+    if (!Number.isNaN(d.getTime())) {
+      d.setHours(23, 59, 59, 999);
+      end = d;
+    }
+  }
+
+  if (!start) {
+    if (range === '7d') start = new Date(now.getTime() - 7 * 86_400_000);
+    else if (range === '30d') start = new Date(now.getTime() - 30 * 86_400_000);
+    else if (range === '90d') start = new Date(now.getTime() - 90 * 86_400_000);
+  }
+  return { start, end };
+}
+
+app.get('/api/admin/overview', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+
+  try {
+    const { start, end } = parseDateRangeBounds(req.query);
+    const txConditions = [];
+    if (start) txConditions.push(gte(paymentTransactions.createdAt, start));
+    if (end) txConditions.push(lte(paymentTransactions.createdAt, end));
+
+    const allTx = await db
+      .select()
+      .from(paymentTransactions)
+      .where(txConditions.length > 0 ? and(...txConditions) : undefined)
+      .orderBy(asc(paymentTransactions.createdAt));
+
+    const allUsers = await db.select().from(users);
+    const allSubs = await db.select().from(subscriptions);
+    const allAds = await db.select().from(adCampaigns);
+    const allBiz = await db.select().from(businessProfiles);
+
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+
+    const successfulTx = allTx.filter((t) => t.status === 'success');
+    const totalRevenueNgn = successfulTx.reduce((s, t) => s + t.amountNgn, 0);
+
+    const allTimeSuccessfulMonth = await db
+      .select({ amountNgn: paymentTransactions.amountNgn })
+      .from(paymentTransactions)
+      .where(and(eq(paymentTransactions.status, 'success'), gte(paymentTransactions.createdAt, monthStart)));
+    const monthlyRevenueNgn = allTimeSuccessfulMonth.reduce((s, t) => s + t.amountNgn, 0);
+
+    const plusSubscribers = allUsers.filter(
+      (u) =>
+        u.subscriptionTier === 'plus' &&
+        (!u.subscriptionExpiresAt || u.subscriptionExpiresAt.getTime() > Date.now())
+    ).length;
+    const proSubscribers = allUsers.filter(
+      (u) =>
+        u.subscriptionTier === 'pro' &&
+        (!u.subscriptionExpiresAt || u.subscriptionExpiresAt.getTime() > Date.now())
+    ).length;
+
+    const failedPayments = allTx.filter((t) => t.status === 'failed').length;
+    const refundedPayments = allTx.filter((t) => t.status === 'refunded').length;
+    const cancellationsCount = allSubs.filter(
+      (s) => s.status === 'cancelled' || s.cancelAtPeriodEnd
+    ).length;
+
+    const storeTx = successfulTx.filter((t) => t.purpose === 'store_item');
+    const bizTx = successfulTx.filter((t) => t.purpose === 'business_plan');
+    const subTx = successfulTx.filter((t) => t.purpose === 'subscription');
+
+    const totalAdImpressions = allAds.reduce((s, a) => s + a.impressionsCount, 0);
+    const totalAdClicks = allAds.reduce((s, a) => s + a.clicksCount, 0);
+    const adCtrPercent =
+      totalAdImpressions > 0 ? Number(((totalAdClicks / totalAdImpressions) * 100).toFixed(2)) : 0;
+
+    const seriesMap = new Map<string, { revenueNgn: number; count: number }>();
+    for (const tx of successfulTx) {
+      const dateKey = tx.createdAt.toISOString().slice(0, 10);
+      const prev = seriesMap.get(dateKey) ?? { revenueNgn: 0, count: 0 };
+      seriesMap.set(dateKey, {
+        revenueNgn: prev.revenueNgn + tx.amountNgn,
+        count: prev.count + 1,
+      });
+    }
+
+    res.json({
+      overview: {
+        totalRevenueNgn,
+        monthlyRevenueNgn,
+        activeSubscribers: plusSubscribers + proSubscribers,
+        plusSubscribers,
+        proSubscribers,
+        freeUsers: Math.max(0, allUsers.length - (plusSubscribers + proSubscribers)),
+        totalTransactions: allTx.length,
+        successfulPayments: successfulTx.length,
+        failedPayments,
+        refundedPayments,
+        cancellationsCount,
+        storePurchasesCount: storeTx.length,
+        storeRevenueNgn: storeTx.reduce((s, t) => s + t.amountNgn, 0),
+        businessRevenueNgn: bizTx.reduce((s, t) => s + t.amountNgn, 0),
+        activeBusinessAccounts: allBiz.filter((b) => b.planStatus === 'active').length,
+        totalAdImpressions,
+        totalAdClicks,
+        adCtrPercent,
+        revenueSeries: Array.from(seriesMap.entries()).map(([date, val]) => ({
+          date,
+          revenueNgn: val.revenueNgn,
+          count: val.count,
+        })),
+        purposeBreakdown: [
+          {
+            purpose: 'Subscriptions',
+            revenueNgn: subTx.reduce((s, t) => s + t.amountNgn, 0),
+            count: subTx.length,
+          },
+          {
+            purpose: 'Digital Store',
+            revenueNgn: storeTx.reduce((s, t) => s + t.amountNgn, 0),
+            count: storeTx.length,
+          },
+          {
+            purpose: 'Business Accounts',
+            revenueNgn: bizTx.reduce((s, t) => s + t.amountNgn, 0),
+            count: bizTx.length,
+          },
+        ],
+      },
+    });
+  } catch (err) {
+    console.error('GET /api/admin/overview error:', err);
+    res.status(500).json({ error: 'Failed to load admin overview' });
+  }
+});
+
+app.get('/api/admin/transactions', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+
+  try {
+    const { start, end } = parseDateRangeBounds(req.query);
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const providerFilter = typeof req.query.provider === 'string' ? req.query.provider.trim() : '';
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+    const conditions = [];
+    if (start) conditions.push(gte(paymentTransactions.createdAt, start));
+    if (end) conditions.push(lte(paymentTransactions.createdAt, end));
+    if (statusFilter && ['pending', 'success', 'failed', 'refunded'].includes(statusFilter)) {
+      conditions.push(eq(paymentTransactions.status, statusFilter));
+    }
+    if (providerFilter && ['paystack', 'flutterwave'].includes(providerFilter)) {
+      conditions.push(eq(paymentTransactions.provider, providerFilter));
+    }
+
+    const rows = await db
+      .select({
+        tx: paymentTransactions,
+        userEmail: users.email,
+        userDisplayName: users.displayName,
+      })
+      .from(paymentTransactions)
+      .innerJoin(users, eq(paymentTransactions.userId, users.id))
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(desc(paymentTransactions.createdAt))
+      .limit(200);
+
+    const filtered = q
+      ? rows.filter(
+          (r) =>
+            r.tx.reference.toLowerCase().includes(q) ||
+            r.userEmail.toLowerCase().includes(q) ||
+            r.userDisplayName.toLowerCase().includes(q) ||
+            r.tx.targetId.toLowerCase().includes(q)
+        )
+      : rows;
+
+    res.json({
+      transactions: filtered.map((r) => ({
+        id: r.tx.id,
+        reference: r.tx.reference,
+        provider: r.tx.provider,
+        providerTxId: r.tx.providerTxId,
+        userId: r.tx.userId,
+        userEmail: r.userEmail,
+        userDisplayName: r.userDisplayName,
+        purpose: r.tx.purpose,
+        targetId: r.tx.targetId,
+        amountNgn: r.tx.amountNgn,
+        currency: r.tx.currency,
+        channel: r.tx.channel,
+        status: r.tx.status,
+        failureReason: r.tx.failureReason,
+        verifiedAt: r.tx.verifiedAt?.toISOString() ?? null,
+        refundedAt: r.tx.refundedAt?.toISOString() ?? null,
+        createdAt: r.tx.createdAt.toISOString(),
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/admin/transactions error:', err);
+    res.status(500).json({ error: 'Failed to load transaction ledger' });
+  }
+});
+
+app.post('/api/admin/transactions/:id/refund', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+
+  const txId = parseId(req.params.id);
+  if (!txId) {
+    res.status(400).json({ error: 'Invalid transaction ID' });
+    return;
+  }
+
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : 'Admin refund';
+  try {
+    const [txRow] = await db
+      .select()
+      .from(paymentTransactions)
+      .where(eq(paymentTransactions.id, txId))
+      .limit(1);
+
+    if (!txRow) {
+      res.status(404).json({ error: 'Transaction not found' });
+      return;
+    }
+
+    // Best-effort gateway refund call if configured
+    let gatewayRefunded = false;
+    if (txRow.provider === 'paystack') {
+      gatewayRefunded = await refundPaystackTransaction(
+        txRow.providerTxId || txRow.reference,
+        txRow.amountNgn
+      );
+    } else if (txRow.provider === 'flutterwave' && txRow.providerTxId) {
+      gatewayRefunded = await refundFlutterwaveTransaction(txRow.providerTxId, txRow.amountNgn);
+    }
+
+    const result = await revokeRefundedTransaction({
+      transactionId: txId,
+      actorUserId: admin.id,
+      reason,
+      ipAddress: getClientIp(req),
+    });
+    if (!result.ok) {
+      res.status(result.statusCode).json({ error: result.error });
+      return;
+    }
+
+    res.json({ transaction: result.transaction, gatewayRefunded });
+  } catch (err) {
+    console.error('POST /api/admin/transactions/:id/refund error:', err);
+    res.status(500).json({ error: 'Failed to process refund' });
+  }
+});
+
+// Admin Advertisement Campaigns
+const adCampaignSchema = z.object({
+  title: z.string().trim().min(2).max(80),
+  sponsorName: z.string().trim().min(2).max(60),
+  headline: z.string().trim().min(3).max(120),
+  body: z.string().trim().min(5).max(300),
+  bannerUrl: z.string().max(10_000_000).nullable().optional(),
+  destinationUrl: z.string().trim().min(8).max(400),
+  ctaLabel: z.string().trim().min(2).max(32).default('Learn more'),
+  status: z.enum(['active', 'paused', 'scheduled', 'ended']).default('active'),
+  startAt: z.string().optional(),
+  endAt: z.string().nullable().optional(),
+  budgetNgn: z.number().int().min(0).max(50_000_000).default(0),
+});
+
+app.get('/api/admin/ads', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const rows = await db.select().from(adCampaigns).orderBy(desc(adCampaigns.createdAt)).limit(100);
+    res.json({
+      ads: rows.map((a) => ({
+        id: a.id,
+        title: a.title,
+        sponsorName: a.sponsorName,
+        headline: a.headline,
+        body: a.body,
+        bannerUrl: a.bannerUrl,
+        destinationUrl: a.destinationUrl,
+        ctaLabel: a.ctaLabel,
+        placement: a.placement,
+        status: a.status,
+        startAt: a.startAt.toISOString(),
+        endAt: a.endAt?.toISOString() ?? null,
+        impressionsCount: a.impressionsCount,
+        clicksCount: a.clicksCount,
+        budgetNgn: a.budgetNgn,
+        createdAt: a.createdAt.toISOString(),
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/admin/ads error:', err);
+    res.status(500).json({ error: 'Failed to load ad campaigns' });
+  }
+});
+
+app.post('/api/admin/ads', requireAuth, rateLimit(30), async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+
+  const parsed = adCampaignSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid campaign payload' });
+    return;
+  }
+  if (!isSafeExternalUrl(parsed.data.destinationUrl)) {
+    res.status(400).json({ error: 'Destination URL must use https:// or http://' });
+    return;
+  }
+  if (!isSafeMediaUrl(parsed.data.bannerUrl)) {
+    res.status(400).json({ error: 'Unsupported banner URL' });
+    return;
+  }
+
+  try {
+    const startAt = parsed.data.startAt ? new Date(parsed.data.startAt) : new Date();
+    const endAt = parsed.data.endAt ? new Date(parsed.data.endAt) : null;
+    if (Number.isNaN(startAt.getTime()) || (endAt && Number.isNaN(endAt.getTime()))) {
+      res.status(400).json({ error: 'Invalid schedule dates' });
+      return;
+    }
+
+    const [created] = await db
+      .insert(adCampaigns)
+      .values({
+        createdById: admin.id,
+        title: parsed.data.title,
+        sponsorName: parsed.data.sponsorName,
+        headline: parsed.data.headline,
+        body: parsed.data.body,
+        bannerUrl: parsed.data.bannerUrl ?? null,
+        destinationUrl: parsed.data.destinationUrl,
+        ctaLabel: parsed.data.ctaLabel,
+        placement: 'discover',
+        status: parsed.data.status,
+        startAt,
+        endAt,
+        budgetNgn: parsed.data.budgetNgn,
+      })
+      .returning();
+
+    await writeAuditLog({
+      actorUserId: admin.id,
+      action: 'admin.ad.created',
+      targetType: 'ad_campaign',
+      targetId: String(created.id),
+      metadata: { title: created.title },
+      ipAddress: getClientIp(req),
+    });
+
+    res.status(201).json({ ad: created });
+  } catch (err) {
+    console.error('POST /api/admin/ads error:', err);
+    res.status(500).json({ error: 'Failed to create ad campaign' });
+  }
+});
+
+app.patch('/api/admin/ads/:id', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  const adId = parseId(req.params.id);
+  if (!adId) {
+    res.status(400).json({ error: 'Invalid ad ID' });
+    return;
+  }
+
+  const parsed = adCampaignSchema.partial().safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid campaign update' });
+    return;
+  }
+  if (parsed.data.destinationUrl && !isSafeExternalUrl(parsed.data.destinationUrl)) {
+    res.status(400).json({ error: 'Destination URL must use https:// or http://' });
+    return;
+  }
+  if (parsed.data.bannerUrl !== undefined && !isSafeMediaUrl(parsed.data.bannerUrl)) {
+    res.status(400).json({ error: 'Unsupported banner URL' });
+    return;
+  }
+
+  try {
+    const updates: Partial<typeof adCampaigns.$inferInsert> = { updatedAt: new Date() };
+    if (parsed.data.title !== undefined) updates.title = parsed.data.title;
+    if (parsed.data.sponsorName !== undefined) updates.sponsorName = parsed.data.sponsorName;
+    if (parsed.data.headline !== undefined) updates.headline = parsed.data.headline;
+    if (parsed.data.body !== undefined) updates.body = parsed.data.body;
+    if (parsed.data.bannerUrl !== undefined) updates.bannerUrl = parsed.data.bannerUrl;
+    if (parsed.data.destinationUrl !== undefined) updates.destinationUrl = parsed.data.destinationUrl;
+    if (parsed.data.ctaLabel !== undefined) updates.ctaLabel = parsed.data.ctaLabel;
+    if (parsed.data.status !== undefined) updates.status = parsed.data.status;
+    if (parsed.data.budgetNgn !== undefined) updates.budgetNgn = parsed.data.budgetNgn;
+    if (parsed.data.startAt !== undefined) updates.startAt = new Date(parsed.data.startAt);
+    if (parsed.data.endAt !== undefined) {
+      updates.endAt = parsed.data.endAt ? new Date(parsed.data.endAt) : null;
+    }
+
+    const [updated] = await db
+      .update(adCampaigns)
+      .set(updates)
+      .where(eq(adCampaigns.id, adId))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: 'Ad campaign not found' });
+      return;
+    }
+
+    await writeAuditLog({
+      actorUserId: admin.id,
+      action: 'admin.ad.updated',
+      targetType: 'ad_campaign',
+      targetId: String(adId),
+      metadata: { status: updated.status },
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({ ad: updated });
+  } catch (err) {
+    console.error('PATCH /api/admin/ads/:id error:', err);
+    res.status(500).json({ error: 'Failed to update ad campaign' });
+  }
+});
+
+app.delete('/api/admin/ads/:id', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  const adId = parseId(req.params.id);
+  if (!adId) {
+    res.status(400).json({ error: 'Invalid ad ID' });
+    return;
+  }
+  try {
+    await db.delete(adCampaigns).where(eq(adCampaigns.id, adId));
+    await writeAuditLog({
+      actorUserId: admin.id,
+      action: 'admin.ad.deleted',
+      targetType: 'ad_campaign',
+      targetId: String(adId),
+      ipAddress: getClientIp(req),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('DELETE /api/admin/ads/:id error:', err);
+    res.status(500).json({ error: 'Failed to delete ad campaign' });
+  }
+});
+
+// Admin Business Verification Queue
+app.get('/api/admin/businesses', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const rows = await db
+      .select({
+        biz: businessProfiles,
+        ownerEmail: users.email,
+        ownerName: users.displayName,
+      })
+      .from(businessProfiles)
+      .innerJoin(users, eq(businessProfiles.userId, users.id))
+      .orderBy(desc(businessProfiles.updatedAt))
+      .limit(100);
+
+    res.json({
+      businesses: rows.map((r) => ({
+        ...serializeBusinessProfile(r.biz),
+        ownerEmail: r.ownerEmail,
+        ownerName: r.ownerName,
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/admin/businesses error:', err);
+    res.status(500).json({ error: 'Failed to load business accounts' });
+  }
+});
+
+app.patch('/api/admin/businesses/:userId/verification', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+
+  const targetUserId = parseId(req.params.userId);
+  const schema = z.object({
+    status: z.enum(['verified', 'rejected', 'pending', 'unverified']),
+    note: z.string().trim().max(200).optional(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!targetUserId || !parsed.success) {
+    res.status(400).json({ error: 'Invalid verification decision' });
+    return;
+  }
+
+  try {
+    const [updated] = await db
+      .update(businessProfiles)
+      .set({
+        verificationStatus: parsed.data.status,
+        verificationNote: parsed.data.note || null,
+        updatedAt: new Date(),
+      })
+      .where(eq(businessProfiles.userId, targetUserId))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: 'Business profile not found' });
+      return;
+    }
+
+    await writeAuditLog({
+      actorUserId: admin.id,
+      action: 'admin.business.verification_updated',
+      targetType: 'business_profile',
+      targetId: String(updated.id),
+      metadata: { userId: targetUserId, status: parsed.data.status, note: parsed.data.note },
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({ business: serializeBusinessProfile(updated) });
+  } catch (err) {
+    console.error('PATCH /api/admin/businesses/:userId/verification error:', err);
+    res.status(500).json({ error: 'Failed to update business verification' });
+  }
+});
+
+// Admin Users & Audit Logs
+app.get('/api/admin/users', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const rows = await db.select().from(users).orderBy(desc(users.createdAt)).limit(150);
+    res.json({ users: rows.map((u) => serializeSelf(u)) });
+  } catch (err) {
+    console.error('GET /api/admin/users error:', err);
+    res.status(500).json({ error: 'Failed to load users' });
+  }
+});
+
+app.patch('/api/admin/users/:id/role', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  const targetId = parseId(req.params.id);
+  const schema = z.object({ role: z.enum(['user', 'admin']) });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!targetId || !parsed.success) {
+    res.status(400).json({ error: 'Invalid role payload' });
+    return;
+  }
+  if (targetId === admin.id && parsed.data.role !== 'admin') {
+    res.status(400).json({ error: 'Cannot remove your own admin role.' });
+    return;
+  }
+  try {
+    const [updated] = await db
+      .update(users)
+      .set({ role: parsed.data.role, updatedAt: new Date() })
+      .where(eq(users.id, targetId))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'User not found' });
+      return;
+    }
+    await writeAuditLog({
+      actorUserId: admin.id,
+      action: 'admin.user.role_changed',
+      targetType: 'user',
+      targetId: String(targetId),
+      metadata: { role: parsed.data.role },
+      ipAddress: getClientIp(req),
+    });
+    res.json({ user: serializeSelf(updated) });
+  } catch (err) {
+    console.error('PATCH /api/admin/users/:id/role error:', err);
+    res.status(500).json({ error: 'Failed to update user role' });
+  }
+});
+
+app.get('/api/admin/audit-logs', requireAuth, async (req: AuthRequest, res) => {
+  const admin = await requireAdminUser(req, res);
+  if (!admin) return;
+  try {
+    const rows = await db
+      .select({
+        log: auditLogs,
+        actorEmail: users.email,
+      })
+      .from(auditLogs)
+      .leftJoin(users, eq(auditLogs.actorUserId, users.id))
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(120);
+
+    res.json({
+      logs: rows.map((r) => ({
+        id: r.log.id,
+        actorUserId: r.log.actorUserId,
+        actorEmail: r.actorEmail ?? 'system',
+        action: r.log.action,
+        targetType: r.log.targetType,
+        targetId: r.log.targetId,
+        metadata: r.log.metadata,
+        ipAddress: r.log.ipAddress,
+        createdAt: r.log.createdAt.toISOString(),
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/admin/audit-logs error:', err);
+    res.status(500).json({ error: 'Failed to load audit logs' });
+  }
+});
+
 // ------------------------------------------------------------
 // HTTP SERVER + WEBSOCKETS (REAL-TIME MESSAGING & WEBRTC SIGNALING)
 // ------------------------------------------------------------
@@ -4636,14 +8229,27 @@ wss.on('connection', async (ws, req) => {
       ws.close(4001, 'Missing auth token');
       return;
     }
-    const decoded = await adminAuth.verifyIdToken(token);
-    const dbUser = await getOrCreateUser({
-      uid: decoded.uid,
-      email: decoded.email ?? '',
-      phone: typeof decoded.phone_number === 'string' ? decoded.phone_number : undefined,
-      displayName: typeof decoded.name === 'string' ? decoded.name : undefined,
-      avatarUrl: typeof decoded.picture === 'string' ? decoded.picture : undefined,
-    });
+    let dbUser;
+    if (isLinkedDeviceToken(token)) {
+      const verified = await verifyLinkedDeviceToken(token);
+      if (!verified) {
+        ws.close(4003, 'Linked device expired or revoked');
+        return;
+      }
+      dbUser = await getOrCreateUser({
+        uid: verified.uid,
+        email: verified.email,
+      });
+    } else {
+      const decoded = await adminAuth.verifyIdToken(token);
+      dbUser = await getOrCreateUser({
+        uid: decoded.uid,
+        email: decoded.email ?? '',
+        phone: typeof decoded.phone_number === 'string' ? decoded.phone_number : undefined,
+        displayName: typeof decoded.name === 'string' ? decoded.name : undefined,
+        avatarUrl: typeof decoded.picture === 'string' ? decoded.picture : undefined,
+      });
+    }
     authedUserId = dbUser.id;
     authedName = dbUser.displayName;
     authedAvatar = dbUser.avatarUrl ?? null;
@@ -4775,6 +8381,8 @@ wss.on('connection', async (ws, req) => {
           void sendBackgroundPushToUsers([toUserId], {
             title: isVideo ? 'Incoming video call' : 'Incoming voice call',
             body: `${authedName} is calling you on VibeChat`,
+            senderName: authedName,
+            senderAvatar: authedAvatar,
             tag: `vibechat-call-${authedUserId}`,
           });
         }
@@ -4838,6 +8446,8 @@ wss.on('connection', async (ws, req) => {
                 : `${convName} is in a Voice call`,
               body: `${authedName} started a call — Join Now`,
               conversationId: convId,
+              senderName: authedName,
+              senderAvatar: authedAvatar,
               tag: `vibechat-group-call-${convId}`,
             });
           }
@@ -4868,6 +8478,12 @@ wss.on('connection', async (ws, req) => {
 
 // Mount Vite middleware in development or static dist/ in production
 async function start() {
+  try {
+    await seedDefaultStoreItems();
+  } catch (seedErr) {
+    console.error('seedDefaultStoreItems warning:', seedErr);
+  }
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

@@ -20,7 +20,7 @@ interface VoicePlaybackContextValue {
   currentTime: number;
   duration: number;
   speed: PlaybackSpeed;
-  playTrack: (track: VoiceTrack) => Promise<void>;
+  playTrack: (track: VoiceTrack) => Promise<boolean>;
   togglePlayPause: () => Promise<void>;
   seek: (seconds: number) => void;
   cycleSpeed: () => PlaybackSpeed;
@@ -106,36 +106,40 @@ export const VoicePlaybackProvider: React.FC<{ children: React.ReactNode }> = ({
   }, []);
 
   const playTrack = useCallback(
-    async (next: VoiceTrack) => {
+    async (next: VoiceTrack): Promise<boolean> => {
       const el = audioRef.current;
-      if (!el) return;
-      const same = trackRef.current?.id === next.id && el.src === next.src;
+      if (!el || !next.src) return false;
+      const same = trackRef.current?.id === next.id && trackRef.current?.src === next.src;
       if (same) {
         if (!el.paused) {
           el.pause();
           setPlaying(false);
-        } else {
-          el.playbackRate = speed;
-          try {
-            await el.play();
-            setPlaying(true);
-          } catch {
-            setPlaying(false);
-          }
+          return true;
         }
-        return;
+        el.playbackRate = speed;
+        try {
+          await el.play();
+          setPlaying(true);
+          return true;
+        } catch {
+          setPlaying(false);
+          return false;
+        }
       }
+      el.pause();
       setTrack(next);
       setCurrentTime(0);
       setDuration(next.durationSec && next.durationSec > 0 ? next.durationSec : 0);
       el.src = next.src;
-      el.currentTime = 0;
+      el.load();
       el.playbackRate = speed;
       try {
         await el.play();
         setPlaying(true);
+        return true;
       } catch {
         setPlaying(false);
+        return false;
       }
     },
     [speed]
@@ -163,8 +167,12 @@ export const VoicePlaybackProvider: React.FC<{ children: React.ReactNode }> = ({
     if (!el) return;
     const max = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
     const target = Math.max(0, max > 0 ? Math.min(max, seconds) : seconds);
-    el.currentTime = target;
-    setCurrentTime(target);
+    try {
+      el.currentTime = target;
+      setCurrentTime(target);
+    } catch {
+      // Ignore seek before metadata is ready
+    }
   }, [duration]);
 
   const cycleSpeed = useCallback((): PlaybackSpeed => {
@@ -197,7 +205,8 @@ export const VoicePlaybackProvider: React.FC<{ children: React.ReactNode }> = ({
     >
       <audio
         ref={audioRef}
-        preload="metadata"
+        preload="auto"
+        playsInline
         className="hidden"
         onLoadedMetadata={(e) => {
           const d = e.currentTarget.duration;
@@ -212,6 +221,7 @@ export const VoicePlaybackProvider: React.FC<{ children: React.ReactNode }> = ({
         }}
         onPause={() => setPlaying(false)}
         onPlay={() => setPlaying(true)}
+        onError={() => setPlaying(false)}
       />
       {children}
     </VoicePlaybackContext.Provider>

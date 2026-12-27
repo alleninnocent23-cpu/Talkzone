@@ -26,6 +26,7 @@ import { getApiBaseUrl, resolveApiUrl, resolveLiveServerBase } from './endpoints
 const ACCOUNT_SLOTS = ['default', 'slot_2', 'slot_3', 'slot_4'] as const;
 const ACTIVE_SLOT_KEY = 'vibechat_active_account_slot_v1';
 const SAVED_ACCOUNTS_KEY = 'vibechat_saved_accounts_v1';
+const LINKED_SESSION_KEY = 'vibechat_linked_session_v1';
 
 export interface SavedAccountEntry {
   slotId: string;
@@ -34,6 +35,58 @@ export interface SavedAccountEntry {
   displayName: string;
   avatarUrl: string | null;
   lastUsedAt: number;
+}
+
+export interface LinkedSessionEntry {
+  deviceToken: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  avatarUrl: string | null;
+}
+
+export function getLinkedSession(): LinkedSessionEntry | null {
+  try {
+    const raw = localStorage.getItem(LINKED_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LinkedSessionEntry>;
+    if (
+      parsed &&
+      typeof parsed.deviceToken === 'string' &&
+      parsed.deviceToken.startsWith('vc_dev_') &&
+      typeof parsed.uid === 'string' &&
+      parsed.uid.length > 0
+    ) {
+      return {
+        deviceToken: parsed.deviceToken,
+        uid: parsed.uid,
+        email: typeof parsed.email === 'string' ? parsed.email : '',
+        displayName: typeof parsed.displayName === 'string' ? parsed.displayName : 'VibeChat User',
+        avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl : null,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function saveLinkedSession(session: LinkedSessionEntry): void {
+  try {
+    localStorage.setItem(LINKED_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore
+  }
+  emitActiveAccountChange();
+}
+
+export function clearLinkedSession(): void {
+  try {
+    localStorage.removeItem(LINKED_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+  emitActiveAccountChange();
 }
 
 const app = getApps().find((a) => a.name === '[DEFAULT]') || initializeApp(firebaseConfig);
@@ -550,6 +603,19 @@ export async function registerWithEmail(
 }
 
 export const logOut = async () => {
+  const linked = getLinkedSession();
+  if (linked) {
+    try {
+      await fetch(resolveApiUrl('/api/auth/link/revoke'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${linked.deviceToken}` },
+      });
+    } catch {
+      // ignore network errors during logout
+    }
+    clearLinkedSession();
+    return;
+  }
   const activeSlot = getActiveAccountSlotId();
   await removeSavedAccountSlot(activeSlot);
 };
@@ -570,6 +636,10 @@ export async function sendPhoneOtp(
 export type { ConfirmationResult, RecaptchaVerifier };
 
 export async function getIdToken(): Promise<string | null> {
+  const linked = getLinkedSession();
+  if (linked?.deviceToken) {
+    return linked.deviceToken;
+  }
   const activeAuth = getActiveAuth();
   await activeAuth.authStateReady();
   const user = activeAuth.currentUser;
@@ -578,6 +648,19 @@ export async function getIdToken(): Promise<string | null> {
 }
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const linked = getLinkedSession();
+  if (linked?.deviceToken) {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', `Bearer ${linked.deviceToken}`);
+    if (typeof init.body === 'string' && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    const res = await fetch(resolveApiUrl(input), { ...init, headers });
+    if (res.status === 401) {
+      clearLinkedSession();
+    }
+    return res;
+  }
   const activeAuth = getActiveAuth();
   await activeAuth.authStateReady();
   const user = activeAuth.currentUser;

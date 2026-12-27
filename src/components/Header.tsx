@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import {
-  Camera,
+  ShoppingBag,
   Plus,
   MoreHorizontal,
   Bell,
@@ -194,7 +194,7 @@ interface TopActionBarProps {
   isOnline?: boolean;
   profileFrame?: AvatarFrame;
   onNewChat: () => void;
-  onOpenCamera: () => void;
+  onOpenStore: () => void;
   onOpenProfile: () => void;
   onOpenLogo: () => void;
   savedAccountsCount?: number;
@@ -220,7 +220,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
   isOnline = true,
   profileFrame,
   onNewChat,
-  onOpenCamera,
+  onOpenStore,
   onOpenProfile,
   onOpenLogo,
   savedAccountsCount = 1,
@@ -372,7 +372,7 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
         )}
       </button>
 
-      {/* Top circular icons: More (left), Camera & Solid White Plus (right) */}
+      {/* Top circular icons: More (left), Store & Solid White Plus (right) */}
       <div
         className="pointer-events-auto absolute inset-0 flex items-center justify-between px-4"
         style={{ height: `${BAR_HEIGHT}px` }}
@@ -486,11 +486,12 @@ export const TopActionBar: React.FC<TopActionBarProps> = ({
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={onOpenCamera}
-            aria-label="Open camera"
+            onClick={onOpenStore}
+            aria-label="Open VibeChat Store"
+            title="VibeChat Store"
             className="w-10 h-10 rounded-full liquid-glass-btn flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#25d366]"
           >
-            <Camera className="w-[18px] h-[18px] text-white" />
+            <ShoppingBag className="w-[18px] h-[18px] text-white" />
           </button>
 
           <button

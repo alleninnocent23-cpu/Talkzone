@@ -763,19 +763,37 @@ export const MediaPreviewModal: React.FC<{
         const it = items[i];
         if (it.kind === 'image') {
           const pendingCrop = i === activeIdx && tool === 'crop' ? cropRect : null;
-          const { dataUrl, blob } = await exportEditedImage(it, pendingCrop);
-          const cleanName = it.file.name.replace(/\.[^.]+$/, '') || 'photo';
-          const outFile = new File([blob], `${cleanName}.jpg`, { type: 'image/jpeg' });
-          prepared.push({
-            file: outFile,
-            kind: 'image',
-            caption: it.caption.trim(),
-            viewOnce,
-            dataUrl,
-            blob,
-            mime: 'image/jpeg',
-            fileName: outFile.name,
-          });
+          const wasEdited =
+            Boolean(pendingCrop) ||
+            it.strokes.length > 0 ||
+            it.textOverlays.length > 0 ||
+            Boolean(it.workingDataUrl && it.originalDataUrl && it.workingDataUrl !== it.originalDataUrl);
+
+          if (!wasEdited && items.length > 1) {
+            // Pass unedited batch images directly so up to 1,000 images never freeze or OOM RAM
+            prepared.push({
+              file: it.file,
+              kind: 'image',
+              caption: it.caption.trim(),
+              viewOnce,
+              mime: it.file.type || 'image/jpeg',
+              fileName: it.file.name || `photo-${i + 1}.jpg`,
+            });
+          } else {
+            const { dataUrl, blob } = await exportEditedImage(it, pendingCrop);
+            const cleanName = it.file.name.replace(/\.[^.]+$/, '') || 'photo';
+            const outFile = new File([blob], `${cleanName}.jpg`, { type: 'image/jpeg' });
+            prepared.push({
+              file: outFile,
+              kind: 'image',
+              caption: it.caption.trim(),
+              viewOnce,
+              dataUrl,
+              blob,
+              mime: 'image/jpeg',
+              fileName: outFile.name,
+            });
+          }
         } else {
           prepared.push({
             file: it.file,
@@ -1397,62 +1415,82 @@ export const MediaPreviewModal: React.FC<{
 
       {/* Multi-file strip + View-once banner + Caption + View-once Toggle + Send */}
       <div className="shrink-0 px-3 pt-2 pb-3 bg-gradient-to-t from-black via-black/90 to-transparent space-y-2">
-        {items.length > 1 && (
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-            {items.map((it, idx) => (
-              <div key={it.id} className="relative shrink-0">
+        {items.length > 1 && (() => {
+          const maxThumbs = 36;
+          const half = Math.floor(maxThumbs / 2);
+          const start = items.length > maxThumbs ? Math.max(0, Math.min(items.length - maxThumbs, activeIdx - half)) : 0;
+          const end = Math.min(items.length, start + maxThumbs);
+          const visibleItems = items.slice(start, end);
+          return (
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+              {start > 0 && (
+                <span className="shrink-0 px-2 py-1 rounded-lg bg-white/[0.08] text-[10.5px] font-medium text-zinc-300 tabular-nums">
+                  +{start}
+                </span>
+              )}
+              {visibleItems.map((it, offsetIdx) => {
+                const idx = start + offsetIdx;
+                return (
+                  <div key={it.id} className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTool('idle');
+                        setSelectedTextId(null);
+                        setActiveIdx(idx);
+                      }}
+                      className={`w-12 h-12 rounded-xl overflow-hidden border-2 block ${
+                        idx === activeIdx ? 'border-[#25d366]' : 'border-white/20 opacity-70'
+                      }`}
+                    >
+                      {it.kind === 'image' ? (
+                        <img
+                          src={it.workingDataUrl || it.previewUrl}
+                          alt=""
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-zinc-900 flex items-center justify-center">
+                          <Film className="w-5 h-5 text-zinc-300" />
+                        </div>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Remove media"
+                      onClick={() => {
+                        if (items.length === 1) {
+                          onCancel();
+                          return;
+                        }
+                        setItems((prev) => prev.filter((_, i) => i !== idx));
+                        setActiveIdx((cur) => Math.max(0, Math.min(cur, items.length - 2)));
+                      }}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-black/90 border border-white/25 text-white flex items-center justify-center"
+                    >
+                      <Trash2 className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                );
+              })}
+              {end < items.length && (
+                <span className="shrink-0 px-2 py-1 rounded-lg bg-white/[0.08] text-[10.5px] font-medium text-zinc-300 tabular-nums">
+                  +{items.length - end}
+                </span>
+              )}
+              {onAddMoreFiles && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setTool('idle');
-                    setSelectedTextId(null);
-                    setActiveIdx(idx);
-                  }}
-                  className={`w-12 h-12 rounded-xl overflow-hidden border-2 block ${
-                    idx === activeIdx ? 'border-[#25d366]' : 'border-white/20 opacity-70'
-                  }`}
+                  onClick={() => addMoreInputRef.current?.click()}
+                  aria-label="Add more media"
+                  className="w-12 h-12 rounded-xl border border-dashed border-white/30 bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 flex items-center justify-center shrink-0"
                 >
-                  {it.kind === 'image' ? (
-                    <img
-                      src={it.workingDataUrl || it.previewUrl}
-                      alt=""
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-zinc-900 flex items-center justify-center">
-                      <Film className="w-5 h-5 text-zinc-300" />
-                    </div>
-                  )}
+                  <Plus className="w-5 h-5" />
                 </button>
-                <button
-                  type="button"
-                  aria-label="Remove media"
-                  onClick={() => {
-                    if (items.length === 1) {
-                      onCancel();
-                      return;
-                    }
-                    setItems((prev) => prev.filter((_, i) => i !== idx));
-                    setActiveIdx((cur) => Math.max(0, Math.min(cur, items.length - 2)));
-                  }}
-                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-black/90 border border-white/25 text-white flex items-center justify-center"
-                >
-                  <Trash2 className="w-2.5 h-2.5" />
-                </button>
-              </div>
-            ))}
-            {onAddMoreFiles && (
-              <button
-                type="button"
-                onClick={() => addMoreInputRef.current?.click()}
-                aria-label="Add more media"
-                className="w-12 h-12 rounded-xl border border-dashed border-white/30 bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 flex items-center justify-center shrink-0"
-              >
-                <Plus className="w-5 h-5" />
-              </button>
-            )}
-          </div>
-        )}
+              )}
+            </div>
+          );
+        })()}
 
         {(viewOnceBanner || viewOnce) && (
           <div className="flex justify-center">

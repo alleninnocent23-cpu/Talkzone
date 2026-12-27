@@ -103,7 +103,7 @@ export function resolveMediaUrl(url?: string | null): string {
   ) {
     return trimmed;
   }
-  if (trimmed.startsWith('/uploads/')) {
+  if (trimmed.startsWith('/uploads/') || trimmed.startsWith('/api/media/profiles/')) {
     return resolveApiUrl(trimmed);
   }
   return trimmed;

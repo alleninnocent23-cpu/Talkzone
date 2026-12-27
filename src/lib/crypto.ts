@@ -655,3 +655,65 @@ export async function importCryptoBundle(
     publicKeyJwk: nextRing.active.publicKeyJwk,
   };
 }
+
+export type SyncedKeyRing = StoredKeyRing;
+
+export function notifyKeyRingUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('vibechat:keyring-updated'));
+  }
+}
+
+export async function exportKeyRingSnapshot(uid?: string | null): Promise<SyncedKeyRing | null> {
+  const targetUid = (uid || activeUid || 'default').trim() || 'default';
+  if (hydratedForUid !== targetUid) {
+    await hydrateCryptoStore(targetUid);
+  }
+  const ring = memoryKeyRings.get(targetUid) || readLocalKeyRing(targetUid);
+  if (!ring?.active) return null;
+  return {
+    active: ring.active,
+    history: uniqueKeyPairs(ring.history || []).slice(0, 16),
+  };
+}
+
+export async function mergeSyncedKeyRing(
+  uid: string | null | undefined,
+  remoteRing: SyncedKeyRing | null | undefined
+): Promise<{ ring: SyncedKeyRing | null; changed: boolean }> {
+  const targetUid = (uid || activeUid || 'default').trim() || 'default';
+  if (hydratedForUid !== targetUid) {
+    await hydrateCryptoStore(targetUid);
+  }
+  const local = memoryKeyRings.get(targetUid) || readLocalKeyRing(targetUid);
+  if (!remoteRing?.active?.publicKeyJwk?.x || !remoteRing?.active?.privateKeyJwk?.d) {
+    return { ring: local, changed: false };
+  }
+
+  const allLocal = local ? uniqueKeyPairs([local.active, ...(local.history || [])]) : [];
+  const allRemote = uniqueKeyPairs([remoteRing.active, ...(remoteRing.history || [])]);
+  const localIds = new Set(allLocal.map(keyIdOf));
+  const hasNewRemoteKeys = allRemote.some((kp) => !localIds.has(keyIdOf(kp)));
+
+  // Prefer the synced remote active key so all devices converge on the same active key
+  // while keeping every historical key from both local and remote devices.
+  const active = remoteRing.active;
+  const mergedHistory = uniqueKeyPairs([...allRemote, ...allLocal])
+    .filter((kp) => keyIdOf(kp) !== keyIdOf(active))
+    .slice(0, 16);
+
+  const remoteChanged =
+    !local ||
+    keyIdOf(local.active) !== keyIdOf(active) ||
+    hasNewRemoteKeys ||
+    mergedHistory.length !== (local.history?.length ?? 0);
+
+  const nextRing: StoredKeyRing = { active, history: mergedHistory };
+  if (remoteChanged) {
+    derivedAesKeyCache.clear();
+    writeKeyRing(targetUid, nextRing);
+    notifyKeyRingUpdated();
+  }
+  return { ring: nextRing, changed: remoteChanged };
+}
+
