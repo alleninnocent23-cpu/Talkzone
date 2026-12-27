@@ -330,11 +330,11 @@ jobs:
         run: |
           ls -lh release-assets/
           NOTES="Latest VibeChat Desktop builds (Windows Setup .exe, Windows Portable .exe, Linux AppImage, and optional macOS DMG/ZIP). Open VibeChat Desktop and scan the QR code from Settings -> Linked devices on your phone to sign in."
-          if gh release view desktop-latest >/dev/null 2>&1; then
-            gh release upload desktop-latest release-assets/* --clobber
-            gh release edit desktop-latest --title "VibeChat Desktop (PC)" --notes "$NOTES"
+          if gh release view desktop-latest --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload desktop-latest release-assets/* --repo "$REPO" --clobber
+            gh release edit desktop-latest --repo "$REPO" --title "VibeChat Desktop (PC)" --notes "$NOTES"
           else
-            gh release create desktop-latest release-assets/* \
+            gh release create desktop-latest release-assets/* --repo "$REPO" \
               --title "VibeChat Desktop (PC)" \
               --notes "$NOTES" \
               --target "$SHA"
