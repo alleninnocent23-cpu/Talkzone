@@ -20,6 +20,9 @@ function isNativeAppOrigin(): boolean {
   const origin = window.location?.origin || '';
   return (
     origin.startsWith('capacitor://') ||
+    origin.startsWith('tauri://') ||
+    origin === 'https://tauri.localhost' ||
+    origin === 'http://tauri.localhost' ||
     origin === 'https://localhost' ||
     origin === 'http://localhost' ||
     origin === 'file://'

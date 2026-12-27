@@ -3,7 +3,7 @@ import { Browser } from '@capacitor/browser';
 import { resolveApiUrl } from './endpoints';
 
 const INSTALLED_BUILD_KEY = 'vibechat_installed_build_v1';
-const SHELL_CACHE_NAME = 'vibechat-shell-v3';
+const SHELL_CACHE_NAME = 'vibechat-shell-v5';
 
 export interface AppVersionManifest {
   version: string;
@@ -88,7 +88,10 @@ export async function registerOfflineServiceWorker(): Promise<ServiceWorkerRegis
     const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
     // On the very first online visit, cache the active app shell & hashed JS/CSS
     // immediately so every subsequent launch works offline even without reloading first.
-    if (getCurrentBuildId() !== 'dev' && (typeof navigator === 'undefined' || navigator.onLine)) {
+    if (
+      getCurrentBuildId() !== 'dev' &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
       const urls: string[] = [
         '/',
         '/index.html',

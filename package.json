@@ -1,9 +1,8 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
-  "main": "electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
@@ -12,8 +11,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "android:sync": "npm run build && npx cap sync android",
-    "desktop:dev": "electron electron/main.cjs",
-    "desktop:build": "npm run build && electron-builder"
+    "desktop:dev": "npx --yes @tauri-apps/cli@^2 dev",
+    "desktop:build": "npx --yes @tauri-apps/cli@^2 build"
   },
   "dependencies": {
     "@capacitor/android": "^9.2.0",
@@ -56,39 +55,5 @@
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
     "@types/express": "^4.17.21"
-  },
-  "build": {
-    "appId": "com.vibechat.desktop",
-    "productName": "VibeChat",
-    "files": [
-      "dist/**/*",
-      "electron/**/*"
-    ],
-    "directories": {
-      "output": "release"
-    },
-    "mac": {
-      "category": "public.app-category.social-networking",
-      "icon": "electron/icon.png",
-      "target": ["dmg", "zip"]
-    },
-    "win": {
-      "icon": "electron/icon.ico",
-      "target": ["nsis", "portable"]
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "artifactName": "VibeChat-Setup-${version}.${ext}"
-    },
-    "portable": {
-      "artifactName": "VibeChat-Portable-${version}.${ext}"
-    },
-    "linux": {
-      "category": "Network",
-      "icon": "electron/icon.png",
-      "target": ["AppImage"],
-      "artifactName": "VibeChat-${version}.${ext}"
-    }
   }
 }
