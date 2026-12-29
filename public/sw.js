@@ -170,9 +170,15 @@ async function showNotificationWithFallback(title, options) {
   try {
     await self.registration.showNotification(title, options);
   } catch {
-    const safeOptions = { ...options };
-    delete safeOptions.actions;
-    await self.registration.showNotification(title, safeOptions);
+    try {
+      const noActions = { ...options };
+      delete noActions.actions;
+      await self.registration.showNotification(title, noActions);
+    } catch {
+      const safe = { ...options, icon: ICON_URL };
+      delete safe.actions;
+      await self.registration.showNotification(title, safe);
+    }
   }
 }
 
@@ -187,7 +193,11 @@ function resolveNotificationIcon(rawUrl) {
     trimmed.startsWith('/uploads/') ||
     trimmed.startsWith('/assets/')
   ) {
-    return trimmed;
+    try {
+      return new URL(trimmed, self.location.origin).href;
+    } catch {
+      return trimmed;
+    }
   }
   try {
     const parsed = new URL(trimmed);
@@ -288,6 +298,13 @@ self.addEventListener('push', (event) => {
       const notifIcon = resolveNotificationIcon(
         payload.senderAvatar || prevData.senderAvatar || null
       );
+      const absoluteBadge = (() => {
+        try {
+          return new URL(BADGE_URL, self.location.origin).href;
+        } catch {
+          return BADGE_URL;
+        }
+      })();
       const quickReplies =
         payload.quickReplies.length > 0
           ? payload.quickReplies
@@ -328,7 +345,7 @@ self.addEventListener('push', (event) => {
       await showNotificationWithFallback(displayTitle, {
         body: displayBody,
         icon: notifIcon,
-        badge: BADGE_URL,
+        badge: absoluteBadge,
         tag: payload.tag,
         renotify: true,
         silent: false,

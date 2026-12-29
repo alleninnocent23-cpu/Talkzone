@@ -3,9 +3,8 @@ import { sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 
 export const LINKED_DEVICE_PREFIX = 'vc_dev_';
-const PAIRING_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const PAIRING_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEVICE_TOKEN_TTL_DAYS = 90;
-const MAX_PENDING_PAIRINGS = 500;
 
 export interface LinkedUserInfo {
   userId: number;
@@ -13,19 +12,6 @@ export interface LinkedUserInfo {
   email: string;
   displayName: string;
   avatarUrl: string | null;
-}
-
-interface PendingPairingSession {
-  sessionId: string;
-  pollSecretHash: string;
-  qrSecretHash: string;
-  pairingCode: string;
-  deviceLabel: string;
-  createdAt: number;
-  expiresAt: number;
-  status: 'pending' | 'approved';
-  approvedDeviceToken?: string;
-  approvedUser?: LinkedUserInfo;
 }
 
 interface CachedLinkedToken {
@@ -36,7 +22,6 @@ interface CachedLinkedToken {
   expiresAtMs: number;
 }
 
-const pendingPairings = new Map<string, PendingPairingSession>();
 const tokenCache = new Map<string, CachedLinkedToken>();
 let tableReadyPromise: Promise<void> | null = null;
 
@@ -50,23 +35,6 @@ function safeEqualHex(a: string, b: string): boolean {
     return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
   } catch {
     return false;
-  }
-}
-
-function prunePendingPairings(): void {
-  const now = Date.now();
-  for (const [id, item] of pendingPairings.entries()) {
-    if (item.expiresAt <= now) {
-      pendingPairings.delete(id);
-    }
-  }
-  if (pendingPairings.size > MAX_PENDING_PAIRINGS) {
-    const oldest = Array.from(pendingPairings.entries())
-      .sort((a, b) => a[1].createdAt - b[1].createdAt)
-      .slice(0, pendingPairings.size - MAX_PENDING_PAIRINGS);
-    for (const [id] of oldest) {
-      pendingPairings.delete(id);
-    }
   }
 }
 
@@ -90,6 +58,24 @@ export async function ensureLinkedTokenTable(): Promise<void> {
         CREATE INDEX IF NOT EXISTS linked_device_tokens_user_idx
         ON linked_device_tokens(user_id)
       `);
+      await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS pending_device_pairings (
+          session_id TEXT PRIMARY KEY,
+          poll_secret_hash TEXT NOT NULL,
+          qr_secret_hash TEXT NOT NULL,
+          pairing_code TEXT NOT NULL,
+          device_label TEXT NOT NULL DEFAULT 'VibeChat Desktop',
+          status TEXT NOT NULL DEFAULT 'pending',
+          approved_device_token TEXT,
+          approved_user_json TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          expires_at TIMESTAMPTZ NOT NULL
+        )
+      `);
+      await db.execute(sql`
+        CREATE INDEX IF NOT EXISTS pending_device_pairings_code_idx
+        ON pending_device_pairings(pairing_code)
+      `);
     })().catch((err) => {
       tableReadyPromise = null;
       throw err;
@@ -98,22 +84,36 @@ export async function ensureLinkedTokenTable(): Promise<void> {
   await tableReadyPromise;
 }
 
-export function createPairingSession(deviceLabel: string): {
+async function pruneExpiredPairings(): Promise<void> {
+  await ensureLinkedTokenTable();
+  await db
+    .execute(sql`DELETE FROM pending_device_pairings WHERE expires_at <= NOW()`)
+    .catch(() => {});
+}
+
+export async function createPairingSession(deviceLabel: string): Promise<{
   sessionId: string;
   pollSecret: string;
   qrPayload: string;
   pairingCode: string;
   expiresAt: string;
-} {
-  prunePendingPairings();
+}> {
+  await pruneExpiredPairings();
   const sessionId = crypto.randomBytes(16).toString('base64url');
   const pollSecret = crypto.randomBytes(24).toString('base64url');
   const qrSecret = crypto.randomBytes(18).toString('base64url');
 
-  // Generate unique 6-digit pairing code among active pending sessions
-  const activeCodes = new Set(Array.from(pendingPairings.values()).map((p) => p.pairingCode));
+  // Generate a 6-digit pairing code that isn't currently active
+  const activeRes = await db.execute(sql`
+    SELECT pairing_code FROM pending_device_pairings WHERE expires_at > NOW() AND status = 'pending'
+  `);
+  const activeCodes = new Set(
+    ((activeRes as { rows?: Array<Record<string, unknown>> }).rows ?? []).map((r) =>
+      String(r['pairing_code'] || '')
+    )
+  );
   let pairingCode = '';
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 16; i++) {
     const candidate = String(crypto.randomInt(100000, 1000000));
     if (!activeCodes.has(candidate)) {
       pairingCode = candidate;
@@ -124,67 +124,110 @@ export function createPairingSession(deviceLabel: string): {
     pairingCode = String(crypto.randomInt(100000, 1000000));
   }
 
-  const now = Date.now();
-  const expiresAt = now + PAIRING_TTL_MS;
-  pendingPairings.set(sessionId, {
-    sessionId,
-    pollSecretHash: sha256Hex(pollSecret),
-    qrSecretHash: sha256Hex(qrSecret),
-    pairingCode,
-    deviceLabel: deviceLabel.slice(0, 120) || 'VibeChat Desktop',
-    createdAt: now,
-    expiresAt,
-    status: 'pending',
-  });
+  const expiresAt = new Date(Date.now() + PAIRING_TTL_MS);
+  const safeLabel = deviceLabel.trim().slice(0, 120) || 'VibeChat Desktop';
+
+  await db.execute(sql`
+    INSERT INTO pending_device_pairings (
+      session_id, poll_secret_hash, qr_secret_hash, pairing_code, device_label, status, expires_at
+    )
+    VALUES (
+      ${sessionId},
+      ${sha256Hex(pollSecret)},
+      ${sha256Hex(qrSecret)},
+      ${pairingCode},
+      ${safeLabel},
+      'pending',
+      ${expiresAt.toISOString()}
+    )
+  `);
 
   return {
     sessionId,
     pollSecret,
     qrPayload: `vibechat:link:${sessionId}:${qrSecret}`,
     pairingCode,
-    expiresAt: new Date(expiresAt).toISOString(),
+    expiresAt: expiresAt.toISOString(),
   };
 }
 
-export function parseLinkQrPayload(raw: string): { sessionId: string; qrSecret: string } | null {
+export function parseLinkQrPayload(raw: string): {
+  sessionId: string;
+  qrSecret: string;
+  serverOrigin?: string;
+} | null {
   const trimmed = raw.trim();
   if (!trimmed.startsWith('vibechat:link:')) return null;
-  const parts = trimmed.slice('vibechat:link:'.length).split(':');
+  const pipeIdx = trimmed.indexOf('|');
+  const core = pipeIdx >= 0 ? trimmed.slice(0, pipeIdx) : trimmed;
+  const serverOrigin = pipeIdx >= 0 ? trimmed.slice(pipeIdx + 1).trim() : undefined;
+  const parts = core.slice('vibechat:link:'.length).split(':');
   if (parts.length !== 2) return null;
   const [sessionId, qrSecret] = parts;
   if (!sessionId || !qrSecret || sessionId.length < 16 || qrSecret.length < 16) return null;
-  return { sessionId, qrSecret };
+  return { sessionId, qrSecret, serverOrigin: serverOrigin || undefined };
 }
 
-export function inspectPendingPairing(input: {
+async function findMatchingPendingRow(input: {
   qrPayload?: string;
   pairingCode?: string;
-}): { sessionId: string; deviceLabel: string; expiresAt: string } | null {
-  prunePendingPairings();
+}): Promise<{
+  sessionId: string;
+  deviceLabel: string;
+  expiresAtIso: string;
+} | null> {
+  await pruneExpiredPairings();
+
   if (input.qrPayload) {
     const parsed = parseLinkQrPayload(input.qrPayload);
     if (!parsed) return null;
-    const item = pendingPairings.get(parsed.sessionId);
-    if (!item || item.status !== 'pending') return null;
-    if (!safeEqualHex(sha256Hex(parsed.qrSecret), item.qrSecretHash)) return null;
+    const res = await db.execute(sql`
+      SELECT session_id, qr_secret_hash, device_label, expires_at
+      FROM pending_device_pairings
+      WHERE session_id = ${parsed.sessionId} AND status = 'pending' AND expires_at > NOW()
+      LIMIT 1
+    `);
+    const row = (res as { rows?: Array<Record<string, unknown>> }).rows?.[0];
+    if (!row) return null;
+    if (!safeEqualHex(sha256Hex(parsed.qrSecret), String(row['qr_secret_hash'] || ''))) {
+      return null;
+    }
     return {
-      sessionId: item.sessionId,
-      deviceLabel: item.deviceLabel,
-      expiresAt: new Date(item.expiresAt).toISOString(),
+      sessionId: String(row['session_id']),
+      deviceLabel: String(row['device_label'] || 'VibeChat Desktop'),
+      expiresAtIso: new Date(String(row['expires_at'])).toISOString(),
     };
   }
+
   const digits = String(input.pairingCode || '').replace(/\D/g, '');
   if (digits.length !== 6) return null;
-  for (const item of pendingPairings.values()) {
-    if (item.status === 'pending' && item.pairingCode === digits) {
-      return {
-        sessionId: item.sessionId,
-        deviceLabel: item.deviceLabel,
-        expiresAt: new Date(item.expiresAt).toISOString(),
-      };
-    }
-  }
-  return null;
+  const res = await db.execute(sql`
+    SELECT session_id, device_label, expires_at
+    FROM pending_device_pairings
+    WHERE pairing_code = ${digits} AND status = 'pending' AND expires_at > NOW()
+    ORDER BY created_at DESC
+    LIMIT 1
+  `);
+  const row = (res as { rows?: Array<Record<string, unknown>> }).rows?.[0];
+  if (!row) return null;
+  return {
+    sessionId: String(row['session_id']),
+    deviceLabel: String(row['device_label'] || 'VibeChat Desktop'),
+    expiresAtIso: new Date(String(row['expires_at'])).toISOString(),
+  };
+}
+
+export async function inspectPendingPairing(input: {
+  qrPayload?: string;
+  pairingCode?: string;
+}): Promise<{ sessionId: string; deviceLabel: string; expiresAt: string } | null> {
+  const match = await findMatchingPendingRow(input);
+  if (!match) return null;
+  return {
+    sessionId: match.sessionId,
+    deviceLabel: match.deviceLabel,
+    expiresAt: match.expiresAtIso,
+  };
 }
 
 export async function approvePairingSession(input: {
@@ -192,81 +235,86 @@ export async function approvePairingSession(input: {
   pairingCode?: string;
   user: LinkedUserInfo;
 }): Promise<{ deviceLabel: string } | null> {
-  prunePendingPairings();
-  let matched: PendingPairingSession | null = null;
+  const match = await findMatchingPendingRow(input);
+  if (!match) return null;
 
-  if (input.qrPayload) {
-    const parsed = parseLinkQrPayload(input.qrPayload);
-    if (!parsed) return null;
-    const candidate = pendingPairings.get(parsed.sessionId);
-    if (
-      candidate &&
-      candidate.status === 'pending' &&
-      safeEqualHex(sha256Hex(parsed.qrSecret), candidate.qrSecretHash)
-    ) {
-      matched = candidate;
-    }
-  } else if (input.pairingCode) {
-    const digits = String(input.pairingCode).replace(/\D/g, '');
-    if (digits.length === 6) {
-      for (const candidate of pendingPairings.values()) {
-        if (candidate.status === 'pending' && candidate.pairingCode === digits) {
-          matched = candidate;
-          break;
-        }
-      }
-    }
-  }
-
-  if (!matched) return null;
-
-  await ensureLinkedTokenTable();
   const deviceToken = `${LINKED_DEVICE_PREFIX}${crypto.randomBytes(36).toString('base64url')}`;
   const tokenHash = sha256Hex(deviceToken);
   const expiresAt = new Date(Date.now() + DEVICE_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000);
 
+  // Atomically mark pending pairing approved so it can only be approved once
+  const updRes = await db.execute(sql`
+    UPDATE pending_device_pairings
+    SET status = 'approved',
+        approved_device_token = ${deviceToken},
+        approved_user_json = ${JSON.stringify(input.user)}
+    WHERE session_id = ${match.sessionId} AND status = 'pending' AND expires_at > NOW()
+    RETURNING session_id
+  `);
+  const updated = (updRes as { rows?: Array<Record<string, unknown>> }).rows?.[0];
+  if (!updated) return null;
+
   await db.execute(sql`
     INSERT INTO linked_device_tokens (token_hash, user_id, firebase_uid, email, device_label, expires_at)
-    VALUES (${tokenHash}, ${input.user.userId}, ${input.user.uid}, ${input.user.email}, ${matched.deviceLabel}, ${expiresAt.toISOString()})
+    VALUES (${tokenHash}, ${input.user.userId}, ${input.user.uid}, ${input.user.email}, ${match.deviceLabel}, ${expiresAt.toISOString()})
   `);
 
   tokenCache.set(tokenHash, {
     userId: input.user.userId,
     uid: input.user.uid,
     email: input.user.email,
-    deviceLabel: matched.deviceLabel,
+    deviceLabel: match.deviceLabel,
     expiresAtMs: expiresAt.getTime(),
   });
 
-  matched.status = 'approved';
-  matched.approvedDeviceToken = deviceToken;
-  matched.approvedUser = input.user;
-  return { deviceLabel: matched.deviceLabel };
+  return { deviceLabel: match.deviceLabel };
 }
 
-export function pollPairingSession(
+export async function pollPairingSession(
   sessionId: string,
   pollSecret: string
-):
+): Promise<
   | { status: 'expired' }
   | { status: 'pending'; expiresAt: string }
-  | { status: 'approved'; deviceToken: string; user: LinkedUserInfo } {
-  prunePendingPairings();
-  const item = pendingPairings.get(sessionId);
-  if (!item) return { status: 'expired' };
-  if (!pollSecret || !safeEqualHex(sha256Hex(pollSecret), item.pollSecretHash)) {
+  | { status: 'approved'; deviceToken: string; user: LinkedUserInfo }
+> {
+  if (!sessionId || !pollSecret) return { status: 'expired' };
+  await ensureLinkedTokenTable();
+
+  const res = await db.execute(sql`
+    SELECT session_id, poll_secret_hash, status, approved_device_token, approved_user_json, expires_at
+    FROM pending_device_pairings
+    WHERE session_id = ${sessionId} AND expires_at > NOW()
+    LIMIT 1
+  `);
+  const row = (res as { rows?: Array<Record<string, unknown>> }).rows?.[0];
+  if (!row) return { status: 'expired' };
+  if (!safeEqualHex(sha256Hex(pollSecret), String(row['poll_secret_hash'] || ''))) {
     return { status: 'expired' };
   }
-  if (item.status === 'approved' && item.approvedDeviceToken && item.approvedUser) {
-    // Consume immediately (single-use) so token is only ever delivered once
-    pendingPairings.delete(sessionId);
-    return {
-      status: 'approved',
-      deviceToken: item.approvedDeviceToken,
-      user: item.approvedUser,
-    };
+
+  if (String(row['status']) === 'approved' && row['approved_device_token'] && row['approved_user_json']) {
+    // Atomically delete so the device token can only ever be retrieved once
+    const delRes = await db.execute(sql`
+      DELETE FROM pending_device_pairings
+      WHERE session_id = ${sessionId} AND status = 'approved'
+      RETURNING approved_device_token, approved_user_json
+    `);
+    const deleted = (delRes as { rows?: Array<Record<string, unknown>> }).rows?.[0];
+    if (!deleted) return { status: 'expired' };
+    try {
+      const user = JSON.parse(String(deleted['approved_user_json'])) as LinkedUserInfo;
+      return {
+        status: 'approved',
+        deviceToken: String(deleted['approved_device_token']),
+        user,
+      };
+    } catch {
+      return { status: 'expired' };
+    }
   }
-  return { status: 'pending', expiresAt: new Date(item.expiresAt).toISOString() };
+
+  return { status: 'pending', expiresAt: new Date(String(row['expires_at'])).toISOString() };
 }
 
 export function isLinkedDeviceToken(token: string): boolean {

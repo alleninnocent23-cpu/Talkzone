@@ -26,6 +26,7 @@ interface StickerMetadata {
 interface StickerMessageProps {
   mediaUrl: string | null;
   metadata: StickerMetadata;
+  onTap?: () => void;
 }
 
 /**
@@ -35,6 +36,7 @@ interface StickerMessageProps {
 export const StickerMessage: React.FC<StickerMessageProps> = ({
   mediaUrl,
   metadata,
+  onTap,
 }) => {
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(
     mediaUrl && !isLocalMediaRef(mediaUrl) ? mediaUrl : null
@@ -157,7 +159,33 @@ export const StickerMessage: React.FC<StickerMessageProps> = ({
   };
 
   return (
-    <div className="relative w-32 h-32 rounded-[26px] overflow-hidden shadow-[0_8px_24px_rgba(0,0,0,0.42)] select-none">
+    <div
+      role={onTap ? 'button' : undefined}
+      tabIndex={onTap ? 0 : undefined}
+      aria-label={onTap ? `Tap to add ${metadata.label || 'sticker'} to your sticker pack` : undefined}
+      onClick={
+        onTap
+          ? (e) => {
+              e.stopPropagation();
+              onTap();
+            }
+          : undefined
+      }
+      onKeyDown={
+        onTap
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                e.stopPropagation();
+                onTap();
+              }
+            }
+          : undefined
+      }
+      className={`relative w-32 h-32 rounded-[26px] overflow-hidden shadow-[0_8px_24px_rgba(0,0,0,0.42)] select-none ${
+        onTap ? 'cursor-pointer active:scale-95 transition-transform' : ''
+      }`}
+    >
       {kind === 'emoji' ? (
         <div
           className="w-full h-full flex flex-col items-center justify-center p-2"

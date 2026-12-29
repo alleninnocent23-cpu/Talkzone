@@ -94,9 +94,22 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     setQrDataUrl('');
     try {
       const created = await api.startDeviceLink();
-      const dataUrl = await QRCode.toDataURL(created.qrPayload, {
-        width: 280,
-        margin: 2,
+      const base = getApiBaseUrl();
+      const origin = (() => {
+        try {
+          return base ? new URL(base).origin : window.location.origin;
+        } catch {
+          return '';
+        }
+      })();
+      const fullPayload =
+        origin && (/^https:\/\//i.test(origin) || origin.startsWith('http://localhost'))
+          ? `${created.qrPayload}|${origin}`
+          : created.qrPayload;
+      const dataUrl = await QRCode.toDataURL(fullPayload, {
+        width: 320,
+        margin: 4,
+        errorCorrectionLevel: 'M',
         color: { dark: '#0c0d0c', light: '#ffffff' },
       });
       const expiresAtMs = new Date(created.expiresAt).getTime();
@@ -105,7 +118,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       setLinkSession({
         sessionId: created.sessionId,
         pollSecret: created.pollSecret,
-        qrPayload: created.qrPayload,
+        qrPayload: fullPayload,
         pairingCode: created.pairingCode,
         expiresAtMs,
       });

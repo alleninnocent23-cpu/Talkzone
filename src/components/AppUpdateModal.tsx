@@ -14,12 +14,20 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ update, onDismis
   const [statusLabel, setStatusLabel] = useState('Preparing update…');
 
   const isApkDownload = Boolean(update.isBundledApk && update.apkUrl);
+  const isDesktopDownload = Boolean(update.isDesktopApp && update.desktopUrl);
+  const isExternalInstaller = isApkDownload || isDesktopDownload;
 
   const handleUpdateNow = async () => {
     if (updating) return;
     setUpdating(true);
     setProgress(8);
-    setStatusLabel(isApkDownload ? 'Opening APK download…' : 'Checking saved chats & media…');
+    setStatusLabel(
+      isDesktopDownload
+        ? 'Opening installer download…'
+        : isApkDownload
+        ? 'Opening APK download…'
+        : 'Checking saved chats & media…'
+    );
     try {
       await applyAppUpdate(
         update.latestBuildId,
@@ -27,9 +35,14 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ update, onDismis
           setProgress(pct);
           setStatusLabel(label);
         },
-        { isBundledApk: update.isBundledApk, apkUrl: update.apkUrl }
+        {
+          isBundledApk: update.isBundledApk,
+          apkUrl: update.apkUrl,
+          isDesktopApp: update.isDesktopApp,
+          desktopUrl: update.desktopUrl,
+        }
       );
-      if (isApkDownload) {
+      if (isExternalInstaller) {
         window.setTimeout(() => onDismiss(), 1200);
       }
     } catch {
@@ -94,7 +107,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ update, onDismis
           <div className="w-full mt-3.5 flex items-start gap-2 rounded-2xl bg-[#25d366]/[0.08] border border-[#25d366]/20 px-3 py-2.5 text-left">
             <ShieldCheck className="w-4 h-4 text-[#25d366] shrink-0 mt-0.5" />
             <p className="text-[11.5px] text-zinc-200/90 leading-snug">
-              All your chats, photos, videos, statuses, and encryption keys stay safely on your phone and keep working offline after updating.
+              All your chats, photos, videos, statuses, and encryption keys stay safely on your {update.isDesktopApp ? 'computer' : 'phone'} and keep working offline after updating.
             </p>
           </div>
 
@@ -119,7 +132,7 @@ export const AppUpdateModal: React.FC<AppUpdateModalProps> = ({ update, onDismis
                 className="w-full h-12 rounded-full bg-[#25d366] hover:bg-[#2be06f] active:scale-[0.98] text-[#052e16] font-bold text-[14.5px] flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(37,211,102,0.3)] transition-all"
               >
                 <Download className="w-4 h-4" />
-                {isApkDownload ? 'Download Update' : 'Update App'}
+                {isDesktopDownload ? 'Download Installer' : isApkDownload ? 'Download Update' : 'Update App'}
               </button>
               <button
                 type="button"

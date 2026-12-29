@@ -198,13 +198,22 @@ export async function registerBackgroundPush(
 
     const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
     reg.update().catch(() => {});
-    await navigator.serviceWorker.ready;
+    const readyReg =
+      reg.active
+        ? reg
+        : await Promise.race([
+            navigator.serviceWorker.ready,
+            new Promise<ServiceWorkerRegistration>((resolve) =>
+              window.setTimeout(() => resolve(reg), 3500)
+            ),
+          ]);
+    const activeReg = readyReg || reg;
 
     const vapidPublicKey = await getVapidPublicKey();
     if (!vapidPublicKey) return false;
     const expectedKey = urlBase64ToUint8Array(vapidPublicKey);
 
-    let subscription = await reg.pushManager.getSubscription();
+    let subscription = await activeReg.pushManager.getSubscription();
     if (subscription?.options?.applicationServerKey) {
       const currentKey = new Uint8Array(subscription.options.applicationServerKey);
       const mismatch =
@@ -217,7 +226,7 @@ export async function registerBackgroundPush(
     }
 
     if (!subscription) {
-      subscription = await reg.pushManager.subscribe({
+      subscription = await activeReg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: expectedKey,
       });
@@ -297,10 +306,17 @@ export async function minimizeAppIfNative(): Promise<void> {
 }
 
 function resolveSafeNotifIcon(rawUrl?: string | null): string {
-  if (!rawUrl || typeof rawUrl !== 'string') return TALKZONE_LOGO_URL;
+  const defaultIcon = (() => {
+    try {
+      return new URL(TALKZONE_LOGO_URL, window.location.origin).href;
+    } catch {
+      return TALKZONE_LOGO_URL;
+    }
+  })();
+  if (!rawUrl || typeof rawUrl !== 'string') return defaultIcon;
   const trimmed = rawUrl.trim();
   if (!trimmed || /\.(mp4|webm|mov|m4v|3gp|mkv|ogg|ogv)(\?|#|$)/i.test(trimmed)) {
-    return TALKZONE_LOGO_URL;
+    return defaultIcon;
   }
   const resolved = resolveMediaUrl(trimmed);
   if (
@@ -308,7 +324,11 @@ function resolveSafeNotifIcon(rawUrl?: string | null): string {
     resolved.startsWith('/uploads/') ||
     resolved.startsWith('/assets/')
   ) {
-    return resolved;
+    try {
+      return new URL(resolved, window.location.origin).href;
+    } catch {
+      return resolved;
+    }
   }
   try {
     const parsed = new URL(resolved);
@@ -318,7 +338,7 @@ function resolveSafeNotifIcon(rawUrl?: string | null): string {
   } catch {
     // fallback
   }
-  return TALKZONE_LOGO_URL;
+  return defaultIcon;
 }
 
 export async function sendOutsideNotification(opts: {
@@ -513,8 +533,15 @@ export async function sendOutsideNotification(opts: {
         try {
           await reg.showNotification(displayTitle, swOptions);
         } catch {
-          delete swOptions.actions;
-          await reg.showNotification(displayTitle, swOptions);
+          try {
+            const noActions = { ...swOptions };
+            delete noActions.actions;
+            await reg.showNotification(displayTitle, noActions);
+          } catch {
+            const safeOpts = { ...swOptions, icon: TALKZONE_LOGO_URL };
+            delete safeOpts.actions;
+            await reg.showNotification(displayTitle, safeOpts);
+          }
         }
         return true;
       }

@@ -10,6 +10,12 @@ export interface AppVersionManifest {
   buildId: string;
   builtAt: string;
   apkUrl?: string;
+  desktopVersion?: string;
+  desktopUrl?: string;
+  desktopWinMsiUrl?: string;
+  desktopLinuxUrl?: string;
+  desktopLinuxDebUrl?: string;
+  desktopMacUrl?: string;
   notes: string[];
 }
 
@@ -23,6 +29,76 @@ export interface UpdateCheckResult {
   hasWaitingSw: boolean;
   isBundledApk: boolean;
   apkUrl?: string;
+  isDesktopApp: boolean;
+  desktopUrl?: string;
+  desktopVersion?: string;
+}
+
+export function isTauriDesktop(): boolean {
+  if (typeof window === 'undefined') return false;
+  const origin = window.location?.origin || '';
+  return (
+    origin.startsWith('tauri://') ||
+    origin === 'http://tauri.localhost' ||
+    origin === 'https://tauri.localhost' ||
+    '__TAURI_INTERNALS__' in window
+  );
+}
+
+export function compareSemver(a: string, b: string): number {
+  const clean = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const pa = clean(a);
+  const pb = clean(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+function safeHttpsOrHttp(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : undefined;
+}
+
+function pickDesktopInstallerUrl(feed: {
+  desktopUrl?: string;
+  desktopWinMsiUrl?: string;
+  desktopLinuxUrl?: string;
+  desktopLinuxDebUrl?: string;
+  desktopMacUrl?: string;
+}): string | undefined {
+  const ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '').toLowerCase();
+  if (ua.includes('mac os') || ua.includes('macintosh')) {
+    return safeHttpsOrHttp(feed.desktopMacUrl) || safeHttpsOrHttp(feed.desktopUrl);
+  }
+  if (ua.includes('linux') && !ua.includes('android')) {
+    return (
+      safeHttpsOrHttp(feed.desktopLinuxUrl) ||
+      safeHttpsOrHttp(feed.desktopLinuxDebUrl) ||
+      safeHttpsOrHttp(feed.desktopUrl)
+    );
+  }
+  return safeHttpsOrHttp(feed.desktopUrl) || safeHttpsOrHttp(feed.desktopWinMsiUrl);
+}
+
+function getBakedDesktopFeedUrl(): string | undefined {
+  try {
+    const env = import.meta.env as Record<string, string | undefined>;
+    return safeHttpsOrHttp(env?.VITE_DESKTOP_UPDATE_URL);
+  } catch {
+    return undefined;
+  }
 }
 
 export function isBundledNativeApp(): boolean {
@@ -41,9 +117,9 @@ export function getCurrentVersion(): string {
   try {
     return typeof __VIBECHAT_VERSION__ === 'string' && __VIBECHAT_VERSION__
       ? __VIBECHAT_VERSION__
-      : '2.5.0';
+      : '1.0.0';
   } catch {
-    return '2.5.0';
+    return '1.0.0';
   }
 }
 
@@ -146,6 +222,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   }
 
   const bundledApk = isBundledNativeApp();
+  const desktopApp = isTauriDesktop();
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return {
@@ -157,69 +234,151 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
       notes: [],
       hasWaitingSw,
       isBundledApk: bundledApk,
+      isDesktopApp: desktopApp,
     };
   }
+
+  let latestVersion = currentVersion;
+  let latestBuildId = currentBuildId;
+  let apkUrl: string | undefined;
+  let desktopVersion: string | undefined;
+  let desktopUrl: string | undefined;
+  let notes: string[] = [];
 
   try {
     const res = await fetch(resolveApiUrl('/api/app-version'), {
       method: 'GET',
       cache: 'no-store',
     });
-    if (!res.ok) {
-      throw new Error('Version check failed');
+    if (res.ok) {
+      const data = (await res.json()) as Partial<AppVersionManifest>;
+      latestVersion = typeof data.version === 'string' && data.version ? data.version : currentVersion;
+      latestBuildId = typeof data.buildId === 'string' && data.buildId ? data.buildId : currentBuildId;
+      apkUrl = safeHttpsOrHttp(data.apkUrl);
+      desktopVersion = typeof data.desktopVersion === 'string' && data.desktopVersion.trim()
+        ? data.desktopVersion.trim()
+        : undefined;
+      desktopUrl = pickDesktopInstallerUrl(data);
+      notes = Array.isArray(data.notes)
+        ? data.notes.filter((n): n is string => typeof n === 'string' && Boolean(n.trim()))
+        : [];
     }
-    const data = (await res.json()) as Partial<AppVersionManifest>;
-    const latestVersion = typeof data.version === 'string' && data.version ? data.version : currentVersion;
-    const latestBuildId = typeof data.buildId === 'string' && data.buildId ? data.buildId : currentBuildId;
-    const apkUrl = typeof data.apkUrl === 'string' && /^https?:\/\//i.test(data.apkUrl) ? data.apkUrl : undefined;
-    const notes = Array.isArray(data.notes)
-      ? data.notes.filter((n): n is string => typeof n === 'string' && Boolean(n.trim()))
-      : [];
+  } catch {
+    // desktop feed below can still succeed independently
+  }
 
-    // Remember the first observed build ID when running dev mode so we don't prompt immediately
-    if (currentBuildId === 'dev' && latestBuildId !== 'dev') {
-      markBuildInstalled(latestBuildId);
+  if (desktopApp) {
+    const feedUrl = getBakedDesktopFeedUrl();
+    if (feedUrl) {
+      try {
+        const feedRes = await fetch(feedUrl, { method: 'GET', cache: 'no-store' });
+        if (feedRes.ok) {
+          const feed = (await feedRes.json()) as {
+            version?: string;
+            buildId?: string;
+            winUrl?: string;
+            winMsiUrl?: string;
+            linuxUrl?: string;
+            linuxDebUrl?: string;
+            macUrl?: string;
+            notes?: string[];
+          };
+          if (typeof feed.version === 'string' && feed.version.trim()) {
+            desktopVersion = feed.version.trim();
+            latestVersion = feed.version.trim();
+          }
+          if (typeof feed.buildId === 'string' && feed.buildId.trim()) {
+            latestBuildId = feed.buildId.trim();
+          }
+          const picked = pickDesktopInstallerUrl({
+            desktopUrl: feed.winUrl,
+            desktopWinMsiUrl: feed.winMsiUrl,
+            desktopLinuxUrl: feed.linuxUrl,
+            desktopLinuxDebUrl: feed.linuxDebUrl,
+            desktopMacUrl: feed.macUrl,
+          });
+          if (picked) desktopUrl = picked;
+          if (Array.isArray(feed.notes) && feed.notes.length > 0) {
+            notes = feed.notes.filter((n): n is string => typeof n === 'string' && Boolean(n.trim()));
+          }
+        }
+      } catch {
+        // fall back to /api/app-version response
+      }
+    }
+
+    const newerBinary =
+      Boolean(desktopVersion) &&
+      compareSemver(desktopVersion!, currentVersion) > 0 &&
+      Boolean(desktopUrl);
+
+    if (newerBinary) {
       return {
-        updateAvailable: hasWaitingSw,
+        updateAvailable: true,
         currentVersion,
-        latestVersion,
-        currentBuildId: latestBuildId,
+        latestVersion: desktopVersion!,
+        currentBuildId,
         latestBuildId,
         notes,
         hasWaitingSw,
-        isBundledApk: bundledApk,
-        apkUrl,
+        isBundledApk: false,
+        isDesktopApp: true,
+        desktopUrl,
+        desktopVersion,
       };
     }
 
-    const buildChanged =
-      Boolean(latestBuildId) &&
-      Boolean(currentBuildId) &&
-      latestBuildId !== currentBuildId;
-
+    // For Tauri desktop builds, only prompt when a newer desktop binary version exists
+    // (avoid prompting on unrelated web preview server boots).
     return {
-      updateAvailable: buildChanged || hasWaitingSw,
+      updateAvailable: false,
+      currentVersion,
+      latestVersion: desktopVersion || currentVersion,
+      currentBuildId,
+      latestBuildId,
+      notes,
+      hasWaitingSw,
+      isBundledApk: false,
+      isDesktopApp: true,
+      desktopUrl,
+      desktopVersion,
+    };
+  }
+
+  // Remember the first observed build ID when running dev mode so we don't prompt immediately
+  if (currentBuildId === 'dev' && latestBuildId !== 'dev') {
+    markBuildInstalled(latestBuildId);
+    return {
+      updateAvailable: hasWaitingSw,
       currentVersion,
       latestVersion,
-      currentBuildId,
+      currentBuildId: latestBuildId,
       latestBuildId,
       notes,
       hasWaitingSw,
       isBundledApk: bundledApk,
       apkUrl,
-    };
-  } catch {
-    return {
-      updateAvailable: hasWaitingSw,
-      currentVersion,
-      latestVersion: currentVersion,
-      currentBuildId,
-      latestBuildId: currentBuildId,
-      notes: [],
-      hasWaitingSw,
-      isBundledApk: bundledApk,
+      isDesktopApp: false,
     };
   }
+
+  const buildChanged =
+    Boolean(latestBuildId) &&
+    Boolean(currentBuildId) &&
+    latestBuildId !== currentBuildId;
+
+  return {
+    updateAvailable: buildChanged || hasWaitingSw,
+    currentVersion,
+    latestVersion,
+    currentBuildId,
+    latestBuildId,
+    notes,
+    hasWaitingSw,
+    isBundledApk: bundledApk,
+    apkUrl,
+    isDesktopApp: false,
+  };
 }
 
 async function precacheAppShellForOffline(urls: string[]): Promise<void> {
@@ -269,11 +428,29 @@ function extractAssetUrlsFromHtml(html: string): string[] {
   return Array.from(new Set(urls));
 }
 
+function triggerExternalDownload(url: string): void {
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 export async function applyAppUpdate(
   latestBuildId: string,
   onProgress?: (percent: number, label: string) => void,
-  opts?: { isBundledApk?: boolean; apkUrl?: string }
+  opts?: { isBundledApk?: boolean; apkUrl?: string; isDesktopApp?: boolean; desktopUrl?: string }
 ): Promise<void> {
+  if (opts?.isDesktopApp && opts?.desktopUrl) {
+    onProgress?.(40, 'Opening latest VibeChat Desktop installer…');
+    triggerExternalDownload(opts.desktopUrl);
+    markBuildInstalled(latestBuildId);
+    onProgress?.(100, 'Run the downloaded installer to finish updating.');
+    return;
+  }
+
   if (opts?.isBundledApk && opts?.apkUrl) {
     onProgress?.(40, 'Opening latest VibeChat APK download…');
     try {

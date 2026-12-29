@@ -10,11 +10,9 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { compressImageFile } from '../lib/api';
 import { isVideoFile } from '../lib/media';
 import {
   createLocalMediaId,
-  dataUrlToBlob,
   saveDeviceMedia,
 } from '../lib/deviceMedia';
 import {
@@ -38,6 +36,83 @@ interface StickerCreatorModalProps {
   onClose: () => void;
   onCreated: (sticker: StickerItem) => void;
   onNotify: (msg: string) => void;
+}
+
+const FAST_PASSTHROUGH_BYTES = 350 * 1024;
+const STICKER_MAX_DIM = 512;
+
+async function optimizeStickerImageFast(
+  file: File
+): Promise<{ blob: Blob; mime: string; preMaterialized: boolean }> {
+  const type = (file.type || '').toLowerCase();
+  if (
+    type === 'image/gif' ||
+    /\.gif$/i.test(file.name)
+  ) {
+    return { blob: file, mime: 'image/gif', preMaterialized: false };
+  }
+  if (
+    file.size <= FAST_PASSTHROUGH_BYTES &&
+    (type === 'image/webp' || type === 'image/png' || type === 'image/jpeg')
+  ) {
+    return { blob: file, mime: type, preMaterialized: false };
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  let objectUrl: string | null = null;
+  try {
+    let sourceWidth = 0;
+    let sourceHeight = 0;
+    let drawable: CanvasImageSource;
+
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(file);
+      sourceWidth = bitmap.width;
+      sourceHeight = bitmap.height;
+      drawable = bitmap;
+    } else {
+      objectUrl = URL.createObjectURL(file);
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = objectUrl!;
+      });
+      sourceWidth = img.naturalWidth || img.width;
+      sourceHeight = img.naturalHeight || img.height;
+      drawable = img;
+    }
+
+    const scale = Math.min(1, STICKER_MAX_DIM / Math.max(sourceWidth || 1, sourceHeight || 1));
+    const w = Math.max(1, Math.round(sourceWidth * scale));
+    const h = Math.max(1, Math.round(sourceHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return { blob: file, mime: type || 'image/jpeg', preMaterialized: false };
+    ctx.drawImage(drawable, 0, 0, w, h);
+
+    // WebP encoding is dramatically faster & smaller than PNG data URLs while keeping transparency.
+    const encoded = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/webp', 0.84)
+    );
+    if (encoded && encoded.size > 0) {
+      return { blob: encoded, mime: encoded.type || 'image/webp', preMaterialized: true };
+    }
+    const fallbackJpeg = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.85)
+    );
+    if (fallbackJpeg && fallbackJpeg.size > 0) {
+      return { blob: fallbackJpeg, mime: 'image/jpeg', preMaterialized: true };
+    }
+    return { blob: file, mime: type || 'image/jpeg', preMaterialized: false };
+  } catch {
+    return { blob: file, mime: type || 'image/jpeg', preMaterialized: false };
+  } finally {
+    bitmap?.close?.();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
@@ -71,6 +146,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
   const recRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const preparedImageRef = useRef<Promise<{ blob: Blob; mime: string; preMaterialized: boolean }> | null>(null);
 
   useEffect(() => {
     return () => {
@@ -93,6 +169,9 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
     setMediaFile(file);
     setMediaIsVideo(isVid);
     setMediaPreviewUrl(URL.createObjectURL(file));
+    // Pre-optimize the photo in the background while the user picks label/section/sound
+    // so tapping "Save" completes almost instantaneously.
+    preparedImageRef.current = isVid ? null : optimizeStickerImageFast(file);
     if (!label) {
       setLabel(file.name.replace(/\.[^.]+$/, '').slice(0, 14));
     }
@@ -181,6 +260,9 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
       let mediaId: string | undefined;
       let mediaMime: string | undefined;
       let kind: StickerItem['kind'] = 'emoji';
+      let soundMediaId: string | undefined;
+      let soundMime: string | undefined;
+      const writeTasks: Array<Promise<unknown>> = [];
 
       if (mode === 'media' && mediaFile) {
         mediaId = `stk-${createLocalMediaId()}`;
@@ -190,35 +272,29 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
             mediaFile.type && mediaFile.type.startsWith('video/')
               ? mediaFile.type
               : 'video/mp4';
-          await saveDeviceMedia(mediaId, mediaFile, mediaMime, mediaFile.name);
-        } else if (mediaFile.type === 'image/gif' || /\.gif$/i.test(mediaFile.name)) {
-          kind = 'image';
-          mediaMime = 'image/gif';
-          await saveDeviceMedia(mediaId, mediaFile, mediaMime, mediaFile.name);
+          writeTasks.push(saveDeviceMedia(mediaId, mediaFile, mediaMime, mediaFile.name));
         } else {
           kind = 'image';
-          let savedBlob: Blob = mediaFile;
-          let resolvedMime = mediaFile.type || 'image/jpeg';
-          try {
-            const compressed = await compressImageFile(mediaFile, 512, 0.86);
-            if (compressed.startsWith('data:')) {
-              savedBlob = dataUrlToBlob(compressed);
-              resolvedMime = savedBlob.type || resolvedMime;
-            }
-          } catch {
-            savedBlob = mediaFile;
-          }
-          mediaMime = resolvedMime;
-          await saveDeviceMedia(mediaId, savedBlob, mediaMime, mediaFile.name);
+          const prepared = await (preparedImageRef.current || optimizeStickerImageFast(mediaFile));
+          mediaMime = prepared.mime;
+          writeTasks.push(
+            saveDeviceMedia(mediaId, prepared.blob, prepared.mime, mediaFile.name, {
+              skipMaterialize: prepared.preMaterialized,
+            })
+          );
         }
       }
 
-      let soundMediaId: string | undefined;
-      let soundMime: string | undefined;
       if ((soundMode === 'file' || soundMode === 'record') && soundBlob) {
         soundMediaId = `stk-snd-${createLocalMediaId()}`;
         soundMime = soundBlob.type || 'audio/webm';
-        await saveDeviceMedia(soundMediaId, soundBlob, soundMime, soundName || 'sticker-sound');
+        writeTasks.push(
+          saveDeviceMedia(soundMediaId, soundBlob, soundMime, soundName || 'sticker-sound')
+        );
+      }
+
+      if (writeTasks.length > 0) {
+        await Promise.all(writeTasks);
       }
 
       const item: StickerItem = {
@@ -239,7 +315,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
 
       await saveCustomStickerAsync(item);
       onCreated(item);
-      onNotify(`Saved sticker to "${targetSection}" on your device`);
+      onNotify(`Saved sticker to "${targetSection}"`);
       onClose();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not save sticker to device');
@@ -541,7 +617,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
             disabled={saving}
             className="w-full h-11 rounded-full bg-[#25d366] hover:bg-[#1fb355] disabled:opacity-50 text-[#08120a] font-semibold text-[13.5px]"
           >
-            {saving ? 'Saving to device…' : 'Save sticker to phone'}
+            {saving ? 'Saving…' : 'Save sticker'}
           </button>
         </form>
       </div>

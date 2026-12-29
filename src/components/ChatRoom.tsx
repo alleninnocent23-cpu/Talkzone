@@ -31,7 +31,11 @@ import {
   Palette,
   Paperclip,
   Phone,
+  PhoneIncoming,
+  PhoneMissed,
+  PhoneOutgoing,
   Pin,
+  VideoOff,
   Play,
   Plus,
   QrCode,
@@ -112,7 +116,15 @@ import { collectAllChatThemes } from '../lib/cloudBackup';
 import { clearDraft, loadAllDrafts, loadDraft, onDraftsChange, saveDraft } from '../lib/drafts';
 import { getSmartQuickReplies } from '../lib/smartReplies';
 import { addMessageReminder } from '../lib/reminders';
-import { stickerHasSound, type StickerItem } from '../lib/stickers';
+import {
+  getAllStickers,
+  getStickerSections,
+  loadCustomStickersAsync,
+  saveCustomStickerAsync,
+  stickerHasSound,
+  type StickerItem,
+  type StickerSoundPreset,
+} from '../lib/stickers';
 import {
   NOTIFICATION_TONES,
   loadChatNotificationTone,
@@ -494,6 +506,12 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
   ]);
   const [stickerRefresh, setStickerRefresh] = useState(0);
   const [preferredStickerSection, setPreferredStickerSection] = useState<string | null>(null);
+  const [savingStickerMsg, setSavingStickerMsg] = useState<ChatMessage | null>(null);
+  const [saveStickerLabel, setSaveStickerLabel] = useState('');
+  const [saveStickerSection, setSaveStickerSection] = useState('My Stickers');
+  const [saveStickerNewSection, setSaveStickerNewSection] = useState('');
+  const [saveStickerPreviewUrl, setSaveStickerPreviewUrl] = useState<string | null>(null);
+  const [saveStickerBusy, setSaveStickerBusy] = useState(false);
   const [showEmoji, setShowEmoji] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
@@ -995,18 +1013,22 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
     [messages]
   );
 
+  const jumpToMessage = (msgId: number) => {
+    const el = document.querySelector(`[data-msg-id="${msgId}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedMsgId(msgId);
+      window.setTimeout(() => {
+        setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
+      }, 2100);
+    } else {
+      onNotify('Original message is older or unavailable');
+    }
+  };
+
   const jumpToMsgFromInfo = (msgId: number) => {
     setShowInfo(false);
-    window.setTimeout(() => {
-      const el = document.querySelector(`[data-msg-id="${msgId}"]`);
-      if (el instanceof HTMLElement) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setHighlightedMsgId(msgId);
-        window.setTimeout(() => {
-          setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
-        }, 1800);
-      }
-    }, 120);
+    window.setTimeout(() => jumpToMessage(msgId), 120);
   };
 
   const smartQuickReplies = useMemo(() => {
@@ -1715,6 +1737,163 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
         createdAt: nowIso,
       });
       onNotify('Queued for retry');
+    }
+  };
+
+  const openSaveStickerModal = async (msg: ChatMessage) => {
+    const meta = (msg.metadata || {}) as Record<string, unknown>;
+    const initialLabel = String(meta.label || msg.mediaName || 'Sticker').slice(0, 24);
+    setSaveStickerLabel(initialLabel);
+    setSaveStickerNewSection('');
+    setSaveStickerPreviewUrl(null);
+    setSavingStickerMsg(msg);
+
+    // Load latest sticker sections so newly imported/created packs appear
+    try {
+      const custom = await loadCustomStickersAsync();
+      const secs = getStickerSections(getAllStickers(custom));
+      setStickerSections(secs);
+      if (!secs.includes(saveStickerSection) || saveStickerSection === 'Sound' || saveStickerSection === 'Reactions' || saveStickerSection === 'Vibes') {
+        setSaveStickerSection('My Stickers');
+      }
+    } catch {
+      // keep existing sections list
+    }
+
+    // Resolve preview media URL for image/video stickers
+    if (msg.mediaUrl) {
+      if (isLocalMediaRef(msg.mediaUrl)) {
+        const id = extractLocalMediaId(msg.mediaUrl);
+        const rec = await getDeviceMedia(id);
+        if (rec) {
+          setSaveStickerPreviewUrl(URL.createObjectURL(rec.blob));
+        } else {
+          try {
+            const fetched = await api.fetchRelayMedia(id);
+            await saveDeviceMedia(id, fetched.blob, fetched.mime || 'image/webp', fetched.fileName || initialLabel);
+            setSaveStickerPreviewUrl(URL.createObjectURL(fetched.blob));
+          } catch {
+            // relay expired
+          }
+        }
+      } else {
+        setSaveStickerPreviewUrl(resolveMediaUrl(msg.mediaUrl));
+      }
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (saveStickerPreviewUrl && saveStickerPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(saveStickerPreviewUrl);
+      }
+    };
+  }, [saveStickerPreviewUrl]);
+
+  const handleConfirmSaveSticker = async () => {
+    if (!savingStickerMsg || saveStickerBusy) return;
+    setSaveStickerBusy(true);
+    try {
+      const msg = savingStickerMsg;
+      const meta = (msg.metadata || {}) as Record<string, unknown>;
+      const kind: 'emoji' | 'image' | 'video' =
+        meta.kind === 'video' || meta.kind === 'image' || meta.kind === 'emoji'
+          ? meta.kind
+          : msg.type === 'video'
+          ? 'video'
+          : msg.mediaUrl
+          ? 'image'
+          : 'emoji';
+      const targetSection = (saveStickerNewSection.trim() || saveStickerSection || 'My Stickers').slice(0, 24);
+      const label = (saveStickerLabel.trim() || String(meta.label || 'Sticker')).slice(0, 24);
+      let savedMediaId: string | undefined;
+      let savedMediaMime: string | undefined;
+
+      if (kind !== 'emoji' && msg.mediaUrl) {
+        let blob: Blob | null = null;
+        let mime = msg.mediaMime || (kind === 'video' ? 'video/mp4' : 'image/webp');
+        let fileName = msg.mediaName || label;
+        if (isLocalMediaRef(msg.mediaUrl)) {
+          const id = extractLocalMediaId(msg.mediaUrl);
+          const rec = await getDeviceMedia(id);
+          if (rec) {
+            blob = rec.blob;
+            mime = rec.mime || mime;
+            fileName = rec.fileName || fileName;
+          } else {
+            const fetched = await api.fetchRelayMedia(id);
+            blob = fetched.blob;
+            mime = fetched.mime || mime;
+            fileName = fetched.fileName || fileName;
+          }
+        } else {
+          const res = await fetch(resolveMediaUrl(msg.mediaUrl));
+          if (!res.ok) throw new Error('Could not download sticker media');
+          blob = await res.blob();
+          mime = blob.type || mime;
+        }
+        if (blob) {
+          savedMediaId = createLocalMediaId();
+          savedMediaMime = mime;
+          await saveDeviceMedia(savedMediaId, blob, mime, fileName);
+        }
+      }
+
+      // Copy custom sound clip if present so deleting the chat doesn't break the saved sticker
+      let savedSoundId: string | undefined;
+      let savedSoundMime: string | undefined;
+      const origSoundId = typeof meta.soundMediaId === 'string' ? meta.soundMediaId : undefined;
+      if (origSoundId) {
+        try {
+          let soundBlob: Blob | null = null;
+          let soundMime = 'audio/webm';
+          let soundName = 'sticker-sound.webm';
+          const cachedSound = await getDeviceMedia(origSoundId);
+          if (cachedSound) {
+            soundBlob = cachedSound.blob;
+            soundMime = cachedSound.mime || soundMime;
+            soundName = cachedSound.fileName || soundName;
+          } else {
+            const fetchedSound = await api.fetchRelayMedia(origSoundId);
+            soundBlob = fetchedSound.blob;
+            soundMime = fetchedSound.mime || soundMime;
+            soundName = fetchedSound.fileName || soundName;
+          }
+          if (soundBlob) {
+            savedSoundId = createLocalMediaId();
+            savedSoundMime = soundMime;
+            await saveDeviceMedia(savedSoundId, soundBlob, soundMime, soundName);
+          }
+        } catch {
+          // optional sound; continue saving sticker visual
+        }
+      }
+
+      const item: StickerItem = {
+        id: `stk-saved-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        section: targetSection,
+        label,
+        kind,
+        emoji: typeof meta.emoji === 'string' ? meta.emoji : undefined,
+        bg: typeof meta.bg === 'string' ? meta.bg : undefined,
+        mediaId: savedMediaId,
+        mediaMime: savedMediaMime,
+        soundMediaId: savedSoundId,
+        soundMime: savedSoundMime,
+        soundPreset: (meta.soundPreset as StickerSoundPreset | undefined) || undefined,
+        isCustom: true,
+        createdAt: Date.now(),
+      };
+
+      await saveCustomStickerAsync(item);
+      setPreferredStickerSection(targetSection);
+      setStickerRefresh((n) => n + 1);
+      setSavingStickerMsg(null);
+      onNotify(`Added to "${targetSection}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not save sticker');
+    } finally {
+      setSaveStickerBusy(false);
     }
   };
 
@@ -3907,8 +4086,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                 data-msg-id={msg.id}
                 className={`flex flex-col ${mine ? 'items-end' : 'items-start'} ${
                   prevSameSender ? 'mt-0.5' : 'mt-2'
-                } relative rounded-2xl transition-colors duration-500 ${
-                  highlightedMsgId === msg.id ? 'bg-[#25d366]/15 ring-1 ring-[#25d366]/45' : ''
+                } relative rounded-2xl transition-all duration-500 ${
+                  highlightedMsgId === msg.id ? 'bg-[#25d366]/20 ring-2 ring-[#25d366]/70 px-1 py-0.5' : ''
                 } ${
                   activeEmojiMsg === msg.id || activeMsgMenu === msg.id ? 'z-[60]' : ''
                 }`}
@@ -4006,12 +4185,21 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                   )}
 
                   {replied && (
-                    <div className="mb-1.5 pl-2 border-l-2 border-[#25d366] bg-black/25 rounded-r-lg py-1 pr-2 text-[11px] text-zinc-300 truncate max-w-[240px]">
-                      <span className="font-semibold text-[#25d366] mr-1">
-                        {replied.senderName}:
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        jumpToMessage(replied.id);
+                      }}
+                      className="mb-2 w-full min-w-[160px] max-w-[270px] text-left pl-3 pr-3.5 py-2.5 border-l-[4px] border-[#25d366] bg-black/32 hover:bg-black/48 active:bg-black/55 rounded-r-xl transition-colors cursor-pointer block"
+                    >
+                      <span className="block text-[11.5px] font-bold text-[#25d366] leading-tight truncate">
+                        {replied.senderName}
                       </span>
-                      {replied.isDeletedEveryone ? 'Deleted message' : getDisplayBody(replied)}
-                    </div>
+                      <span className="block mt-0.5 text-[12px] text-zinc-200 leading-snug line-clamp-2 break-words">
+                        {replied.isDeletedEveryone ? 'Deleted message' : getDisplayBody(replied)}
+                      </span>
+                    </button>
                   )}
 
                   {!replied && Boolean(msg.metadata?.['statusReply']) && (
@@ -4034,10 +4222,90 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
                     <p className="text-[13px] italic text-zinc-400">
                       This message was deleted
                     </p>
+                  ) : Boolean(msg.metadata && typeof msg.metadata === 'object' && (msg.metadata as Record<string, unknown>)['isCallLog']) ? (
+                    (() => {
+                      const cm = msg.metadata as Record<string, unknown>;
+                      const isVid = Boolean(cm.isVideo);
+                      const callStatus = String(cm.callStatus || 'ended');
+                      const dur = Math.max(0, Number(cm.durationSeconds) || 0);
+                      const callerId = Number(cm.callerId) || msg.senderId;
+                      const outgoing = callerId === me.id;
+                      const isMissed = callStatus === 'missed';
+                      const isRejected = callStatus === 'rejected';
+                      const mins = Math.floor(dur / 60);
+                      const secs = dur % 60;
+                      const durStr =
+                        dur >= 3600
+                          ? `${Math.floor(dur / 3600)}:${String(Math.floor((dur % 3600) / 60)).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+                          : `${mins}:${String(secs).padStart(2, '0')}`;
+                      const label = isMissed
+                        ? outgoing
+                          ? `No answer · ${isVid ? 'Video' : 'Voice'} call`
+                          : `Missed ${isVid ? 'video' : 'voice'} call`
+                        : isRejected
+                        ? `Declined ${isVid ? 'video' : 'voice'} call`
+                        : `${outgoing ? 'Outgoing' : 'Incoming'} ${isVid ? 'video' : 'voice'} call`;
+                      const canCallback =
+                        conversation.type === 'direct' && Boolean(conversation.otherUser?.id);
+                      return (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (canCallback && conversation.otherUser) {
+                              onStartCall(
+                                conversation.otherUser.id,
+                                conversation.otherUser.displayName,
+                                conversation.otherUser.avatarUrl,
+                                isVid
+                              );
+                            }
+                          }}
+                          className={`flex items-center gap-2.5 pr-2 py-0.5 text-left ${
+                            canCallback ? 'cursor-pointer hover:opacity-90' : ''
+                          }`}
+                        >
+                          <span
+                            className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+                              isMissed && !outgoing
+                                ? 'bg-rose-500/20 text-rose-400'
+                                : isRejected
+                                ? 'bg-amber-500/20 text-amber-300'
+                                : 'bg-[#25d366]/20 text-[#25d366]'
+                            }`}
+                          >
+                            {isMissed && !outgoing ? (
+                              isVid ? <VideoOff className="w-4 h-4" /> : <PhoneMissed className="w-4 h-4" />
+                            ) : outgoing ? (
+                              isVid ? <Video className="w-4 h-4" /> : <PhoneOutgoing className="w-4 h-4" />
+                            ) : (
+                              isVid ? <Video className="w-4 h-4" /> : <PhoneIncoming className="w-4 h-4" />
+                            )}
+                          </span>
+                          <div className="min-w-0">
+                            <p
+                              className={`text-[13px] font-semibold leading-tight ${
+                                isMissed && !outgoing ? 'text-rose-300' : 'text-white'
+                              }`}
+                            >
+                              {label}
+                            </p>
+                            <p className="text-[11px] text-zinc-300/85 mt-0.5">
+                              {callStatus === 'ended' && dur > 0
+                                ? `Duration: ${durStr}`
+                                : canCallback
+                                ? 'Tap to call back'
+                                : msg.body}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })()
                   ) : isSticker ? (
                     <StickerMessage
                       mediaUrl={msg.mediaUrl}
                       metadata={(msg.metadata || {}) as Record<string, unknown>}
+                      onTap={() => void openSaveStickerModal(msg)}
                     />
                   ) : (msg.type === 'image' || msg.type === 'video') && Boolean(msg.metadata?.['viewOnce']) ? (
                     (() => {
@@ -4730,19 +4998,25 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
 
         {/* Reply / Edit indicator */}
         {(replyTo || editingMsg) && (
-          <div className="anim-sheet-up liquid-glass mx-3 mb-1.5 flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl text-[12px]">
-            <div className="min-w-0 flex-1">
-              <span className="font-semibold text-[#25d366]">
+          <div className="anim-sheet-up liquid-glass mx-3 mb-2 flex items-center justify-between gap-2.5 px-3.5 py-2.5 border-l-[4px] border-[#25d366] rounded-r-2xl rounded-l-md text-[12.5px]">
+            <button
+              type="button"
+              onClick={() => {
+                if (replyTo) jumpToMessage(replyTo.id);
+              }}
+              className="min-w-0 flex-1 text-left cursor-pointer"
+            >
+              <span className="font-bold text-[#25d366] text-[12px]">
                 {editingMsg ? 'Editing message' : `Replying to ${replyTo?.senderName}`}
               </span>
-              <p className="truncate text-zinc-300">
+              <p className="truncate text-zinc-200 mt-0.5">
                 {editingMsg
                   ? getDisplayBody(editingMsg)
                   : replyTo
                   ? getDisplayBody(replyTo)
                   : ''}
               </p>
-            </div>
+            </button>
             <div className="flex items-center gap-1.5 shrink-0">
               {!editingMsg && replyTo && conversations.length > 0 && (
                 <button
@@ -4825,6 +5099,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
               refreshToken={stickerRefresh}
               preferredSection={preferredStickerSection}
               storeItems={storeItems}
+              onNotify={onNotify}
             />
           </div>
         )}
@@ -5314,6 +5589,151 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({
           onNotify={onNotify}
         />
       )}
+
+      {/* Tap-to-save received sticker modal */}
+      {savingStickerMsg && (() => {
+        const meta = (savingStickerMsg.metadata || {}) as Record<string, unknown>;
+        const kind = (meta.kind as 'emoji' | 'image' | 'video' | undefined) || (savingStickerMsg.mediaUrl ? 'image' : 'emoji');
+        const emoji = String(meta.emoji || '✨');
+        const bg = String(meta.bg || 'linear-gradient(135deg, #22c55e, #0f766e)');
+        return (
+          <div
+            className="anim-backdrop-fade fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => !saveStickerBusy && setSavingStickerMsg(null)}
+          >
+            <div
+              className="anim-modal-pop w-full max-w-sm rounded-[28px] bg-[#181918] border border-white/[0.12] p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-[16px] font-semibold text-white">Add to Sticker Pack</h3>
+                <button
+                  type="button"
+                  disabled={saveStickerBusy}
+                  onClick={() => setSavingStickerMsg(null)}
+                  className="w-8 h-8 rounded-full liquid-glass-btn flex items-center justify-center text-zinc-200"
+                  aria-label="Close"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex justify-center">
+                <div className="w-28 h-28 rounded-[24px] overflow-hidden shadow-lg border border-white/10">
+                  {kind === 'emoji' ? (
+                    <div
+                      className="w-full h-full flex flex-col items-center justify-center p-2"
+                      style={{ background: bg }}
+                    >
+                      <span className="text-[48px] leading-none">{emoji}</span>
+                      {saveStickerLabel.trim() && (
+                        <span className="mt-1 text-[10px] font-bold uppercase text-white/95 truncate max-w-full">
+                          {saveStickerLabel.trim()}
+                        </span>
+                      )}
+                    </div>
+                  ) : kind === 'video' && saveStickerPreviewUrl ? (
+                    <video
+                      src={saveStickerPreviewUrl}
+                      autoPlay
+                      loop
+                      muted
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                  ) : saveStickerPreviewUrl ? (
+                    <img
+                      src={saveStickerPreviewUrl}
+                      alt={saveStickerLabel || 'Sticker'}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full bg-white/[0.06] flex items-center justify-center text-[11px] text-zinc-400">
+                      Sticker
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                    Sticker label
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={24}
+                    value={saveStickerLabel}
+                    onChange={(e) => setSaveStickerLabel(e.target.value)}
+                    placeholder="My sticker"
+                    className="w-full h-10 px-3 rounded-xl bg-white/[0.06] border border-white/[0.1] text-[13px] text-white placeholder-zinc-500 focus:outline-none focus:border-[#25d366]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                    Choose pack
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {stickerSections
+                      .filter((s) => s !== 'Sound' && s !== 'Reactions' && s !== 'Vibes')
+                      .map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          onClick={() => {
+                            setSaveStickerSection(sec);
+                            setSaveStickerNewSection('');
+                          }}
+                          className={`h-7 px-3 rounded-full text-[11.5px] font-medium transition-colors ${
+                            !saveStickerNewSection.trim() && saveStickerSection === sec
+                              ? 'bg-[#25d366] text-[#052e16] font-semibold'
+                              : 'bg-white/[0.07] text-zinc-200 hover:bg-white/[0.12]'
+                          }`}
+                        >
+                          {sec}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-zinc-400 mb-1">
+                    Or create a new pack
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={24}
+                    value={saveStickerNewSection}
+                    onChange={(e) => setSaveStickerNewSection(e.target.value)}
+                    placeholder="e.g. Funny Memes"
+                    className="w-full h-10 px-3 rounded-xl bg-white/[0.06] border border-white/[0.1] text-[13px] text-white placeholder-zinc-500 focus:outline-none focus:border-[#25d366]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={saveStickerBusy}
+                onClick={() => void handleConfirmSaveSticker()}
+                className="w-full h-11 rounded-full bg-[#25d366] hover:bg-[#2be06f] disabled:opacity-60 text-[#052e16] font-bold text-[14px] flex items-center justify-center gap-2 transition-colors"
+              >
+                {saveStickerBusy ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Saving…
+                  </>
+                ) : (
+                  <>
+                    <Plus className="w-4 h-4" />
+                    Add to sticker pack
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Poll modal */}
       {showPollForm && (

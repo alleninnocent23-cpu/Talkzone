@@ -102,6 +102,7 @@ jobs:
         shell: pwsh
         env:
           VITE_API_BASE_URL: ${{ env.VIBECHAT_TARGET_URL }}
+          VITE_DESKTOP_UPDATE_URL: https://github.com/${{ github.repository }}/releases/download/desktop-latest/desktop-version.json
         run: |
           npx --yes @tauri-apps/cli@^2 build --bundles nsis,msi
 
@@ -117,6 +118,8 @@ jobs:
           if ($sw -notmatch "addEventListener\('push'") { throw "dist/sw.js missing push listener" }
           if ($sw -notmatch 'SKIP_WAITING') { throw "dist/sw.js missing SKIP_WAITING" }
           if ($sw -notmatch 'vibechat-shell-v5') { throw "dist/sw.js missing vibechat-shell-v5 cache" }
+          if ($sw -notmatch 'resolveNotificationIcon') { throw "dist/sw.js missing resolveNotificationIcon" }
+          if ($sw -notmatch 'showNotificationWithFallback') { throw "dist/sw.js missing showNotificationWithFallback" }
           $leaked = Get-ChildItem -Path dist -Recurse -Include *.map,*.ts,*.tsx -ErrorAction SilentlyContinue
           if ($leaked) {
             throw "Leaked source map or TypeScript files found in dist/"
@@ -220,6 +223,7 @@ jobs:
       - name: Build Tauri Linux installers (AppImage & .deb)
         env:
           VITE_API_BASE_URL: ${{ env.VIBECHAT_TARGET_URL }}
+          VITE_DESKTOP_UPDATE_URL: https://github.com/${{ github.repository }}/releases/download/desktop-latest/desktop-version.json
         run: |
           npx --yes @tauri-apps/cli@^2 build --bundles appimage,deb
           test -f dist/index.html
@@ -230,6 +234,8 @@ jobs:
           grep -q "addEventListener('push'" dist/sw.js
           grep -q "SKIP_WAITING" dist/sw.js
           grep -q "vibechat-shell-v5" dist/sw.js
+          grep -q "resolveNotificationIcon" dist/sw.js
+          grep -q "showNotificationWithFallback" dist/sw.js
           test -f dist/assets/vibechat-logo.jpg
           test -f dist/assets/vibechat-notif-badge.png
           if find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) | grep -q .; then
@@ -313,6 +319,7 @@ jobs:
       - name: Build Tauri macOS DMG
         env:
           VITE_API_BASE_URL: ${{ env.VIBECHAT_TARGET_URL }}
+          VITE_DESKTOP_UPDATE_URL: https://github.com/${{ github.repository }}/releases/download/desktop-latest/desktop-version.json
         run: |
           npx --yes @tauri-apps/cli@^2 build --bundles dmg
           mkdir -p desktop-out
@@ -338,27 +345,65 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout package metadata
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: package.json
+
       - name: Download built desktop artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish to desktop-latest release
+      - name: Generate desktop-version.json and publish to desktop-latest release
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
+          python3 - <<'PYEOF'
+          import datetime, json, os
+
+          with open("package.json", "r", encoding="utf-8") as f:
+              pkg = json.load(f)
+
+          version = pkg.get("version", "1.0.0")
+          repo = os.environ["REPO"]
+          sha = os.environ["SHA"][:7]
+          base = f"https://github.com/{repo}/releases/download/desktop-latest"
+          exists = lambda name: os.path.exists(os.path.join("release-assets", name))
+
+          manifest = {
+              "version": version,
+              "buildId": f"desktop-{version}-{sha}",
+              "builtAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "winUrl": f"{base}/VibeChat-Setup.exe" if exists("VibeChat-Setup.exe") else "",
+              "winMsiUrl": f"{base}/VibeChat.msi" if exists("VibeChat.msi") else "",
+              "linuxUrl": f"{base}/VibeChat.AppImage" if exists("VibeChat.AppImage") else "",
+              "linuxDebUrl": f"{base}/VibeChat.deb" if exists("VibeChat.deb") else "",
+              "macUrl": f"{base}/VibeChat.dmg" if exists("VibeChat.dmg") else "",
+              "notes": [
+                  "Automatic desktop update checks with offline-first startup",
+                  "Outside-app push notifications on by default with sender profile pics",
+                  "Missed & timed call logs inside chat, thicker tap-to-jump replies, and fast incoming message sync",
+                  "Instant WebP sticker maker, sticker notifications, and WhatsApp pack import/share",
+              ],
+          }
+
+          with open("release-assets/desktop-version.json", "w", encoding="utf-8") as out:
+              json.dump(manifest, out, indent=2)
+          print("Generated release-assets/desktop-version.json:", json.dumps(manifest))
+          PYEOF
           ls -lh release-assets/
-          NOTES="Latest VibeChat Desktop builds powered by Tauri v2 (Windows Setup .exe, Windows .msi, Linux AppImage & .deb, and optional macOS DMG). Tiny download, fast startup, transparent icon, and full offline loading (bundled app shell, cached chats/media, E2EE keyring, and offline message queue). Open VibeChat Desktop and scan the QR code from Settings -> Linked devices on your phone to sign in."
-          if gh release view desktop-latest --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload desktop-latest release-assets/* --repo "$REPO" --clobber
-            gh release edit desktop-latest --repo "$REPO" --title "VibeChat Desktop (Tauri)" --notes "$NOTES"
+          NOTES="Latest VibeChat Desktop builds powered by Tauri v2 (Windows Setup .exe, Windows .msi, Linux AppImage & .deb, and optional macOS DMG). Includes automatic update checks, outside-app push notifications with sender profile pictures, incoming message sync before latest chats, missed/timed call logs in chat, thicker tap-to-jump replies, instant WebP sticker maker & WhatsApp pack import/share, and QR phone-to-PC account linking."
+          if gh release view desktop-latest >/dev/null 2>&1; then
+            gh release upload desktop-latest release-assets/* --clobber
+            gh release edit desktop-latest --title "VibeChat Desktop (Tauri)" --notes "$NOTES"
           else
-            gh release create desktop-latest release-assets/* --repo "$REPO" \
+            gh release create desktop-latest release-assets/* \
               --title "VibeChat Desktop (Tauri)" \
               --notes "$NOTES" \
               --target "$SHA"
           fi
-          echo "Published Tauri PC installers at https://github.com/$REPO/releases/tag/desktop-latest"
+          echo "Published Tauri PC installers and desktop-version.json at https://github.com/$REPO/releases/tag/desktop-latest"

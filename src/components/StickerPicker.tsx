@@ -1,6 +1,20 @@
-import React, { useEffect, useState } from 'react';
-import { Plus, Trash2, Volume2, X } from 'lucide-react';
-import { getDeviceMediaUrl } from '../lib/deviceMedia';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Download,
+  Loader2,
+  Plus,
+  Share2,
+  Trash2,
+  Upload,
+  Volume2,
+  X,
+} from 'lucide-react';
+import {
+  createLocalMediaId,
+  getDeviceMedia,
+  getDeviceMediaUrl,
+  saveDeviceMedia,
+} from '../lib/deviceMedia';
 import type { StoreItemView } from '../types';
 import {
   deleteCustomStickerAsync,
@@ -8,10 +22,20 @@ import {
   getStickerSections,
   loadCustomStickersAsync,
   onStickersChange,
+  saveCustomStickerAsync,
   stickerHasSound,
   type StickerItem,
   type StickerSoundPreset,
 } from '../lib/stickers';
+import {
+  buildStickerPackZip,
+  parseStickerPackZip,
+  renderEmojiStickerToPng,
+  renderTrayIconFromBlob,
+  sanitizeZipName,
+  type StickerPackManifestItem,
+  type ZipWriteEntry,
+} from '../lib/stickerPackZip';
 
 interface StickerTileProps {
   sticker: StickerItem;
@@ -105,6 +129,7 @@ interface StickerPickerProps {
   refreshToken: number;
   preferredSection?: string | null;
   storeItems?: StoreItemView[];
+  onNotify?: (msg: string) => void;
 }
 
 function buildStoreStickers(storeItems: StoreItemView[]): StickerItem[] {
@@ -131,6 +156,17 @@ function buildStoreStickers(storeItems: StoreItemView[]): StickerItem[] {
   return out;
 }
 
+function extFromMime(mime: string, kind: 'image' | 'video'): string {
+  const m = mime.toLowerCase();
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('png')) return 'png';
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
+  if (m.includes('gif')) return 'gif';
+  if (m.includes('webm')) return 'webm';
+  if (m.includes('mp4')) return 'mp4';
+  return kind === 'video' ? 'mp4' : 'png';
+}
+
 export const StickerPicker: React.FC<StickerPickerProps> = ({
   onSelect,
   onOpenCreator,
@@ -138,6 +174,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
   refreshToken,
   preferredSection,
   storeItems = [],
+  onNotify,
 }) => {
   const [stickers, setStickers] = useState<StickerItem[]>(() => [
     ...getAllStickers(),
@@ -145,6 +182,10 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
   ]);
   const sections = getStickerSections(stickers);
   const [activeSection, setActiveSection] = useState<string>('Sound');
+  const [busyMode, setBusyMode] = useState<'import' | 'share' | null>(null);
+  const [showSharePanel, setShowSharePanel] = useState(false);
+  const [lastDownloadedPack, setLastDownloadedPack] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -185,19 +226,282 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
     setStickers([...getAllStickers(nextCustom), ...storePackStickers]);
   };
 
+  const handleImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (selected.length === 0) return;
+
+    setBusyMode('import');
+    try {
+      const first = selected[0];
+      const lower = first.name.toLowerCase();
+
+      if (lower.endsWith('.wastickers') || lower.endsWith('.zip')) {
+        const parsed = await parseStickerPackZip(first);
+        const targetSection = parsed.packName || 'Imported Pack';
+        let importedCount = 0;
+
+        // Import emoji entries from a VibeChat manifest if present
+        if (parsed.manifest?.stickers) {
+          for (const entry of parsed.manifest.stickers) {
+            if (entry.kind === 'emoji' && entry.emoji) {
+              const id = `stk-imp-${Date.now()}-${importedCount}-${Math.random().toString(36).slice(2, 6)}`;
+              await saveCustomStickerAsync({
+                id,
+                section: targetSection,
+                label: (entry.label || 'Sticker').slice(0, 24),
+                kind: 'emoji',
+                emoji: entry.emoji,
+                bg: entry.bg || 'linear-gradient(135deg, #22c55e, #0f766e)',
+                soundPreset: entry.soundPreset,
+                isCustom: true,
+                createdAt: Date.now() + importedCount,
+              });
+              importedCount++;
+            }
+          }
+        }
+
+        // Import image / video stickers from the archive
+        const manifestByFile = new Map(
+          (parsed.manifest?.stickers || [])
+            .filter((s) => s.file)
+            .map((s) => [String(s.file).toLowerCase(), s])
+        );
+
+        for (const f of parsed.files) {
+          const mediaId = createLocalMediaId();
+          await saveDeviceMedia(mediaId, f.blob, f.mime, f.name);
+          const meta = manifestByFile.get(f.name.toLowerCase());
+          const fallbackLabel = f.name
+            .replace(/\.[^.]+$/, '')
+            .replace(/[_-]+/g, ' ')
+            .trim()
+            .slice(0, 24);
+          const id = `stk-imp-${Date.now()}-${importedCount}-${Math.random().toString(36).slice(2, 6)}`;
+          await saveCustomStickerAsync({
+            id,
+            section: targetSection,
+            label: (meta?.label || fallbackLabel || `Sticker ${importedCount + 1}`).slice(0, 24),
+            kind: f.kind,
+            mediaId,
+            mediaMime: f.mime,
+            soundPreset: meta?.soundPreset,
+            isCustom: true,
+            createdAt: Date.now() + importedCount,
+          });
+          importedCount++;
+        }
+
+        if (importedCount === 0) {
+          onNotify?.('No stickers found inside that pack file.');
+        } else {
+          setActiveSection(targetSection);
+          onNotify?.(`Imported ${importedCount} sticker${importedCount === 1 ? '' : 's'} into "${targetSection}"`);
+        }
+        return;
+      }
+
+      // Direct image/video sticker import (e.g. saved WhatsApp sticker files)
+      const targetSection = activeSection === 'Sound' || activeSection === 'Reactions' || activeSection === 'Vibes'
+        ? 'My Stickers'
+        : activeSection;
+      let importedCount = 0;
+      for (const file of selected.slice(0, 30)) {
+        const mime = file.type || '';
+        const isVideo = mime.startsWith('video/') || /\.(mp4|webm)$/i.test(file.name);
+        const isImage = mime.startsWith('image/') || /\.(webp|png|jpg|jpeg|gif)$/i.test(file.name);
+        if (!isVideo && !isImage) continue;
+        if (file.size > 8 * 1024 * 1024) continue;
+        const mediaId = createLocalMediaId();
+        const safeMime = mime || (isVideo ? 'video/mp4' : 'image/webp');
+        await saveDeviceMedia(mediaId, file, safeMime, file.name);
+        const label = file.name
+          .replace(/\.[^.]+$/, '')
+          .replace(/[_-]+/g, ' ')
+          .trim()
+          .slice(0, 24) || `Sticker ${importedCount + 1}`;
+        await saveCustomStickerAsync({
+          id: `stk-imp-${Date.now()}-${importedCount}-${Math.random().toString(36).slice(2, 6)}`,
+          section: targetSection,
+          label,
+          kind: isVideo ? 'video' : 'image',
+          mediaId,
+          mediaMime: safeMime,
+          isCustom: true,
+          createdAt: Date.now() + importedCount,
+        });
+        importedCount++;
+      }
+
+      if (importedCount === 0) {
+        onNotify?.('Select a .wastickers pack, .zip, or sticker image/video files.');
+      } else {
+        setActiveSection(targetSection);
+        onNotify?.(`Added ${importedCount} sticker${importedCount === 1 ? '' : 's'} to "${targetSection}"`);
+      }
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : 'Could not import sticker pack');
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const buildCurrentPackFile = async (): Promise<File | null> => {
+    if (itemsInSection.length === 0) {
+      onNotify?.('Add at least one sticker to this pack before sharing.');
+      return null;
+    }
+    const zipEntries: ZipWriteEntry[] = [];
+    const manifestItems: StickerPackManifestItem[] = [];
+    let trayPng: Uint8Array | null = null;
+    let fileIdx = 1;
+
+    for (const s of itemsInSection.slice(0, 30)) {
+      if (s.kind === 'emoji') {
+        try {
+          const pngBytes = await renderEmojiStickerToPng(
+            s.emoji || '✨',
+            s.label,
+            s.bg || 'linear-gradient(135deg, #22c55e, #0f766e)',
+            512
+          );
+          const fileName = `${String(fileIdx++).padStart(2, '0')}.png`;
+          zipEntries.push({ name: fileName, data: pngBytes });
+          if (!trayPng) {
+            trayPng = await renderTrayIconFromBlob(new Blob([new Uint8Array(pngBytes)], { type: 'image/png' }));
+          }
+          manifestItems.push({
+            file: fileName,
+            label: s.label,
+            kind: 'emoji',
+            emoji: s.emoji,
+            bg: s.bg,
+            soundPreset: s.soundPreset,
+          });
+        } catch {
+          manifestItems.push({
+            label: s.label,
+            kind: 'emoji',
+            emoji: s.emoji,
+            bg: s.bg,
+            soundPreset: s.soundPreset,
+          });
+        }
+      } else if (s.mediaId) {
+        const rec = await getDeviceMedia(s.mediaId);
+        if (!rec) continue;
+        const mime = rec.mime || s.mediaMime || (s.kind === 'video' ? 'video/mp4' : 'image/webp');
+        const ext = extFromMime(mime, s.kind);
+        const fileName = `${String(fileIdx++).padStart(2, '0')}.${ext}`;
+        const bytes = new Uint8Array(await rec.blob.arrayBuffer());
+        zipEntries.push({ name: fileName, data: bytes });
+        if (!trayPng && s.kind === 'image') {
+          trayPng = await renderTrayIconFromBlob(rec.blob);
+        }
+        manifestItems.push({
+          file: fileName,
+          label: s.label,
+          kind: s.kind,
+          soundPreset: s.soundPreset,
+        });
+      }
+    }
+
+    if (zipEntries.length === 0) {
+      onNotify?.('No local sticker media available to export in this pack.');
+      return null;
+    }
+
+    return buildStickerPackZip({
+      packName: activeSection,
+      author: 'VibeChat',
+      trayPng,
+      manifest: {
+        format: 'vibechat-sticker-pack-v1',
+        packName: activeSection,
+        author: 'VibeChat',
+        stickers: manifestItems,
+      },
+      files: zipEntries,
+    });
+  };
+
+  const triggerDownload = (file: File) => {
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  const handleSharePack = async (mode: 'share' | 'download') => {
+    if (busyMode) return;
+    setBusyMode('share');
+    try {
+      const packFile = await buildCurrentPackFile();
+      if (!packFile) return;
+
+      if (mode === 'share' && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        const shareData: ShareData = {
+          title: `${activeSection} Sticker Pack`,
+          text: `My "${activeSection}" sticker pack from VibeChat (${itemsInSection.length} stickers). Open with WhatsApp Sticker Maker or import in VibeChat!`,
+          files: [packFile],
+        };
+        if (!navigator.canShare || navigator.canShare({ files: [packFile] })) {
+          try {
+            await navigator.share(shareData);
+            onNotify?.(`Shared "${activeSection}" sticker pack`);
+            setShowSharePanel(false);
+            return;
+          } catch (err) {
+            if (err instanceof Error && err.name === 'AbortError') return;
+            // fall through to download
+          }
+        }
+      }
+
+      triggerDownload(packFile);
+      setLastDownloadedPack(packFile.name);
+      onNotify?.(`Downloaded ${packFile.name} — attach it in WhatsApp or Sticker Maker!`);
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const waShareText = encodeURIComponent(
+    `Here is my "${activeSection}" sticker pack (${itemsInSection.length} stickers) made in VibeChat! Open the attached ${sanitizeZipName(activeSection)}.wastickers file with WhatsApp Sticker Maker or import it inside VibeChat.`
+  );
+
   return (
     <div
       data-chat-popup="true"
       className="liquid-glass-menu mx-3 mb-2 rounded-3xl p-3 space-y-2.5"
     >
-      {/* Header row with sections + create '+' button */}
+      <input
+        ref={importInputRef}
+        type="file"
+        multiple
+        accept=".wastickers,.zip,.webp,.png,.jpg,.jpeg,.gif,.mp4,.webm"
+        onChange={handleImportFiles}
+        className="hidden"
+      />
+
+      {/* Header row with sections + import / share / create / close buttons */}
       <div className="flex items-center gap-1.5">
         <div className="flex-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {sections.map((sec) => (
             <button
               key={sec}
               type="button"
-              onClick={() => setActiveSection(sec)}
+              onClick={() => {
+                setActiveSection(sec);
+                setShowSharePanel(false);
+                setLastDownloadedPack(null);
+              }}
               className={`h-7 px-3 rounded-full text-[11.5px] font-medium whitespace-nowrap shrink-0 transition-all ${
                 activeSection === sec
                   ? 'liquid-glass-green text-[#07130a] font-semibold'
@@ -208,6 +512,39 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
             </button>
           ))}
         </div>
+
+        <button
+          type="button"
+          disabled={busyMode !== null}
+          onClick={() => importInputRef.current?.click()}
+          aria-label="Import sticker pack from WhatsApp"
+          title="Import WhatsApp .wastickers or images"
+          className="w-7 h-7 rounded-full liquid-glass-btn text-zinc-200 flex items-center justify-center shrink-0 disabled:opacity-50"
+        >
+          {busyMode === 'import' ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Upload className="w-3.5 h-3.5" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          disabled={busyMode !== null || itemsInSection.length === 0}
+          onClick={() => {
+            setShowSharePanel((v) => !v);
+            setLastDownloadedPack(null);
+          }}
+          aria-label="Share sticker pack"
+          title={`Share "${activeSection}" pack to WhatsApp`}
+          className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 disabled:opacity-40 transition-colors ${
+            showSharePanel
+              ? 'bg-[#25d366] text-[#052e16]'
+              : 'liquid-glass-btn text-zinc-200'
+          }`}
+        >
+          <Share2 className="w-3.5 h-3.5" />
+        </button>
 
         <button
           type="button"
@@ -228,6 +565,67 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
           <X className="w-3.5 h-3.5" />
         </button>
       </div>
+
+      {/* Share / WhatsApp Export bar */}
+      {showSharePanel && (
+        <div className="rounded-2xl bg-black/40 border border-white/[0.1] p-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[12px] font-semibold text-white truncate">
+                Share &ldquo;{activeSection}&rdquo; ({itemsInSection.length})
+              </p>
+              <p className="text-[10.5px] text-zinc-400">
+                Exports a WhatsApp-ready .wastickers pack
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSharePanel(false)}
+              className="text-zinc-400 hover:text-white p-1"
+              aria-label="Close share options"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              disabled={busyMode !== null}
+              onClick={() => handleSharePack('share')}
+              className="flex-1 min-w-[130px] h-8 px-3 rounded-xl bg-[#25d366] hover:bg-[#2be06f] text-[#052e16] text-[11.5px] font-bold flex items-center justify-center gap-1.5 disabled:opacity-60"
+            >
+              {busyMode === 'share' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Share2 className="w-3.5 h-3.5" />
+              )}
+              Share to WhatsApp
+            </button>
+            <button
+              type="button"
+              disabled={busyMode !== null}
+              onClick={() => handleSharePack('download')}
+              className="h-8 px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-zinc-100 text-[11.5px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-60"
+            >
+              <Download className="w-3.5 h-3.5" />
+              .wastickers
+            </button>
+            <a
+              href={`https://wa.me/?text=${waShareText}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="h-8 px-3 rounded-xl border border-[#25d366]/40 text-[#4ade80] hover:bg-[#25d366]/15 text-[11.5px] font-medium flex items-center justify-center"
+            >
+              Open WhatsApp
+            </a>
+          </div>
+          {lastDownloadedPack && (
+            <p className="text-[10.5px] text-emerald-300">
+              Saved <span className="font-semibold">{lastDownloadedPack}</span> — attach it in WhatsApp or Sticker Maker.
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Sticker grid */}
       <div className="max-h-52 overflow-y-auto no-scrollbar grid grid-cols-4 gap-2">
@@ -255,7 +653,7 @@ export const StickerPicker: React.FC<StickerPickerProps> = ({
 
       {activeSection === 'My Stickers' && itemsInSection.length === 0 && (
         <p className="text-[11px] text-zinc-400 text-center pb-1">
-          Tap + to create a custom sticker with optional sound. Saved on your device.
+          Tap + to create a sticker, tap a received sticker to save it, or upload a WhatsApp .wastickers pack.
         </p>
       )}
     </div>

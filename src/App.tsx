@@ -296,6 +296,12 @@ export default function App() {
 
   const [pushEnabled, setPushEnabled] = useState(() => {
     try {
+      // Turn outside-app push notifications ON by default for all users once.
+      if (!localStorage.getItem('tz_push_default_v2')) {
+        localStorage.setItem('tz_push_default_v2', '1');
+        localStorage.setItem('tz_push_enabled', 'true');
+        return true;
+      }
       return localStorage.getItem('tz_push_enabled') !== 'false';
     } catch {
       return true;
@@ -702,28 +708,65 @@ export default function App() {
     let gestureCleanup: (() => void) | undefined;
 
     if (pushEnabled) {
-      initOutsideNotifications()
-        .then((granted) => {
-          if (granted) {
-            return registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
-              .then((ok) => setWebPushActive(ok))
-              .catch(() => setWebPushActive(false));
-          }
-          // Modern browsers block permission prompts until the user interacts once
-          if (canPromptNotificationPermission()) {
-            const onFirstGesture = () => {
-              gestureCleanup?.();
-              gestureCleanup = undefined;
-              registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
-                .then((ok) => setWebPushActive(ok))
-                .catch(() => setWebPushActive(false));
-            };
-            window.addEventListener('pointerdown', onFirstGesture, { once: true, passive: true });
-            gestureCleanup = () => window.removeEventListener('pointerdown', onFirstGesture);
-          }
-          return undefined;
-        })
-        .catch(() => {});
+      let stopped = false;
+      let gestureUnbind: (() => void) | undefined;
+      const attemptRegister = () => {
+        if (stopped || !navigator.onLine) return;
+        initOutsideNotifications()
+          .then((granted) => {
+            if (stopped) return;
+            if (granted) {
+              gestureUnbind?.();
+              gestureUnbind = undefined;
+              return registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
+                .then((ok) => {
+                  if (!stopped) setWebPushActive(ok);
+                })
+                .catch(() => {
+                  if (!stopped) setWebPushActive(false);
+                });
+            }
+            if (canPromptNotificationPermission() && !gestureUnbind) {
+              const onFirstGesture = () => {
+                gestureUnbind?.();
+                gestureUnbind = undefined;
+                registerBackgroundPush(api.getVapidPublicKey, api.subscribeWebPush)
+                  .then((ok) => {
+                    if (!stopped) setWebPushActive(ok);
+                  })
+                  .catch(() => {
+                    if (!stopped) setWebPushActive(false);
+                  });
+              };
+              window.addEventListener('pointerdown', onFirstGesture, { once: true, passive: true });
+              gestureUnbind = () => window.removeEventListener('pointerdown', onFirstGesture);
+            }
+            return undefined;
+          })
+          .catch(() => {});
+      };
+
+      attemptRegister();
+      const onOnlineRetry = () => {
+        attemptRegister();
+        void refreshAllRef.current();
+      };
+      const onVisibleRetry = () => {
+        if (!document.hidden) {
+          attemptRegister();
+          void refreshAllRef.current();
+        }
+      };
+      window.addEventListener('online', onOnlineRetry);
+      document.addEventListener('visibilitychange', onVisibleRetry);
+
+      gestureCleanup = () => {
+        stopped = true;
+        gestureUnbind?.();
+        gestureUnbind = undefined;
+        window.removeEventListener('online', onOnlineRetry);
+        document.removeEventListener('visibilitychange', onVisibleRetry);
+      };
     } else {
       setWebPushActive(false);
     }
@@ -891,15 +934,33 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
+  const sortConversationsLatest = (list: ConversationSummary[]): ConversationSummary[] =>
+    [...list].sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+      const aTime = new Date(a.lastMessage?.createdAt || a.updatedAt).getTime() || 0;
+      const bTime = new Date(b.lastMessage?.createdAt || b.updatedAt).getTime() || 0;
+      return bTime - aTime;
+    });
+
   const refreshAll = useCallback(async () => {
+    const uid = fbUserRef.current?.uid;
     try {
-      const [convs, st, ch, cl] = await Promise.all([
-        api.getConversations(),
+      // Check and display new incoming messages & unread counts FIRST before
+      // waiting on slower statuses, channels, or call history fetches.
+      const convPromise = api.getConversations().then((convs) => {
+        const sorted = sortConversationsLatest(convs);
+        setConversations(sorted);
+        if (uid) {
+          saveOfflineSnapshot(uid, { conversations: sorted });
+        }
+        return sorted;
+      });
+      const [, st, ch, cl] = await Promise.all([
+        convPromise,
         api.getStatuses().catch(() => null),
         api.discoverChannels().catch(() => []),
         api.getCalls().catch(() => []),
       ]);
-      setConversations(convs);
       setChannels(ch);
       setCalls(cl);
       const nextStatuses = st !== null ? filterActiveStatuses(st) : undefined;
@@ -907,10 +968,8 @@ export default function App() {
         setStatuses(nextStatuses);
         void pruneExpiredDeviceMedia();
       }
-      const uid = fbUserRef.current?.uid;
       if (uid) {
         saveOfflineSnapshot(uid, {
-          conversations: convs,
           ...(nextStatuses !== undefined ? { statuses: nextStatuses } : {}),
           channels: ch,
           calls: cl,
@@ -952,7 +1011,7 @@ export default function App() {
         setPinUnlocked(
           !(cached.me.hasAppLock || isBiometricEnabledForUser(cached.me.id))
         );
-        if (cached.conversations) setConversations(cached.conversations);
+        if (cached.conversations) setConversations(sortConversationsLatest(cached.conversations));
         if (cached.statuses) setStatuses(cached.statuses);
         if (cached.channels) setChannels(cached.channels as DiscoverChannelEntry[]);
         if (cached.calls) setCalls(cached.calls);
@@ -1503,8 +1562,17 @@ export default function App() {
                     );
                   });
                 } else {
+                  const isStickerAlert = Boolean(
+                    msg.metadata &&
+                      typeof msg.metadata === 'object' &&
+                      (msg.metadata as Record<string, unknown>)['isSticker']
+                  );
                   deliverIncomingAlert(
-                    msg.type === 'text' ? msg.body : `Sent a ${msg.type}`,
+                    isStickerAlert
+                      ? 'Sent a sticker'
+                      : msg.type === 'text'
+                      ? msg.body
+                      : `Sent a ${msg.type}`,
                     false
                   );
                 }

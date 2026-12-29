@@ -90,7 +90,9 @@ jobs:
           test -f dist/sw.js
           grep -q "addEventListener('push'" dist/sw.js
           grep -q "SKIP_WAITING" dist/sw.js
-          grep -q "vibechat-shell" dist/sw.js
+          grep -q "vibechat-shell-v5" dist/sw.js
+          grep -q "resolveNotificationIcon" dist/sw.js
+          grep -q "showNotificationWithFallback" dist/sw.js
           test -f dist/assets/vibechat-logo.jpg
           test -f dist/assets/vibechat-notif-badge.png
           if find dist -type f \( -name '*.map' -o -name '*.ts' -o -name '*.tsx' \) | grep -q .; then
@@ -570,18 +572,13 @@ jobs:
             echo "- **All Releases**: https://github.com/${{ github.repository }}/releases/tag/latest"
             echo "- **Artifact (zip fallback)**: Scroll down to **Artifacts** → \`VibeChat-APK\` (requires GitHub sign-in; unzip before installing)"
             echo "- **Included Features**:"
-            echo "  - Offline-first Service Worker app shell (\`vibechat-shell-v2\`) with in-app Auto Update popup modal (\`dist/version.json\` + \`/api/app-version\`)"
-            echo "  - Permanent on-device E2EE keyring (active + archived ECDH P-256 keys) and unlimited decrypted plaintext cache so messages never show as encrypted after relogins or updates"
-            echo "  - Device-only media & status storage relay (photos, videos, voice notes & statuses saved on sender/receiver phones until cleared; temporary disk-backed server relay deletes on delivery ack or 24h status TTL)"
-            echo "  - QR & PIN-encrypted key transfer / device linking inside Settings"
-            echo "  - Voice & live camera video notes inside Status editor and animated waveform playback in Status viewer"
-            echo "  - Per-chat Storage Manager with visual breakdown bar, selective chat clear & expired status pruning"
-            echo "  - Live Location sharing (15 min / 1 hour / 8 hours) with live \`watchPosition\` updates, countdown badge & Stop button"
-            echo "  - Group call Raise Hand WebSocket signaling, yellow hand badges & Speaker Spotlight view toggle"
-            echo "  - Local message reminders via tap popup menu, Settings manager & background notification scheduler"
-            echo "  - Instant compositor-thread Search + All/Unread bar docking, layered glass chat bubbles, grouped tails & spring animations"
-            echo "  - Worldwide 120fps Voice & Video Calling with lossless FIFO signaling, global STUN/TURN & WSS Cloud Relay fallback"
-            echo "  - Upgraded notifications with bold status-bar & 256px large icons, grouped threads & inline Reply / Mark read actions"
+            echo "  - Offline-first Service Worker app shell (\`vibechat-shell-v5\`) with in-app Auto Update popup modal (\`dist/version.json\` + \`/api/app-version\`)"
+            echo "  - Outside-app push notifications enabled by default with sender profile pics, retry registration, and safe icon fallback"
+            echo "  - Incoming messages sync and sort before latest chats render on open or reconnect"
+            echo "  - Missed, declined, and answered voice/video calls logged right inside the chat timeline with duration & tap-to-callback"
+            echo "  - Thicker reply quote cards that smoothly scroll and highlight the original message on tap"
+            echo "  - Instant WebP sticker maker, sticker notifications (\"Sent a sticker\"), tap-to-save received stickers, and WhatsApp (.wastickers) pack import/share"
+            echo "  - Persistent QR phone-to-PC linking, permanent on-device E2EE keyring, and device-only media storage relay"
             echo "  - Build hardening: source maps disabled, minified web bundle, Android backup extraction disabled, and R8 shrinking/obfuscation on signed release builds"
             echo "  - Real-time chats, groups, communities & creator channels stored in Updates with notifications and alerts (excluded from main chats inbox)"
           } >> "$GITHUB_STEP_SUMMARY"

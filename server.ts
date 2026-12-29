@@ -473,6 +473,20 @@ function verifyPushReplyToken(token: string, secret: string): PushReplyClaims | 
   }
 }
 
+function getPublicServerOrigin(): string {
+  const candidates = [
+    process.env.VIBECHAT_PUBLIC_URL,
+    process.env.APP_URL,
+    'https://chathubapp.ai.studio',
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  }
+  return 'https://chathubapp.ai.studio';
+}
+
 function resolvePushAvatarUrl(rawUrl: string | null | undefined): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
@@ -484,7 +498,7 @@ function resolvePushAvatarUrl(rawUrl: string | null | undefined): string | null 
     trimmed.startsWith('/uploads/') ||
     trimmed.startsWith('/assets/')
   ) {
-    return trimmed;
+    return `${getPublicServerOrigin()}${trimmed}`;
   }
   try {
     const parsed = new URL(trimmed);
@@ -621,13 +635,66 @@ app.get('/api/health', (_req, res) => {
 // App version manifest for in-app auto-updater
 const SERVER_BOOT_BUILD_ID = `boot-${Date.now().toString(36)}`;
 const APP_UPDATE_NOTES = [
-  'Offline-first startup keeps chats, media & encryption keys safe on your phone',
-  'QR/PIN key transfer, Storage Manager, Live Location & Message Reminders',
-  'Voice/video status notes plus Raise Hand & Spotlight in group calls',
+  'Offline-first startup keeps chats, media & encryption keys safe on your device',
+  'Persistent QR phone-to-PC linking, sticker notifications & tap-to-save stickers',
+  'Sticker pack sharing and WhatsApp (.wastickers) import built in',
 ];
-app.get('/api/app-version', (_req, res) => {
+
+function safeHttpUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : '';
+}
+
+let cachedDesktopManifest: { fetchedAt: number; data: Record<string, string> } | null = null;
+async function getDesktopUpdateMeta(): Promise<Record<string, string>> {
+  const winUrl = safeHttpUrl(process.env.VIBECHAT_DESKTOP_WIN_URL);
+  const winMsiUrl = safeHttpUrl(process.env.VIBECHAT_DESKTOP_WIN_MSI_URL);
+  const linuxUrl = safeHttpUrl(process.env.VIBECHAT_DESKTOP_LINUX_URL);
+  const linuxDebUrl = safeHttpUrl(process.env.VIBECHAT_DESKTOP_LINUX_DEB_URL);
+  const macUrl = safeHttpUrl(process.env.VIBECHAT_DESKTOP_MAC_URL);
+  const desktopVersion = (process.env.VIBECHAT_DESKTOP_VERSION || '').trim();
+  const base: Record<string, string> = {
+    desktopVersion,
+    desktopUrl: winUrl,
+    desktopWinMsiUrl: winMsiUrl,
+    desktopLinuxUrl: linuxUrl,
+    desktopLinuxDebUrl: linuxDebUrl,
+    desktopMacUrl: macUrl,
+  };
+  const feedUrl = safeHttpUrl(process.env.VIBECHAT_DESKTOP_VERSION_JSON_URL);
+  if (!feedUrl) return base;
+  if (cachedDesktopManifest && Date.now() - cachedDesktopManifest.fetchedAt < 5 * 60 * 1000) {
+    return { ...base, ...cachedDesktopManifest.data };
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const resp = await fetch(feedUrl, { signal: controller.signal, cache: 'no-store' });
+    clearTimeout(timer);
+    if (resp.ok) {
+      const json = (await resp.json()) as Record<string, unknown>;
+      const merged: Record<string, string> = {
+        desktopVersion: typeof json.version === 'string' && json.version.trim() ? json.version.trim() : desktopVersion,
+        desktopUrl: safeHttpUrl(json.winUrl) || winUrl,
+        desktopWinMsiUrl: safeHttpUrl(json.winMsiUrl) || winMsiUrl,
+        desktopLinuxUrl: safeHttpUrl(json.linuxUrl) || linuxUrl,
+        desktopLinuxDebUrl: safeHttpUrl(json.linuxDebUrl) || linuxDebUrl,
+        desktopMacUrl: safeHttpUrl(json.macUrl) || macUrl,
+      };
+      cachedDesktopManifest = { fetchedAt: Date.now(), data: merged };
+      return merged;
+    }
+  } catch {
+    // keep env fallback values if feed is temporarily unreachable
+  }
+  return base;
+}
+
+app.get('/api/app-version', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const apkUrl = (process.env.VIBECHAT_APK_URL || '').trim();
+  const apkUrl = safeHttpUrl(process.env.VIBECHAT_APK_URL);
+  const desktop = await getDesktopUpdateMeta();
   try {
     const distVersionPath = path.resolve(process.cwd(), 'dist', 'version.json');
     if (fs.existsSync(distVersionPath)) {
@@ -637,10 +704,11 @@ app.get('/api/app-version', (_req, res) => {
         builtAt?: string;
       };
       res.json({
-        version: manifest.version || '2.5.0',
+        version: manifest.version || '1.0.0',
         buildId: manifest.buildId || SERVER_BOOT_BUILD_ID,
         builtAt: manifest.builtAt || new Date().toISOString(),
         apkUrl,
+        ...desktop,
         notes: APP_UPDATE_NOTES,
       });
       return;
@@ -649,10 +717,11 @@ app.get('/api/app-version', (_req, res) => {
     // fall through to startup manifest
   }
   res.json({
-    version: '2.5.0',
+    version: '1.0.0',
     buildId: SERVER_BOOT_BUILD_ID,
     builtAt: new Date().toISOString(),
     apkUrl,
+    ...desktop,
     notes: APP_UPDATE_NOTES,
   });
 });
@@ -1307,14 +1376,14 @@ app.delete('/api/me/sessions/:id', requireAuth, async (req: AuthRequest, res) =>
 });
 
 // QR account linking (Desktop QR code <-> Phone scanner)
-app.post('/api/auth/link/start', rateLimit(20), (req, res) => {
+app.post('/api/auth/link/start', rateLimit(20), async (req, res) => {
   try {
     const bodyLabel =
       typeof req.body?.deviceLabel === 'string' ? req.body.deviceLabel.trim().slice(0, 100) : '';
     const uaLabel = summarizeUserAgent(
       typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : ''
     );
-    const session = createPairingSession(bodyLabel || uaLabel || 'VibeChat Desktop');
+    const session = await createPairingSession(bodyLabel || uaLabel || 'VibeChat Desktop');
     res.status(201).json(session);
   } catch (err) {
     console.error('POST /api/auth/link/start error:', err);
@@ -1322,34 +1391,44 @@ app.post('/api/auth/link/start', rateLimit(20), (req, res) => {
   }
 });
 
-app.get('/api/auth/link/status', rateLimit(120), (req, res) => {
-  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
-  const pollSecret =
-    typeof req.headers['x-link-secret'] === 'string' ? req.headers['x-link-secret'].trim() : '';
-  if (!sessionId || !pollSecret) {
-    res.status(400).json({ error: 'Missing sessionId or X-Link-Secret' });
-    return;
+app.get('/api/auth/link/status', rateLimit(120), async (req, res) => {
+  try {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const pollSecret =
+      typeof req.headers['x-link-secret'] === 'string' ? req.headers['x-link-secret'].trim() : '';
+    if (!sessionId || !pollSecret) {
+      res.status(400).json({ error: 'Missing sessionId or X-Link-Secret' });
+      return;
+    }
+    const result = await pollPairingSession(sessionId, pollSecret);
+    res.json(result);
+  } catch (err) {
+    console.error('GET /api/auth/link/status error:', err);
+    res.status(500).json({ error: 'Failed to check link status' });
   }
-  const result = pollPairingSession(sessionId, pollSecret);
-  res.json(result);
 });
 
-app.post('/api/auth/link/inspect', requireAuth, rateLimit(30), (req: AuthRequest, res) => {
-  const qrPayload = typeof req.body?.qrPayload === 'string' ? req.body.qrPayload.trim() : '';
-  const pairingCode = typeof req.body?.pairingCode === 'string' ? req.body.pairingCode.trim() : '';
-  if (!qrPayload && !pairingCode) {
-    res.status(400).json({ error: 'Provide a QR code or 6-digit pairing code' });
-    return;
+app.post('/api/auth/link/inspect', requireAuth, rateLimit(30), async (req: AuthRequest, res) => {
+  try {
+    const qrPayload = typeof req.body?.qrPayload === 'string' ? req.body.qrPayload.trim() : '';
+    const pairingCode = typeof req.body?.pairingCode === 'string' ? req.body.pairingCode.trim() : '';
+    if (!qrPayload && !pairingCode) {
+      res.status(400).json({ error: 'Provide a QR code or 6-digit pairing code' });
+      return;
+    }
+    const info = await inspectPendingPairing({
+      qrPayload: qrPayload || undefined,
+      pairingCode: pairingCode || undefined,
+    });
+    if (!info) {
+      res.status(404).json({ error: 'This link code is invalid or expired' });
+      return;
+    }
+    res.json(info);
+  } catch (err) {
+    console.error('POST /api/auth/link/inspect error:', err);
+    res.status(500).json({ error: 'Failed to inspect link code' });
   }
-  const info = inspectPendingPairing({
-    qrPayload: qrPayload || undefined,
-    pairingCode: pairingCode || undefined,
-  });
-  if (!info) {
-    res.status(404).json({ error: 'This link code is invalid or expired' });
-    return;
-  }
-  res.json(info);
 });
 
 app.post('/api/auth/link/approve', requireAuth, rateLimit(20), async (req: AuthRequest, res) => {
@@ -4284,8 +4363,15 @@ app.post(
             typeof inserted.metadata === 'object' &&
             (inserted.metadata as Record<string, unknown>)['e2ee']
         );
+        const isStickerMsg = Boolean(
+          inserted.metadata &&
+            typeof inserted.metadata === 'object' &&
+            (inserted.metadata as Record<string, unknown>)['isSticker']
+        );
         const pushPreview = isE2ee
           ? 'Encrypted message'
+          : isStickerMsg
+          ? 'Sent a sticker'
           : inserted.type === 'text'
           ? inserted.body
           : `Sent a ${inserted.type}`;
@@ -5098,7 +5184,16 @@ async function dispatchDueScheduledMessages() {
               typeof inserted.metadata === 'object' &&
               (inserted.metadata as Record<string, unknown>)['e2ee']
           );
-          const pushPreview = isE2ee ? 'Encrypted message' : inserted.body;
+          const isStickerMsg = Boolean(
+            inserted.metadata &&
+              typeof inserted.metadata === 'object' &&
+              (inserted.metadata as Record<string, unknown>)['isSticker']
+          );
+          const pushPreview = isE2ee
+            ? 'Encrypted message'
+            : isStickerMsg
+            ? 'Sent a sticker'
+            : inserted.body;
           const pushTitle =
             conv.type === 'direct' ? sender.displayName : `${sender.displayName} · ${convTitle}`;
           void sendBackgroundPushToUsers(notifyIds, {
@@ -5936,6 +6031,191 @@ app.get('/api/calls', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+function formatCallDurationShort(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+async function recordCallLogMessage(callRow: {
+  id: number;
+  conversationId: number | null;
+  callerId: number;
+  calleeId: number | null;
+  isVideo: boolean;
+  status: string;
+  durationSeconds: number;
+}): Promise<void> {
+  if (callRow.status !== 'ended' && callRow.status !== 'missed' && callRow.status !== 'rejected') {
+    return;
+  }
+  try {
+    let targetConvId = callRow.conversationId;
+    if (!targetConvId && callRow.calleeId && callRow.calleeId !== callRow.callerId) {
+      // Find existing direct conversation between caller and callee
+      const callerMemberships = await db
+        .select({ conversationId: conversationMembers.conversationId })
+        .from(conversationMembers)
+        .where(eq(conversationMembers.userId, callRow.callerId));
+      const candidateIds = callerMemberships.map((r) => r.conversationId);
+      if (candidateIds.length > 0) {
+        const directMatches = await db
+          .select({ id: conversations.id })
+          .from(conversations)
+          .where(and(inArray(conversations.id, candidateIds), eq(conversations.type, 'direct')));
+        const directIds = directMatches.map((r) => r.id);
+        if (directIds.length > 0) {
+          const [shared] = await db
+            .select({ conversationId: conversationMembers.conversationId })
+            .from(conversationMembers)
+            .where(
+              and(
+                inArray(conversationMembers.conversationId, directIds),
+                eq(conversationMembers.userId, callRow.calleeId)
+              )
+            )
+            .limit(1);
+          if (shared) targetConvId = shared.conversationId;
+        }
+      }
+    }
+    if (!targetConvId) return;
+
+    const clientMsgId = `call-log-${callRow.id}`;
+    const [existingMsg] = await db
+      .select({ id: messages.id })
+      .from(messages)
+      .where(eq(messages.clientMsgId, clientMsgId))
+      .limit(1);
+    if (existingMsg) return;
+
+    const [caller] = await db
+      .select({ id: users.id, displayName: users.displayName, avatarUrl: users.avatarUrl })
+      .from(users)
+      .where(eq(users.id, callRow.callerId))
+      .limit(1);
+    if (!caller) return;
+
+    const callKindLabel = callRow.isVideo ? 'video call' : 'voice call';
+    const dur = Math.max(0, Number(callRow.durationSeconds) || 0);
+    const bodyText =
+      callRow.status === 'missed'
+        ? `Missed ${callKindLabel}`
+        : callRow.status === 'rejected'
+        ? `Declined ${callKindLabel}`
+        : dur > 0
+        ? `${callRow.isVideo ? 'Video' : 'Voice'} call · ${formatCallDurationShort(dur)}`
+        : `${callRow.isVideo ? 'Video' : 'Voice'} call`;
+
+    const metadata = {
+      isCallLog: true,
+      callId: callRow.id,
+      isVideo: callRow.isVideo,
+      callStatus: callRow.status,
+      durationSeconds: dur,
+      callerId: callRow.callerId,
+      calleeId: callRow.calleeId,
+    };
+
+    const [inserted] = await db
+      .insert(messages)
+      .values({
+        conversationId: targetConvId,
+        senderId: callRow.callerId,
+        clientMsgId,
+        type: 'text',
+        body: bodyText,
+        metadata,
+      })
+      .returning();
+
+    await db
+      .update(conversations)
+      .set({ updatedAt: new Date() })
+      .where(eq(conversations.id, targetConvId));
+
+    const memberIds = await getConversationMemberIds(targetConvId);
+    const notifyIds: number[] = [];
+    if (callRow.status === 'missed') {
+      const otherIds = memberIds.filter((id) => id !== callRow.callerId);
+      if (otherIds.length > 0) {
+        const otherRows = await db
+          .select({
+            id: conversationMembers.id,
+            userId: conversationMembers.userId,
+            unreadCount: conversationMembers.unreadCount,
+            isMuted: conversationMembers.isMuted,
+          })
+          .from(conversationMembers)
+          .where(
+            and(
+              eq(conversationMembers.conversationId, targetConvId),
+              inArray(conversationMembers.userId, otherIds)
+            )
+          );
+        for (const row of otherRows) {
+          await db
+            .update(conversationMembers)
+            .set({ unreadCount: row.unreadCount + 1 })
+            .where(eq(conversationMembers.id, row.id));
+          if (!row.isMuted) notifyIds.push(row.userId);
+        }
+      }
+    }
+
+    const payload = {
+      id: inserted.id,
+      clientMsgId: inserted.clientMsgId,
+      conversationId: inserted.conversationId,
+      senderId: inserted.senderId,
+      senderName: caller.displayName,
+      senderAvatar: caller.avatarUrl,
+      type: inserted.type,
+      body: inserted.body,
+      mediaUrl: null,
+      mediaName: null,
+      mediaMime: null,
+      replyToId: null,
+      forwardedFromId: null,
+      metadata: inserted.metadata,
+      isEdited: false,
+      isDeletedEveryone: false,
+      isPinned: false,
+      isStarred: false,
+      reactions: [],
+      expiresAt: null,
+      createdAt: inserted.createdAt.toISOString(),
+      updatedAt: inserted.updatedAt.toISOString(),
+    };
+
+    broadcastToUsers(memberIds, {
+      type: 'message:new',
+      conversationId: targetConvId,
+      conversationName: caller.displayName,
+      message: payload,
+    });
+
+    if (callRow.status === 'missed' && notifyIds.length > 0) {
+      void sendBackgroundPushToUsers(notifyIds, {
+        title: caller.displayName,
+        body: `Missed ${callKindLabel}`,
+        conversationId: targetConvId,
+        senderName: caller.displayName,
+        senderAvatar: caller.avatarUrl,
+        conversationName: caller.displayName,
+        tag: `vibechat-conv-${targetConvId}`,
+      });
+    }
+  } catch (err) {
+    console.error('recordCallLogMessage failed:', err);
+  }
+}
+
 app.post('/api/calls', requireAuth, async (req: AuthRequest, res) => {
   const schema = z.object({
     conversationId: z.number().int().positive().nullable().optional(),
@@ -5962,6 +6242,9 @@ app.post('/api/calls', requireAuth, async (req: AuthRequest, res) => {
         durationSeconds: parsed.data.durationSeconds,
       })
       .returning();
+    if (created.status === 'ended' || created.status === 'missed' || created.status === 'rejected') {
+      void recordCallLogMessage(created);
+    }
     res.status(201).json({ call: created });
   } catch (err) {
     console.error('POST /api/calls error:', err);
@@ -5995,6 +6278,13 @@ app.patch('/api/calls/:id', requireAuth, async (req: AuthRequest, res) => {
       })
       .where(eq(callLogs.id, callId))
       .returning();
+    if (
+      updated.status === 'ended' ||
+      updated.status === 'missed' ||
+      updated.status === 'rejected'
+    ) {
+      void recordCallLogMessage(updated);
+    }
     res.json({ call: updated });
   } catch (err) {
     console.error('PATCH /api/calls/:id error:', err);

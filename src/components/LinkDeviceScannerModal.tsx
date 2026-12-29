@@ -12,6 +12,8 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { getIdToken } from '../lib/firebase';
+import { checkServerHealth, getApiBaseUrl } from '../lib/endpoints';
 
 interface LinkDeviceScannerModalProps {
   onClose: () => void;
@@ -22,8 +24,56 @@ interface LinkDeviceScannerModalProps {
 interface PendingMatch {
   qrPayload?: string;
   pairingCode?: string;
+  targetServerOrigin?: string;
   deviceLabel: string;
   expiresAt: string;
+}
+
+function extractQrOrigin(raw: string): string | undefined {
+  const pipeIdx = raw.indexOf('|');
+  if (pipeIdx < 0) return undefined;
+  const candidate = raw.slice(pipeIdx + 1).trim();
+  if (!candidate) return undefined;
+  try {
+    const u = new URL(candidate);
+    if (
+      u.protocol === 'https:' ||
+      (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'))
+    ) {
+      return u.origin;
+    }
+  } catch {
+    // ignore invalid origin
+  }
+  return undefined;
+}
+
+async function callTargetServer<T>(
+  origin: string | undefined,
+  path: string,
+  body: Record<string, unknown>
+): Promise<T> {
+  if (!origin) {
+    if (path.endsWith('/inspect')) {
+      return (await api.inspectDeviceLink(body as { qrPayload?: string; pairingCode?: string })) as T;
+    }
+    return (await api.approveDeviceLink(body as { qrPayload?: string; pairingCode?: string })) as T;
+  }
+  const token = await getIdToken();
+  if (!token) throw new Error('You must be signed in on your phone first.');
+  const res = await fetch(`${origin}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return data as T;
 }
 
 export const LinkDeviceScannerModal: React.FC<LinkDeviceScannerModalProps> = ({
@@ -66,10 +116,27 @@ export const LinkDeviceScannerModal: React.FC<LinkDeviceScannerModalProps> = ({
       setBusy(true);
       setError(null);
       try {
-        const info = await api.inspectDeviceLink(input);
+        let targetOrigin: string | undefined;
+        if (input.qrPayload) {
+          const qrOrigin = extractQrOrigin(input.qrPayload);
+          const localBase = getApiBaseUrl();
+          if (qrOrigin && (!localBase || new URL(localBase).origin !== qrOrigin)) {
+            const health = await checkServerHealth(qrOrigin);
+            if (health.ok) {
+              targetOrigin = qrOrigin;
+            }
+          }
+        }
+        const info = await callTargetServer<{
+          sessionId: string;
+          deviceLabel: string;
+          expiresAt: string;
+        }>(targetOrigin, '/api/auth/link/inspect', input);
+
         stopCamera();
         setPendingMatch({
           ...input,
+          targetServerOrigin: targetOrigin,
           deviceLabel: info.deviceLabel,
           expiresAt: info.expiresAt,
         });
@@ -89,51 +156,63 @@ export const LinkDeviceScannerModal: React.FC<LinkDeviceScannerModalProps> = ({
     setCameraError(null);
     setError(null);
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Camera is unavailable on this browser. Upload a QR photo or enter the 6-digit code.');
+      setCameraError('Camera is unavailable here. Upload a QR photo or enter the 6-digit code.');
       return;
     }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-      const video = videoRef.current;
-      if (video) {
-        video.srcObject = stream;
-        await video.play().catch(() => {});
-      }
 
-      const scanFrame = () => {
-        const v = videoRef.current;
-        const c = canvasRef.current;
-        if (!v || !c || !streamRef.current) return;
-        if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && !inspectingRef.current) {
-          const width = Math.min(v.videoWidth, 640);
-          const scale = width / v.videoWidth;
-          const height = Math.round(v.videoHeight * scale);
-          c.width = width;
-          c.height = height;
-          const ctx = c.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(v, 0, 0, width, height);
-            const imageData = ctx.getImageData(0, 0, width, height);
-            const decoded = jsQR(imageData.data, width, height, {
-              inversionAttempts: 'attemptBoth',
-            });
-            if (decoded?.data && decoded.data.trim().startsWith('vibechat:link:')) {
-              void inspectCandidate({ qrPayload: decoded.data.trim() });
-              return;
-            }
+    let stream: MediaStream | null = null;
+    const attempts: MediaStreamConstraints[] = [
+      { video: { facingMode: { exact: 'environment' } }, audio: false },
+      { video: { facingMode: { ideal: 'environment' } }, audio: false },
+      { video: true, audio: false },
+    ];
+    for (const constraints of attempts) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        break;
+      } catch {
+        // try next camera option
+      }
+    }
+    if (!stream) {
+      setCameraError('Camera permission denied. Allow camera access, upload a QR screenshot, or enter the 6-digit code.');
+      return;
+    }
+
+    streamRef.current = stream;
+    setCameraActive(true);
+    const video = videoRef.current;
+    if (video) {
+      video.srcObject = stream;
+      await video.play().catch(() => {});
+    }
+
+    const scanFrame = () => {
+      const v = videoRef.current;
+      const c = canvasRef.current;
+      if (!v || !c || !streamRef.current) return;
+      if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && !inspectingRef.current) {
+        const width = Math.min(v.videoWidth, 640);
+        const scale = width / v.videoWidth;
+        const height = Math.round(v.videoHeight * scale);
+        c.width = width;
+        c.height = height;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(v, 0, 0, width, height);
+          const imageData = ctx.getImageData(0, 0, width, height);
+          const decoded = jsQR(imageData.data, width, height, {
+            inversionAttempts: 'attemptBoth',
+          });
+          if (decoded?.data && decoded.data.trim().startsWith('vibechat:link:')) {
+            void inspectCandidate({ qrPayload: decoded.data.trim() });
+            return;
           }
         }
-        rafRef.current = requestAnimationFrame(scanFrame);
-      };
+      }
       rafRef.current = requestAnimationFrame(scanFrame);
-    } catch {
-      setCameraError('Camera permission denied. Allow camera access, upload a QR screenshot, or enter the 6-digit code.');
-    }
+    };
+    rafRef.current = requestAnimationFrame(scanFrame);
   }, [inspectCandidate]);
 
   useEffect(() => {
@@ -165,7 +244,7 @@ export const LinkDeviceScannerModal: React.FC<LinkDeviceScannerModalProps> = ({
         el.src = dataUrl;
       });
       const canvas = document.createElement('canvas');
-      const maxDim = 900;
+      const maxDim = 1024;
       const ratio = Math.min(1, maxDim / Math.max(img.width, img.height));
       canvas.width = Math.max(1, Math.round(img.width * ratio));
       canvas.height = Math.max(1, Math.round(img.height * ratio));
@@ -203,10 +282,14 @@ export const LinkDeviceScannerModal: React.FC<LinkDeviceScannerModalProps> = ({
     setBusy(true);
     setError(null);
     try {
-      const res = await api.approveDeviceLink({
-        qrPayload: pendingMatch.qrPayload,
-        pairingCode: pendingMatch.pairingCode,
-      });
+      const res = await callTargetServer<{ ok: boolean; deviceLabel: string }>(
+        pendingMatch.targetServerOrigin,
+        '/api/auth/link/approve',
+        {
+          qrPayload: pendingMatch.qrPayload,
+          pairingCode: pendingMatch.pairingCode,
+        }
+      );
       setApprovedLabel(res.deviceLabel);
       setPendingMatch(null);
       onLinked(res.deviceLabel);
@@ -375,7 +458,7 @@ export const LinkDeviceScannerModal: React.FC<LinkDeviceScannerModalProps> = ({
                     <div className="absolute inset-0 flex flex-col items-center justify-center p-5 text-center gap-2 text-zinc-400">
                       <Camera className="w-8 h-8 text-zinc-500" />
                       <p className="text-[12.5px]">
-                        {cameraError || 'Starting rear camera…'}
+                        {cameraError || 'Starting camera…'}
                       </p>
                       {cameraError && (
                         <button
